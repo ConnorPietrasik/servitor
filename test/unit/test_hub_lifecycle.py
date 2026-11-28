@@ -17,9 +17,11 @@ a bound meant to be per-LIVE-session. The contract:
 Companion contracts: ``_respawn`` refuses terminal rows up front (a
 stuck DRAINING row keeps a truthy session_file string past the sweep and
 passes _get_row — the refusal surfaces as 409 via SessionNotResumable,
-not an unmapped RuntimeError → 500), and probes of terminal rows never
-cache (release() would never drop the entry — nothing else evicts
-_probe_cache).
+not an unmapped RuntimeError → 500), and probes of terminal rows are
+refused up front and re-checked at action time, never cached (the
+refusal must not be shadowed by an entry cached while the row was live
+— release() would never visit a stuck row again to drop it, and
+nothing else evicts _probe_cache).
 
 Root-free: real registry (sqlite in tmp_path) + real Lifecycle; the
 process-shaped bits are faked, per the test_drain pattern.
@@ -36,12 +38,13 @@ from fastapi.testclient import TestClient
 
 import app.lifecycle as lcmod
 from app.api.app import EDGE_KEY_HEADER, build_app
-from app.iso.layout import state_paths
+from app.iso.layout import SessionMountPaths, state_paths
 from app.lifecycle import (
     FREE, ALLOCATED, LIVE, DRAINING, CLEANING,
     Lifecycle, LifecycleConfig, Live, PiInstall, SessionNotResumable,
 )
 from app.registry import Registry
+from app.rpc.session import SpawnFailure
 
 SLOT = "slot1"
 
@@ -510,22 +513,89 @@ def test_fork_quarantined_row_409_not_503(tmp_path, monkeypatch):
     assert lc._hubs == {}  # the stuck row mints no replacement hub
 
 
-def test_probe_terminal_row_not_cached(tmp_path, monkeypatch):
+def test_prompt_fatal_spawn_released_row_409_not_502(tmp_path, monkeypatch):
+    """A fatal spawn releases the session and THEN raises SpawnFailure:
+    the prompt route must re-read the row and meet the client with the
+    typed 409 (stop, do not retry), not a 502 into a session a retry
+    cannot win — the fatal-spawn release left it FREE."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text('{"id": "e1", "parentId": null, "type": "message"}\n')
+    sid = "s-fatal"
+    _add_row(lc, sid, state=LIVE, session_file=str(transcript))
+    monkeypatch.setattr(
+        "app.iso.slots.pwd.getpwnam",
+        lambda name: SimpleNamespace(
+            pw_uid=9001, pw_gid=9001, pw_dir=f"/home/{name}"),
+    )
+    sp = SessionMountPaths.for_session(sid, str(lc.cfg.state.scratch))
+    monkeypatch.setattr("app.iso.mounts.mounted_targets", lambda: [sp.workdir])
+    monkeypatch.setattr("app.iso.mounts.ensure_lib_bind", lambda sp_, st: [])
+
+    class FatalSpawn:
+        async def start(self):
+            raise SpawnFailure("boom")
+
+        async def shutdown(self, **kw):
+            return 0
+
+        async def close(self):
+            pass
+
+    lc._make_driver = lambda sid_, sf, live: FatalSpawn()
+    app = build_app(
+        SimpleNamespace(registry=lc.cfg.registry, lc=lc, boot_report=0),
+        SimpleNamespace(browser_origin=None, heartbeat_secs=15, edge_key="unit-test-edge-key"),
+    )
+    c = TestClient(app, headers={EDGE_KEY_HEADER: "unit-test-edge-key"})
+    r = c.post(f"/api/v1/sessions/{sid}/prompt", json={"text": "hello"})
+    assert r.status_code == 409, r.text
+    assert "terminal" in r.json()["detail"]
+    assert lc.cfg.registry.get(sid).state == FREE
+
+
+def test_probe_terminal_row_refused_not_spawned_or_cached(tmp_path, monkeypatch):
     """A crashed release can leave a DRAINING row with its transcript on
-    disk: probes of it run (first-touch is satisfied) but never cache —
-    the row is never dropped again by release(), so a cached entry would
-    live to the process's life. LIVE rows cache as before."""
+    disk: a probe of it is refused with the typed SessionNotResumable
+    (409) and never caches (the row is never dropped again by
+    release(), so a cached entry would live to the process's life).
+    LIVE rows probe and cache as before."""
     lc = _make_lc(tmp_path, monkeypatch)
     transcript = tmp_path / "t.jsonl"
     transcript.write_text('{"id": "e1", "parentId": null, "type": "message"}\n')
     _add_row(lc, "s-q", state=DRAINING, session_file=str(transcript))
     _add_row(lc, "s-live", state=LIVE, session_file=str(transcript))
 
-    async def fake_run_probe(session_id, which, row):
+    made = []
+
+    class NoSpawn:
+        def __init__(self, *a, **k):
+            made.append(1)
+
+    monkeypatch.setattr(lcmod, "PiSession", NoSpawn)
+    with pytest.raises(SessionNotResumable):
+        _run(lc.probe("s-q", "messages"))
+    assert made == []  # the refusal happens before any process
+    assert ("s-q", "messages") not in lc._probe_cache
+
+    async def fake_run_probe(session_id, which):
         return {"messages": [session_id]}
 
     monkeypatch.setattr(lc, "_run_probe", fake_run_probe)
-    assert _run(lc.probe("s-q", "messages")) == {"messages": ["s-q"]}
     assert _run(lc.probe("s-live", "messages")) == {"messages": ["s-live"]}
-    assert ("s-q", "messages") not in lc._probe_cache
     assert ("s-live", "messages") in lc._probe_cache
+
+
+def test_probe_terminal_row_not_served_from_stale_cache(tmp_path, monkeypatch):
+    """A cache entry written while the row was LIVE must not be served
+    once the row is stuck terminal: the refusal outranks the cache —
+    release() will never visit the row again to drop the entry, so
+    serving it would hand a waiter stale data of a dead session."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text('{"id": "e1", "parentId": null, "type": "message"}\n')
+    _add_row(lc, "s-q", state=DRAINING, session_file=str(transcript))
+    # a probe ran while the row was still LIVE and cached its result
+    lc._probe_cache[("s-q", "messages")] = (time.time(), ["stale"])
+    with pytest.raises(SessionNotResumable):
+        _run(lc.probe("s-q", "messages"))

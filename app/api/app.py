@@ -126,7 +126,7 @@ from app.delivery.upload import OffsetMismatch, StagedError
 from app.iso.spawn import slot_identity
 from app.lifecycle import GLOBAL_EVENTS, PROBES, Lifecycle, SessionNotResumable
 from app.iso.slots import SlotOutsidePool
-from app.registry import SessionRow
+from app.registry import ALLOCATED, LIVE, SessionRow
 from app.rpc.session import PromptRejected, SpawnFailure
 
 log = logging.getLogger("servitor.api")
@@ -319,6 +319,18 @@ def _live_driver(app_state, sid: str):
     return live.driver
 
 
+def _spawn_fault(app_state, sid: str, e: SpawnFailure, what: str) -> None:
+    """SpawnFailure from a spawn path (prompt/fork/probe/panel start):
+    502 only while the row is still resumable — a fault a retry can
+    win. A row that went terminal in the same window (a release won the
+    race — the fatal-spawn path releases) is the typed 409, never a 502
+    that tells a client to retry a session a retry cannot win."""
+    row = app_state.registry.get(sid)
+    if row is not None and row.state in (ALLOCATED, LIVE):
+        raise HTTPException(status_code=502, detail=f"{what}: {e.reason}")
+    raise SessionNotResumable(sid, row.state if row else "GONE")
+
+
 def _start_pos(hub, after: int | None, last_event_id: str | None, head: bool) -> int:
     """Where a stream begins.
 
@@ -509,7 +521,7 @@ def build_app(app_state, cfg) -> FastAPI:
         except PromptRejected as e:
             raise HTTPException(status_code=502, detail=e.reason)
         except SpawnFailure as e:
-            raise HTTPException(status_code=502, detail=f"spawn: {e.reason}")
+            _spawn_fault(app_state, sid, e, "spawn")
         return {"disposition": disposition}
 
     @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/steer")
@@ -564,6 +576,8 @@ def build_app(app_state, cfg) -> FastAPI:
             # fresh session, no transcript yet (the first-touch rule):
             # busy is all a waiter needs
             return {"result": None, "busy": busy}
+        except SpawnFailure as e:
+            _spawn_fault(app_state, sid, e, "probe")
         return {"result": result, "busy": busy}
 
     # ------------------------------------------------------------------ #
@@ -592,6 +606,8 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=404, detail="no such session")
         except SessionNotResumable:
             raise  # the app-level handler maps it to 409, not the 503 below
+        except SpawnFailure as e:
+            _spawn_fault(app_state, sid, e, "fork")
         except RuntimeError as e:
             raise HTTPException(status_code=503, detail=str(e))
         except Exception as e:
@@ -1371,7 +1387,10 @@ def build_app(app_state, cfg) -> FastAPI:
             )
         lc = app_state.lc
         if body.action == "start":
-            return await lc.ensure_alive(sid)
+            try:
+                return await lc.ensure_alive(sid)
+            except SpawnFailure as e:
+                _spawn_fault(app_state, sid, e, "spawn")
         if body.action == "steer":
             if not body.text:
                 raise HTTPException(status_code=400, detail="steer needs text")
@@ -1390,6 +1409,8 @@ def build_app(app_state, cfg) -> FastAPI:
                 return {"disposition": await lc.prompt(sid, body.text)}
             except PromptRejected as e:
                 raise HTTPException(status_code=502, detail=e.reason)
+            except SpawnFailure as e:
+                _spawn_fault(app_state, sid, e, "spawn")
         if body.action == "abort":
             driver = _live_driver(app_state, sid)
             try:

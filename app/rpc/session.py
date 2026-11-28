@@ -46,12 +46,13 @@ class PromptRejected(RuntimeError):
 
 
 class SpawnFailure(RuntimeError):
-    """The process died before/without the protocol coming up, or an
-    identity assertion failed. Fatal for the session — route to release,
-    never a retry loop."""
+    """The pi process died before the caller could use it: a failed
+    start, an identity assert, or an exit before pickup. The API maps
+    it to 502."""
 
     def __init__(self, reason: str, *, exit_code: int | None = None, stderr_tail: str = ""):
         super().__init__(reason)
+        self.reason = reason
         self.exit_code = exit_code
         self.stderr_tail = stderr_tail
 

@@ -21,7 +21,7 @@ from app.iso.layout import SessionMountPaths, StatePaths
 from app.iso.slots import NoFreeSlot, SlotOutsidePool, SlotPool
 from app.iso.spawn import slot_identity
 from app.iso.sweep import kill_strays_by_uid
-from app.iso.release import area_footprint, pinned_versions, release_session
+from app.iso.release import ReleaseOutcome, area_footprint, pinned_versions, release_session
 from app.api.sse import SseHub
 from app.api.transcript import (
     active_branch,
@@ -259,9 +259,12 @@ class Lifecycle:
         self.usage = UsageMeter(cfg.state.root)
         self._files_task: Optional[asyncio.Task] = None
         self.hooks = LifecycleHooks(cfg.registry, cfg.pool, self.events)
-        self._probe_locks: dict[str, asyncio.Future] = {}
+        self._probe_locks: dict[tuple[str, str], asyncio.Future] = {}
         self._probe_cache: dict[tuple[str, str], tuple[float, Any]] = {}
         self._release_tasks: dict[str, asyncio.Task] = {}
+        # per-session spawn gate: respawns and probe spawns share it so
+        # one process is on a session file at a time
+        self._spawn_tasks: dict[str, asyncio.Task] = {}
         self.shutting_down = False
         self._gc_task: Optional[asyncio.Task] = None
         self._update_task: Optional[asyncio.Task] = None
@@ -695,19 +698,78 @@ class Lifecycle:
             raise KeyError(session_id)
         live = self.live.get(session_id)
         if live is not None and live.driver is not None and not live.driver.exited:
-            disposition = await live.driver.prompt(text)
+            driver = live.driver
         else:
             # respawn only when the registry says a transcript exists
             if not row.session_file:
                 return "idle_no_transcript"
-            await self._respawn(session_id)
-            live = self.live[session_id]
-            disposition = await live.driver.prompt(text)  # type: ignore[union-attr]
+            driver = await self._respawn_until_live(session_id)
+        disposition = await driver.prompt(text)
         if disposition != "handled":
-            await self.retire_after_write(session_id, live.driver)  # type: ignore[union-attr]
+            await self.retire_after_write(session_id, driver)
         return disposition
 
+    async def _respawn_until_live(self, session_id: str) -> PiSession:
+        """Pickup under the spawn gate, judged on the fresh state: up to
+        two attempts, returning a live driver. None after two means the
+        fresh row decides — a still-resumable row is a process failure
+        (502), NOT the 409 'terminal' claim that would tell a client to
+        stop retrying a retry that wins; a terminal row is the typed
+        refusal (409, never a 500 on the driver-less Live)."""
+        for _ in range(2):
+            await self._respawn(session_id)
+            driver = self._live_driver(session_id)
+            if driver is not None:
+                return driver
+        row = self.cfg.registry.get(session_id)
+        if row is not None and row.state in (ALLOCATED, LIVE):
+            raise SpawnFailure(
+                f"{session_id}: respawned process exited before pickup")
+        raise SessionNotResumable(session_id, row.state if row else "GONE")
+
     async def _respawn(self, session_id: str) -> None:
+        """Respawn-on-pickup under the per-session spawn gate: one
+        process per session file at a time. Concurrent pickups share the
+        in-flight work task (the release() shielded-shared-task
+        precedent) — two respawns would put two processes on one file
+        and orphan the loser. Every pass re-checks liveness first, so a
+        second caller never closes and respawns the driver the first
+        just started; a rider whose in-flight task failed or ended
+        driver-less re-takes the gate and is judged on the fresh row,
+        never inheriting someone else's failure."""
+        while True:
+            if self._live_driver(session_id) is not None:
+                return  # already live: nothing to respawn
+            task = self._spawn_tasks.get(session_id)
+            if task is not None and not task.done():
+                # a respawn (or a probe spawn) is in flight: ride it
+                # out, then re-check from the top
+                try:
+                    await asyncio.shield(task)
+                except Exception:
+                    pass  # its failure is re-judged on the fresh row
+                continue
+            # the gate is free: take it. The re-get/create/assign below
+            # has no await between, so racing waiters never double-take.
+            task = self._spawn_tasks.get(session_id)
+            if task is None or task.done():
+                task = asyncio.get_running_loop().create_task(
+                    self._respawn_work(session_id))
+                self._spawn_tasks[session_id] = task
+                task.add_done_callback(
+                    lambda t, sid=session_id: self._spawn_task_done(sid, t))
+            # our own attempt: its failure is this pickup's failure
+            await asyncio.shield(task)
+            return
+
+    async def _respawn_work(self, session_id: str) -> None:
+        """The respawn itself, holding the gate — the only code that
+        puts a process on a session file. Liveness is re-checked at the
+        top (a driver started while a caller waited for the gate is kept,
+        never killed and respawned) and row + Live are re-checked after
+        the spawn (a release that won the race takes the driver with it)."""
+        if self.shutting_down:
+            raise RuntimeError("app is shutting down; respawns refused")
         row = self.cfg.registry.get(session_id)
         if row is None:
             raise KeyError(session_id)
@@ -717,6 +779,8 @@ class Lifecycle:
             raise SessionNotResumable(session_id, row.state)
         if not row.session_file:
             raise ValueError(f"{session_id}: no transcript to respawn from")
+        if self._live_driver(session_id) is not None:
+            return  # a live driver beat us to the gate: nothing to respawn
         live = self.live.get(session_id)
         slot_name = row.slot
         ident = slot_identity(slot_name)
@@ -765,6 +829,14 @@ class Lifecycle:
         except SpawnFailure:
             log.error("respawn of %s failed fatally: releasing", session_id)
             self.events.add(session_id, "spawn_fatal", "respawn failed; releasing")
+            # the failed driver is not on the Live, so release() would
+            # never close it: tear it down here (best effort — a failed
+            # start must still reach the release, the only cleanup path)
+            try:
+                await driver.shutdown(eof_grace=1, term_grace=1)
+                await driver.close()
+            except Exception:
+                pass
             await self.release(session_id, reason="fatal spawn error")
             raise
         # identity assert: the process must be on OUR session
@@ -774,9 +846,32 @@ class Lifecycle:
             raise RuntimeError(
                 f"identity assert failed: spawned on {st.get('sessionId')}, expected {session_id}"
             )
+        # a release (or shutdown) may have won under the spawn: it set
+        # the row terminal and popped the Live — discard the driver and
+        # refuse with the typed error the API maps to 409
+        row2 = self.cfg.registry.get(session_id)
+        if (row2 is None or row2.state not in (ALLOCATED, LIVE)
+                or self.live.get(session_id) is not live):
+            await driver.shutdown(eof_grace=1, term_grace=1)
+            await driver.close()
+            raise SessionNotResumable(
+                session_id, row2.state if row2 else "GONE")
         live.driver = driver
         self.cfg.registry.touch(session_id)
         self.events.add(session_id, "respawned", "transcript intact")
+
+    def _spawn_task_done(self, session_id: str, task: "asyncio.Task") -> None:
+        """Drop a finished gate entry. The identity check matters: a
+        fresh work task may have taken the gate before this callback
+        ran. A failed task is recorded here: a creator whose await was
+        cancelled never surfaces it, and without the record it would
+        surface at GC."""
+        if self._spawn_tasks.get(session_id) is task:
+            del self._spawn_tasks[session_id]
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None and not isinstance(exc, SessionNotResumable):
+                log.warning("spawn work for %s failed: %r", session_id, exc)
 
     # ------------------------------------------------------------------ #
     # probe                                                               #
@@ -784,14 +879,19 @@ class Lifecycle:
 
     async def probe(self, session_id: str, which: str = "messages") -> Any:
         """Reads of a session with no live process: short-lived RPC spawn
-        as the slot uid (concurrent probes coalesce), no model call,
-        results briefly cached."""
+        as the slot uid (concurrent probes coalesce; the spawn rides the
+        per-session spawn gate, so a probe never runs beside a respawn),
+        no model call, results briefly cached. A terminal row is refused
+        up front (409) — never spawned on, never served from the cache:
+        release() will never visit it again to drop a cached entry."""
         if which not in PROBES:
             raise ValueError(f"unknown probe {which!r}")
         row = self.cfg.registry.get(session_id)
         if row is None:
             raise KeyError(session_id)
-        if row.state == FREE or not row.session_file or not os.path.exists(row.session_file):
+        if row.state not in (ALLOCATED, LIVE):
+            raise SessionNotResumable(session_id, row.state)
+        if not row.session_file or not os.path.exists(row.session_file):
             raise ValueError(f"{session_id}: probe refused — no transcript (first-touch rule)")
         live = self.live.get(session_id)
         if live is not None and live.driver is not None and not live.driver.exited:
@@ -804,12 +904,22 @@ class Lifecycle:
         if fut is not None:
             return await fut
         fut = asyncio.get_running_loop().create_future()
+
+        def _mark_retrieved(f: "asyncio.Future") -> None:
+            # an exception set for a fut with no coalesced waiter would
+            # otherwise surface at GC as "never retrieved"
+            if not f.cancelled():
+                f.exception()
+
+        fut.add_done_callback(_mark_retrieved)
         self._probe_locks[key] = fut
         try:
-            result = await self._run_probe(session_id, which, row)
-            # terminal rows are never dropped by release(): caching for them
-            # would keep the result to the process's life
-            if row.state in (ALLOCATED, LIVE):
+            result = await self._gated_probe(session_id, which)
+            # re-read at write time: a row that went terminal under the
+            # probe must not cache — release() already dropped the entry,
+            # or (a crashed release) never will
+            row2 = self.cfg.registry.get(session_id)
+            if row2 is not None and row2.state in (ALLOCATED, LIVE):
                 self._probe_cache[key] = (time.time(), result)
             fut.set_result(result)
             return result
@@ -817,12 +927,54 @@ class Lifecycle:
             fut.set_exception(e)
             raise
         finally:
+            # a cancelled creator never resolves the fut: release a
+            # coalesced waiter instead of leaving it hung
+            if not fut.done():
+                fut.cancel()
             self._probe_locks.pop(key, None)
 
     async def _probe_via(self, driver: PiSession, which: str) -> Any:
         return await _probe_command(driver, which)
 
-    async def _run_probe(self, session_id: str, which: str, row: SessionRow) -> Any:
+    async def _gated_probe(self, session_id: str, which: str) -> Any:
+        """A probe spawn under the same per-session gate as respawns:
+        one process on a session file at a time. A probe that finds a
+        live driver reads through it (never a second process); one that
+        finds work in flight rides it out and re-checks from the top;
+        otherwise it takes the gate and runs its own short-lived spawn.
+        The ride re-judges on the fresh row rather than inheriting the
+        in-flight task's failure."""
+        while True:
+            driver = self._live_driver(session_id)
+            if driver is not None:
+                return await self._probe_via(driver, which)
+            task = self._spawn_tasks.get(session_id)
+            if task is not None and not task.done():
+                try:
+                    await asyncio.shield(task)
+                except Exception:
+                    pass
+                continue
+            task = self._spawn_tasks.get(session_id)
+            if task is None or task.done():
+                task = asyncio.get_running_loop().create_task(
+                    self._run_probe(session_id, which))
+                self._spawn_tasks[session_id] = task
+                task.add_done_callback(
+                    lambda t, sid=session_id: self._spawn_task_done(sid, t))
+            return await asyncio.shield(task)
+
+    async def _run_probe(self, session_id: str, which: str) -> Any:
+        # the row is re-read at action time: a row that went terminal
+        # while this probe waited for the gate is refused, not spawned on
+        row = self.cfg.registry.get(session_id)
+        if row is None:
+            raise KeyError(session_id)
+        if row.state not in (ALLOCATED, LIVE):
+            raise SessionNotResumable(session_id, row.state)
+        if not row.session_file or not os.path.exists(row.session_file):
+            raise ValueError(
+                f"{session_id}: probe refused — no transcript (first-touch rule)")
         live = self.live.get(session_id)
         sp = live.sp if live else SessionMountPaths.for_session(session_id, str(self.cfg.state.scratch))
         ident = slot_identity(row.slot)
@@ -830,6 +982,15 @@ class Lifecycle:
         driver = PiSession(launch, ident, cwd=sp.workdir)
         try:
             await asyncio.wait_for(driver.start(), 20)
+            # a release may have won under the spawn: its sweep already
+            # declared the slot clean — discard the probe process rather
+            # than let it outlive the release
+            row2 = self.cfg.registry.get(session_id)
+            if row2 is None or row2.state not in (ALLOCATED, LIVE):
+                await driver.shutdown(eof_grace=1, term_grace=1)
+                await driver.close()
+                raise SessionNotResumable(
+                    session_id, row2.state if row2 else "GONE")
             try:
                 return await asyncio.wait_for(_probe_command(driver, which), 20)
             finally:
@@ -1318,7 +1479,7 @@ class Lifecycle:
             return {"alive": True, "respawned": False}
         if not row.session_file:
             return {"alive": False, "respawned": False, "idle_no_transcript": True}
-        await self._respawn(session_id)
+        await self._respawn_until_live(session_id)
         return {"alive": True, "respawned": True}
 
     # ------------------------------------------------------------------ #
@@ -1616,7 +1777,10 @@ class Lifecycle:
         flight does NOT re-enter release_session — it shares the in-flight
         task and gets the same outcome. The shared task is shielded: one
         caller disconnecting — or a GC tick being cancelled — never
-        cancels the cleanup the other callers are waiting for."""
+        cancels the cleanup the other callers are waiting for. A release
+        of an already-FREE row is an idempotent no-op: a late racer (or
+        the fatal-spawn release behind a completed release) must not
+        InvalidTransition on the terminal row."""
         task = self._release_tasks.get(session_id)
         if task is not None and not task.done():
             return await asyncio.shield(task)
@@ -1630,20 +1794,26 @@ class Lifecycle:
     def _release_task_done(self, session_id: str, task: "asyncio.Task") -> None:
         """Drop a finished in-flight release entry. The identity check
         matters: a FRESH release may have registered a newer task before
-        this callback ran. A failed task whose callers are all gone is
-        logged here instead of surfacing at GC."""
+        this callback ran. A failed task is recorded here: a caller whose
+        await was cancelled never surfaces it, and without the record it
+        would surface at GC."""
         if self._release_tasks.get(session_id) is task:
             del self._release_tasks[session_id]
         if not task.cancelled():
             exc = task.exception()
             if exc is not None:
-                log.error("release %s failed with no waiting caller: %r",
-                          session_id, exc)
+                log.error("release %s failed: %r", session_id, exc)
 
     async def _release(self, session_id: str, *, reason: str = "user close") -> Any:
         row = self.cfg.registry.get(session_id)
         if row is None:
             raise KeyError(session_id)
+        if row.state == FREE:
+            # already released: idempotent no-op, not a FREE→DRAINING
+            # InvalidTransition (a stuck DRAINING row must still reach
+            # release_session — it is the operator's retry path)
+            return ReleaseOutcome(session_id=session_id, slot=row.slot,
+                                  released=False, quarantined=False)
         if row.slot not in self.cfg.pool.slots:
             # off-pool slot: refuse with the typed error the API maps to 4xx
             raise SlotOutsidePool(session_id, row.slot)
