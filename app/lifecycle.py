@@ -1580,11 +1580,47 @@ class Lifecycle:
             return live.driver
         return None
 
-    def _transcript_entries(self, session_id: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _disk_branch(path: str) -> list[dict[str, Any]]:
+        """Blocking disk pass (runs on a worker thread): read the session
+        file's entries and walk the active branch. Never touches the
+        registry — its sqlite connection is loop-thread-bound."""
+        return active_branch(read_entries(path))
+
+    def _row_session_file(self, session_id: str) -> str:
+        """The row's current session file ("" when the row is gone or has
+        none yet). Loop-thread only — the registry is loop-bound."""
         row = self.cfg.registry.get(session_id)
-        if row is None or not row.session_file:
-            return []
-        return read_entries(row.session_file)
+        return row.session_file if row is not None and row.session_file else ""
+
+    async def _disk_branch_for(self, session_id: str) -> list[dict[str, Any]]:
+        """Disk fallback: the active branch of the row's CURRENT file.
+
+        The blocking pass runs on a worker thread, so the loop is free
+        while it runs — a fork's swap + orphan unlink (both loop-thread)
+        can land there and leave the resolved path stale or gone. The
+        row is therefore re-read after each pass and the current file
+        read once more if it moved; a vanished orphan is an empty
+        branch, never a 500. One re-resolve — a fork storm converges on
+        the next fetch. The pre-check yield is load-bearing: the
+        to_thread await can complete WITHOUT one (a fast worker finishes
+        before wrap_future registers its callback), and a check that
+        never yields would read the pre-swap row and pass on the
+        abandoned branch."""
+        branch: list[dict[str, Any]] | None = []
+        for _ in range(2):
+            path = self._row_session_file(session_id)
+            try:
+                branch = await asyncio.to_thread(self._disk_branch, path)
+            except OSError:
+                branch = None  # the orphan was unlinked mid-read (a fork)
+            if branch is None:
+                continue
+            await asyncio.sleep(0)  # let queued loop work (a fork's swap)
+                                    # land before the verification read
+            if self._row_session_file(session_id) == path:
+                return branch
+        return branch if branch is not None else []
 
     @staticmethod
     def _branch_messages(branch: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1603,8 +1639,9 @@ class Lifecycle:
         if row is None:
             raise KeyError(session_id)
         driver = self._live_driver(session_id)
-        # cursor FIRST: the hub position before the entries read — the
-        # reverse order would skip a concurrent tail event. No hub (never
+        # cursor FIRST, on BOTH paths: the hub position before the
+        # entries read — the disk pass awaits, so a post-read re-read
+        # would skip the events published inside it. No hub (never
         # spawned, or released) → 0.
         hub = self.hub(session_id)
         cursor = hub.latest_id if hub is not None else 0
@@ -1631,11 +1668,10 @@ class Lifecycle:
                 "cursor": cursor,
                 "messages": self._branch_messages(list(reversed(chain))),
             }
-        branch = active_branch(self._transcript_entries(session_id))
-        hub = self.hub(session_id)
+        branch = await self._disk_branch_for(session_id)
         return {
             "leaf_id": branch[-1]["id"] if branch else None,
-            "cursor": hub.latest_id if hub is not None else 0,
+            "cursor": cursor,
             "messages": self._branch_messages(branch),
         }
 

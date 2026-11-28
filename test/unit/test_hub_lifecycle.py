@@ -29,6 +29,7 @@ process-shaped bits are faked, per the test_drain pattern.
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import time
 from types import SimpleNamespace
@@ -400,6 +401,78 @@ def test_fetch_messages_free_row_returns_zero_cursor_no_hub(tmp_path, monkeypatc
     assert out["cursor"] == 0
     assert out["messages"] == []
     assert lc._hubs == {}
+
+
+# ---------------------------------------------------------------------- #
+# fetch_messages: disk fallback (snapshot, cursor) atomicity              #
+# ---------------------------------------------------------------------- #
+
+
+def _entry_line(eid: str, parent, text: str) -> str:
+    return (json.dumps({"id": eid, "parentId": parent, "type": "message",
+                        "message": {"role": "user", "content": text}})
+            + "\n")
+
+
+def test_fetch_messages_disk_cursor_captured_before_read(tmp_path, monkeypatch):
+    """The disk fallback's (snapshot, cursor) pair is atomic server-side
+    (the UI resumes SSE from the cursor and trusts the pair — ui/src/
+    api.ts): the cursor is the hub position BEFORE the read, so an event
+    published DURING the to_thread pass — files_tick's files_changed
+    fires for a dead session with a watching tab — is absent from the
+    file snapshot yet still ahead of the cursor: the client receives it
+    on the SSE tail. A post-read cursor would skip it silently (the
+    cursor is inside the ring, so subscribe() raises no gap)."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    sid = "s-cursor"
+    f = tmp_path / "s-cursor.jsonl"
+    f.write_text(_entry_line("a1", None, "hi"))
+    _add_row(lc, sid, state=LIVE, session_file=str(f))
+
+    async def go():
+        hub = lc.hub(sid)
+        hub.publish("files_changed", {"phase": "pre"})
+        base = hub.latest_id
+        # queued before the cursor read: whatever yield of the pass it
+        # runs on, it lands ahead of the returned cursor
+        asyncio.get_running_loop().call_soon(
+            hub.publish, "files_changed", {"phase": "mid"})
+        out = await lc.fetch_messages(sid)
+        return hub, base, out
+
+    hub, base, out = _run(go())
+    assert out["cursor"] == base  # not the post-read position
+    mid = hub.events_after(out["cursor"])
+    assert len(mid) == 1 and "\"mid\"" in mid[0].data
+
+
+def test_fetch_messages_disk_rereads_file_swapped_during_read(
+        tmp_path, monkeypatch):
+    """A fork's swap + orphan unlink run on the loop thread and can land
+    inside the to_thread await, leaving the resolved path stale or gone
+    (the old tick-atomic get+read was immune to that window). The
+    fallback re-reads the row behind the pass's forced yield — a queued
+    swap has landed by check time — and follows the current file; a
+    vanished orphan is an empty branch at worst, never a 500. The swap
+    is queued before the fetch, so every read/unlink interleaving
+    converges on the new file here."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    sid = "s-swap"
+    old = tmp_path / "s-swap-old.jsonl"
+    new = tmp_path / "s-swap-new.jsonl"
+    old.write_text(_entry_line("a1", None, "old branch"))
+    new.write_text(_entry_line("b1", None, "new branch"))
+    _add_row(lc, sid, state=LIVE, session_file=str(old))
+
+    async def go():
+        asyncio.get_running_loop().call_soon(
+            lambda: (lc.cfg.registry.set_session_file(sid, str(new)),
+                     old.unlink()))
+        return await lc.fetch_messages(sid)
+
+    out = _run(go())
+    assert [m["id"] for m in out["messages"]] == ["b1"]
+    assert out["leaf_id"] == "b1"
 
 
 # ---------------------------------------------------------------------- #
