@@ -211,6 +211,7 @@ def main() -> int:
         HOST_DEPLOY_ENV_NAMES,
         TEST_SCOPED_ENV_NAMES,
     )
+    from app.iso.layout import CONTEXT_FILE_NAMES  # noqa: E402
 
     deploy_only = set(HOST_DEPLOY_ENV_NAMES)
     check(
@@ -387,11 +388,11 @@ def main() -> int:
     ctx_files = [
         p
         for p in list(ac.rglob("*")) + list((REPO / "app").rglob("*"))
-        if p.name in ("AGENTS.md", "CLAUDE.md")
+        if p.name in CONTEXT_FILE_NAMES
     ]
     check(
         not ctx_files,
-        "no AGENTS.md / CLAUDE.md in agent-config/ or app/ (context-file names)",
+        f"no context-file names in agent-config/ or app/ ({', '.join(CONTEXT_FILE_NAMES)})",
         str(ctx_files),
     )
     system_md = (ac / "SYSTEM.md").read_text()

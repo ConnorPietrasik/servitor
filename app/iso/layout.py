@@ -4,9 +4,11 @@ Two distinct kinds of path live here, and only here:
 
 1. **Image-baked guest paths** — defined by the guest image build
    (``deploy/guest/``); these constants mirror it. ``/opt/toolkit`` and
-   the session tree roots must stay free of AGENTS.md/SYSTEM.md/.pi
-   context files (they are overlay lowers / cwd ancestors of every
-   session).
+   the session tree roots must stay free of every name in
+   :data:`CONTEXT_FILE_NAMES` and :data:`SYSTEM_PROMPT_NAMES`, and of
+   any :data:`PROJECT_DIR_NAME` directory (they are overlay lowers /
+   cwd ancestors of every session, so a stray file there is a prompt
+   injection into every session).
 2. **State-volume areas** — relative to the state-volume root (the
    CLI's ``--state``). Computed by :func:`state_paths`; never hardcoded
    elsewhere. Every per-session area is one directory named by session id:
@@ -35,12 +37,6 @@ TOOLKIT_DIR = "/opt/toolkit"
 # pi-web-access install root. Created by the sync pipeline (stage + rename),
 # never baked into the image.
 PI_EXT_DIR = "/opt/pi-ext/pi-web-access"
-
-# npm prefix for the pinned pi install. The absolute CLI path is a constant in
-# the harness — never PATH resolution.
-PI_PREFIX = "/opt/servitor/pi"
-NODE_BIN = "/usr/bin/node"  # LTS, pinned by the image build
-PI_CLI_JS = f"{PI_PREFIX}/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
 
 # App install (baked into the image; sync updates only agent-config/ + lib/).
 APP_HOME = "/opt/servitor/app"
@@ -85,10 +81,31 @@ STATE_AREAS: tuple[str, ...] = (
     "sessions",
 )
 
-#: Context-file names that must never exist under the session tree root's
-#: ancestors or the toolkit lower (--no-context-files removes them from
-#: loading; the doctor asserts the chains are free of them).
-CONTEXT_FILE_NAMES: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md", ".pi")
+#: pi's context-file surface — the exact names pi loads as instructions
+#: from the agent dir, the cwd, and every cwd ancestor (all case
+#: variants; the set --no-context-files disables). The session trees
+#: and the toolkit lower must stay free of them: the launch flag is the
+#: control, the doctor and the contract lint are the belt.
+CONTEXT_FILE_NAMES: tuple[str, ...] = (
+    "AGENTS.override.md",
+    "AGENTS.md",
+    "AGENTS.MD",
+    "CLAUDE.md",
+    "CLAUDE.MD",
+)
+
+#: The system-prompt names. pi reads them only from the agent dir and a
+#: trusted project :data:`PROJECT_DIR_NAME`; the workdir ancestor chains
+#: stay free of them anyway, so a flag or resolution change cannot turn a
+#: stray file into a prompt override. (The synced agent-config carries
+#: SYSTEM.md BY DESIGN — inside each session's agent-dir, a subtree no
+#: gate walks.)
+SYSTEM_PROMPT_NAMES: tuple[str, ...] = ("SYSTEM.md", "APPEND_SYSTEM.md")
+
+#: The project config directory (trusted working dirs only; the launch
+#: line's --no-approve ignores it — the session trees stay free of it
+#: as well).
+PROJECT_DIR_NAME = ".pi"
 
 
 @dataclass(frozen=True)

@@ -39,7 +39,15 @@ import uuid
 
 from app.env import deployment_env, optional_env
 from app.iso import mounts as M
-from app.iso.layout import STATE_AREAS, SessionMountPaths, StatePaths, state_paths
+from app.iso.layout import (
+    CONTEXT_FILE_NAMES,
+    PROJECT_DIR_NAME,
+    STATE_AREAS,
+    SYSTEM_PROMPT_NAMES,
+    SessionMountPaths,
+    StatePaths,
+    state_paths,
+)
 from app.registry import LIVE
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,8 +57,6 @@ if TYPE_CHECKING:  # annotation-only forward reference (no runtime import)
     from app.rpc.session import PiSession
 
 PASS, FAIL, WARN, SKIP = "PASS", "FAIL", "WARN", "SKIP"
-
-CONTEXT_FILE_NAMES = ("AGENTS.md", "SYSTEM.md", "APPEND_SYSTEM.md")
 
 
 @dataclass
@@ -275,15 +281,16 @@ def check_toolkit_gen(rep: Report, toolkit: str) -> None:
 def check_ancestors(rep: Report, root: str, toolkit: str) -> None:
     bad: list[str] = []
     checked = 0
+    names = CONTEXT_FILE_NAMES + SYSTEM_PROMPT_NAMES
     for base in (root, toolkit):
         p = Path(base).resolve()
         while True:
             checked += 1
-            for name in CONTEXT_FILE_NAMES:
+            for name in names:
                 if (p / name).exists():
                     bad.append(str(p / name))
-            if (p / ".pi").is_dir():
-                bad.append(str(p / ".pi"))
+            if (p / PROJECT_DIR_NAME).is_dir():
+                bad.append(str(p / PROJECT_DIR_NAME))
             if p.parent == p:
                 break
             p = p.parent

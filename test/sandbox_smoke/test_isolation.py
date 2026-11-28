@@ -30,7 +30,14 @@ from app.delivery.service import Delivery
 from app.delivery.store import FileNotDelivered, SessionFiles
 from app.delivery.usage import area_usage
 from app.iso import configswap, mounts as M
-from app.iso.layout import STATE_AREAS, SessionMountPaths, state_paths
+from app.iso.layout import (
+    CONTEXT_FILE_NAMES,
+    PROJECT_DIR_NAME,
+    STATE_AREAS,
+    SYSTEM_PROMPT_NAMES,
+    SessionMountPaths,
+    state_paths,
+)
 from app.iso.release import area_footprint
 from app.iso.spawn import slot_identity
 from app.iso.sweep import sweep_by_owner
@@ -49,7 +56,6 @@ def iso_env(run_root):
     toolkit = run_root / "toolkit"
     toolkit.mkdir(exist_ok=True)
     (toolkit / "toolkit-file.txt").write_text("lower file\n")
-    (toolkit / "AGENTS.md.must.not.exist").unlink(missing_ok=True)
     # a minimal config source for the versioned lower (mounts don't care
     # about the model — no spawn happens in this suite)
     cfgsrc = run_root / "cfgsrc"
@@ -476,17 +482,21 @@ def test_config_swap_atomicity_live_lower_untouched(iso_env):
 
 
 def test_ancestor_chain_free_of_context_files(iso_env):
-    """The session tree root's ancestor chain (workdir → /) must contain
-    no AGENTS.md/CLAUDE.md/.pi (doctor asserts; the launch flag removes
-    them from loading — this is the belt)."""
+    """The live workdir's ancestor chain (workdir → /) must contain no
+    context-file / system-prompt names and no .pi directory — the doctor
+    asserts the same set on the state-root and toolkit chains; the launch
+    flags are the control, these checks are the belt."""
     sp, ops, _ = _mount_session(iso_env, "s-ancestors")
     try:
         p = Path(sp.workdir)
         bad = []
+        names = (*CONTEXT_FILE_NAMES, *SYSTEM_PROMPT_NAMES)
         while True:
-            for name in ("AGENTS.md", "CLAUDE.md", ".pi"):
+            for name in names:
                 if (p / name).exists():
                     bad.append(str(p / name))
+            if (p / PROJECT_DIR_NAME).is_dir():
+                bad.append(str(p / PROJECT_DIR_NAME))
             parent = p.parent
             if parent == p:
                 break
