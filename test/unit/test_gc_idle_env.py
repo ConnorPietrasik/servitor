@@ -99,6 +99,22 @@ def test_gc_idle_days_defaults_to_14_without_env(monkeypatch):
     assert app.lc.cfg.gc_idle_days == 14.0
 
 
+def test_idle_kill_sec_env_reaches_lifecycle(monkeypatch):
+    """The idle-kill threshold (the product policy: a settled process
+    dies after its idle window, a run in flight never) must reach the
+    lifecycle, not die at the Config -> LifecycleConfig boundary."""
+    monkeypatch.setenv("SERVITOR_IDLE_KILL_SEC", "1800")
+    app = _run_http(monkeypatch)
+    assert app.lc.cfg.idle_kill_sec == 1800
+
+
+def test_idle_kill_sec_defaults_to_3600_without_env(monkeypatch):
+    """Unset (the default deployment): the documented 1 h default holds."""
+    monkeypatch.delenv("SERVITOR_IDLE_KILL_SEC", raising=False)
+    app = _run_http(monkeypatch)
+    assert app.lc.cfg.idle_kill_sec == 3600
+
+
 def test_sse_ring_bytes_env_reaches_lifecycle(monkeypatch):
     """The sibling wiring that already worked (the pattern this fix
     mirrors) — keeps both caps asserted in one place. The global stream's

@@ -70,11 +70,12 @@ are the `deploy/*.sh` scripts — there is no host `servitorctl`.
   (chattr +i) ⇒ release quarantines the slot; visible in the session
   list (the row stays `draining` on the quarantined slot); retryable;
   never reused before clean.
-- **disk pressure**: fill `scratch/` ⇒ oldest non-stable non-running
-  sessions released until headroom; `lib/` untouched.
-- **slot pressure**: 16 live sessions ⇒ oldest non-stable non-running
-  released; 16 running ⇒ new session is refused (503, no slot and
-  nothing releasable); retry later.
+- **disk pressure**: fill `scratch/` ⇒ non-stable sessions with no run
+  in flight released, largest hold first, until headroom; `lib/`
+  untouched.
+- **slot pressure**: 16 live sessions ⇒ oldest non-stable session with
+  no run in flight released; all 16 stable or running ⇒ new session
+  refused (503, no slot and nothing releasable); retry later.
 - **GC timer**: idle >14 d non-stable released; stable never.
 - **soak**: long run with the phone disconnected/locked mid-run — nothing
   cancelled (the run does not need a client); reattach = fetch.

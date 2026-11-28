@@ -179,6 +179,7 @@ def _lc(tmp_path, grace: float, events: list | None = None) -> Lifecycle:
     # the sweep loop is cancelled with the GC loop.
     lc.global_hub = SseHub("*")
     lc._files_task = None
+    lc._idle_kill_task = None
     lc.files = FileWatch()
     lc.usage = UsageMeter(str(tmp_path))
     return lc

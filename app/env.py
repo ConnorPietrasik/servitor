@@ -31,6 +31,7 @@ ENV_NAMES: tuple[str, ...] = (
     "SERVITOR_BROWSER_ORIGIN",  # the one origin allowed to use the API from a browser (CORS)
     # lifecycle / delivery (ops parameters, never capability caps)
     "SERVITOR_GC_IDLE_DAYS",
+    "SERVITOR_IDLE_KILL_SEC",  # settled-process reclaim: kill threshold (default 1 h)
     "SERVITOR_DRAIN_GRACE_SECS",
     "SERVITOR_HEARTBEAT_SECS",
     "SERVITOR_SSE_RING_BYTES",  # per-session SSE delivery cap (memory bound; default 50 MB)
@@ -94,6 +95,7 @@ class Config:
     # state volume root (local, non-overlay fs); from the --state flag
     root: str
     gc_idle_days: int = 14
+    idle_kill_sec: int = 3600
     heartbeat_secs: int = 15
     sse_ring_bytes: int | None = None  # None = 50 MB default
     files_sweep_sec: int = 4
@@ -168,6 +170,7 @@ def load_http_config(env: Mapping[str, str] | None = None, *, root: str) -> Conf
         browser_origin=_optional(env, "SERVITOR_BROWSER_ORIGIN"),
         root=root,
         gc_idle_days=_int(env, "SERVITOR_GC_IDLE_DAYS", 14),
+        idle_kill_sec=_int(env, "SERVITOR_IDLE_KILL_SEC", 3600),
         heartbeat_secs=_int(env, "SERVITOR_HEARTBEAT_SECS", 15),
         sse_ring_bytes=_optional_int(env, "SERVITOR_SSE_RING_BYTES"),
         files_sweep_sec=_int(env, "SERVITOR_FILES_SWEEP_SEC", 4),

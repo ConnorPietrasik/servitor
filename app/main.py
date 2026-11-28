@@ -292,6 +292,7 @@ class App:
         # the guest unit passes only --state/--config-src: without this the
         # CLI defaults would silently win over the env file
         self.lc.cfg.gc_idle_days = cfg.gc_idle_days
+        self.lc.cfg.idle_kill_sec = cfg.idle_kill_sec
         self.lc.cfg.files_sweep_sec = cfg.files_sweep_sec
         self.lc.cfg.stable_grace_sec = cfg.stable_grace_sec
         self.lc.files.grace = float(cfg.stable_grace_sec)

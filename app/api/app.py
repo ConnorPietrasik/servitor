@@ -420,6 +420,11 @@ def build_app(app_state, cfg) -> FastAPI:
         # starts it: a delta with no SSE consumer anywhere is waste, and the
         # stdio front door has none.
         app_state.lc.start_files()
+        # settled-process reclaim: a run in flight is never touched, a
+        # settled process dies after cfg.idle_kill_sec (the next pickup
+        # respawns). The eviction filters are correct with or without
+        # it; this is what returns idle processes to the host.
+        app_state.lc.start_idle_kill()
         _install_http_stop_handler(app_state)
         yield
         await app_state.lc.shutdown(cause="app stop")

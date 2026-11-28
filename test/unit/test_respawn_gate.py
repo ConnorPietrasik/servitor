@@ -285,7 +285,14 @@ async def test_release_winning_the_respawn_race_is_typed(tmp_path, monkeypatch):
     GateDriver.reset(0.08)
 
     async def release_after():
-        await asyncio.sleep(0.03)
+        # the release lands under the in-flight spawn: it starts once the
+        # Live is published (the window's open) — never on a wall-clock
+        # guess, which a GC pause can beat (a >30 ms collection lands the
+        # release before the spawn and the driver is never made)
+        for _ in range(1000):
+            if SID in lc.live:
+                break
+            await asyncio.sleep(0.001)
         await lc.release(SID, reason="race test")
 
     results = await asyncio.gather(
@@ -315,9 +322,11 @@ async def test_release_winning_in_the_scan_window_does_not_kill_stale_uid(tmp_pa
     lc._make_driver = lambda sid, sf, live: GateDriver()
     GateDriver.reset(0.0)
     killed: list[tuple[int, list[int]]] = []
+    scanning: list[int] = []
 
     def fake_pids(uid):
         # widen the scan's window so the release lands in it
+        scanning.append(1)
         time.sleep(0.05)
         return [4242]
 
@@ -327,7 +336,13 @@ async def test_release_winning_in_the_scan_window_does_not_kill_stale_uid(tmp_pa
         lambda uid, pids: killed.append((uid, list(pids))))
 
     async def release_after():
-        await asyncio.sleep(0.01)
+        # the release wins in the scan's window: it starts once the scan
+        # is RUNNING in its thread (recorded) — never on a wall-clock
+        # guess, which a GC pause can beat
+        for _ in range(1000):
+            if scanning:
+                break
+            await asyncio.sleep(0.001)
         await lc.release(SID, reason="race test")
 
     prompt_res, release_res = await asyncio.gather(
@@ -401,7 +416,14 @@ async def test_release_winning_in_the_kill_window_drops_the_publish(tmp_path, mo
     monkeypatch.setattr(lcmod, "kill_pids_of_uid", slow_kill)
 
     async def release_after():
-        await asyncio.sleep(0.01)
+        # the release wins in the kill's window: it starts once the kill
+        # has RUN (recorded) — never on a wall-clock guess, which a GC
+        # pause can beat (a >10 ms collection lands the release before
+        # the prompt's re-check and the kill never runs)
+        for _ in range(1000):
+            if killed:
+                break
+            await asyncio.sleep(0.001)
         await lc.release(SID, reason="race test")
 
     prompt_res, release_res = await asyncio.gather(

@@ -60,6 +60,10 @@ DISK_PRESSURE_FRACTION = 0.90
 #: FREE-row retention (rows are API-gone; kept for operator/doctor visibility, then registry GC drops them)
 FREE_ROW_RETENTION_SEC = 7 * 86_400.0
 
+#: idle-kill tick cadence: how often the settled-process question is asked
+#: (the kill threshold itself is cfg.idle_kill_sec)
+IDLE_KILL_TICK_SEC = 60.0
+
 #: The app-wide stream's capability: what the sessions list is entitled to
 #: receive. Ingress points mirror a record to the global hub ONLY when its
 #: type is listed here (allow-listed, never blanket), and the list is
@@ -267,6 +271,7 @@ class Lifecycle:
         self._spawn_tasks: dict[str, asyncio.Task] = {}
         self.shutting_down = False
         self._gc_task: Optional[asyncio.Task] = None
+        self._idle_kill_task: Optional[asyncio.Task] = None
         self._update_task: Optional[asyncio.Task] = None
 
     def hub(self, session_id: str) -> "SseHub | None":
@@ -562,12 +567,13 @@ class Lifecycle:
         self, display_name: str | None = None, strict: bool = False
     ) -> dict:
         """Allocate slot + mounts + first spawn. Under slot pressure,
-        release the oldest non-stable non-running; if none is releasable
-        the start is REFUSED (NoFreeSlot → 503). There is no queue: a
-        parked row has no end state (nothing could wake it, and with no
-        slot it could not be released either). ``strict`` pins the session
-        to the read-only launch line (see app.rpc.launch) — create-time,
-        immutable: the registry row carries it across respawn/probe."""
+        release the oldest non-stable session with no run in flight; if
+        none is releasable the start is REFUSED (NoFreeSlot → 503).
+        There is no queue: a parked row has no end state (nothing could
+        wake it, and with no slot it could not be released either).
+        ``strict`` pins the session to the read-only launch line (see
+        app.rpc.launch) — create-time, immutable: the registry row carries
+        it across respawn/probe."""
         if self.shutting_down:
             raise RuntimeError("app is shutting down")
         session_id = _new_session_id()
@@ -580,8 +586,9 @@ class Lifecycle:
                 slot = self.cfg.pool.allocate(session_id)
             else:
                 raise NoFreeSlot(
-                    "all slots are live sessions (running or awaiting "
-                    "release) and none is releasable — try again later"
+                    "all slots are held by live sessions and none is "
+                    "releasable — stable sessions and sessions with a run "
+                    "in flight are never candidates — try again later"
                 )
         assert slot is not None
         self.cfg.registry.upsert_session(
@@ -883,6 +890,10 @@ class Lifecycle:
             raise SessionNotResumable(
                 session_id, row2.state if row2 else "GONE")
         live.driver = driver
+        # the fresh process settles nothing yet: the predecessor's
+        # settle time must not make it idle-kill eligible on the next
+        # tick (the tick exempts a process with no settled history)
+        live.last_settled = None
         self.cfg.registry.touch(session_id)
         self.events.add(session_id, "respawned", "transcript intact")
 
@@ -1050,16 +1061,39 @@ class Lifecycle:
     # idle-kill                                                           #
     # ------------------------------------------------------------------ #
 
+    def start_idle_kill(self) -> None:
+        """Start the settled-process reclaim loop (idempotent). Only the
+        HTTP front door starts it: the stdio door drives the tick by
+        command, and a deployment has no operator at the stdin."""
+        if self._idle_kill_task is None:
+            self._idle_kill_task = asyncio.get_running_loop().create_task(
+                self._idle_kill_loop()
+            )
+
+    async def _idle_kill_loop(self) -> None:
+        while True:
+            await asyncio.sleep(IDLE_KILL_TICK_SEC)
+            try:
+                await self.idle_kill_tick()
+            except Exception:
+                log.exception("idle-kill tick failed")
+
     async def idle_kill_tick(self) -> list[str]:
         """Settled-only idle kill (1 h default), via the ladder; never
         unmounts — mounts survive and the next pickup respawns. A run in
-        progress, a watched session, or a process with no settled history
-        is never eligible."""
+        progress, a watched session, a release in flight, or a process
+        with no settled history is never eligible."""
         if self.shutting_down:
             return []
         now = time.time()
         killed: list[str] = []
         for session_id, live in list(self.live.items()):
+            row = self.cfg.registry.get(session_id)
+            if row is None or row.state != LIVE:
+                # a release in flight owns the driver's ladder: joining
+                # it with a second shutdown() would escalate it (that
+                # call skips the closed stdin and lands on TERM)
+                continue
             d = live.driver
             if d is None or d.exited or d.exit_code is not None:
                 continue
@@ -1104,6 +1138,9 @@ class Lifecycle:
         if self._files_task is not None:
             self._files_task.cancel()
             self._files_task = None
+        if self._idle_kill_task is not None:
+            self._idle_kill_task.cancel()
+            self._idle_kill_task = None
         grace = self.cfg.shutdown_grace_sec
         term_grace = min(10.0, grace)
         probe_cap = min(10.0, grace)
@@ -1446,12 +1483,13 @@ class Lifecycle:
                 log.exception("gc tick failed")
 
     async def gc_tick(self) -> list[str]:
-        """Release sessions idle > gc_idle_days (not stable, not running);
-        reclaim unreferenced blobs and staged uploads past their TTL, and
-        config versions no session pins (release step 6.5 prunes per
-        release; this is the orphan sweep); sweep abandoned fork transcripts
-        past the orphan grace; disk pressure releases the oldest non-stable
-        until headroom; registry GC drops FREE rows past the retention."""
+        """Release sessions idle > gc_idle_days (not stable, no run in
+        flight); reclaim unreferenced blobs and staged uploads past their
+        TTL, and config versions no session pins (release step 6.5 prunes
+        per release; this is the orphan sweep); sweep abandoned fork
+        transcripts past the orphan grace; disk pressure releases the
+        oldest non-stable until headroom; registry GC drops FREE rows past
+        the retention."""
         if self.shutting_down:
             return []
         released: list[str] = []
@@ -1470,7 +1508,7 @@ class Lifecycle:
                 continue
             if row.slot not in owned:
                 continue
-            if self._is_running(row.id):
+            if self._run_in_flight(row.id):
                 continue
             if row.last_activity > cutoff:
                 continue
@@ -1478,13 +1516,14 @@ class Lifecycle:
             if res.released:
                 released.append(row.id)
         # disk pressure: release by what a session HOLDS, largest first
-        # (age alone is the wrong order); stable and running sessions are
-        # never candidates, and neither is a keep (it lives outside every
-        # session area)
+        # (age alone is the wrong order); stable sessions and runs in
+        # flight are never candidates, and neither is a keep (it lives
+        # outside every session area)
         if await asyncio.to_thread(self._disk_near_full):
             candidates = [
                 r for r in self.cfg.registry.list_sessions()
-                if r.state == LIVE and r.slot in owned and not r.stable and not self._is_running(r.id)
+                if r.state == LIVE and r.slot in owned and not r.stable
+                and not self._run_in_flight(r.id)
             ]
             for row, (files, nbytes) in await asyncio.to_thread(self._eviction_order, candidates):
                 if not await asyncio.to_thread(self._disk_near_full):
@@ -1504,11 +1543,18 @@ class Lifecycle:
             log.info("registry GC: dropped %d released row(s) past retention", dropped)
         return released
 
-    def _is_running(self, session_id: str) -> bool:
+    def _run_in_flight(self, session_id: str) -> bool:
+        """A run is in flight: process live, a prompt accepted, not yet
+        settled. The eviction filters veto on THIS, not on process
+        liveness — a settled process is reclaimable (the next pickup
+        respawns), and a dead process is by definition not running
+        anything (a mid-run crash leaves run_active stale-True, so the
+        exited check carries that case). The API's busy flag and
+        any_run_active() compute the same predicate."""
         live = self.live.get(session_id)
         if live is None or live.driver is None or live.driver.exited:
             return False
-        return True
+        return live.driver.run_active
 
     async def ensure_alive(self, session_id: str) -> dict:
         """Panel action `start`: make sure the session's process is up.
@@ -1779,15 +1825,16 @@ class Lifecycle:
         return (used / total) >= DISK_PRESSURE_FRACTION
 
     async def _release_oldest_for_pressure(self) -> bool:
-        """Slot pressure: release the oldest non-stable non-running
-        session. All running ⇒ False (the start is refused)."""
+        """Slot pressure: release the oldest non-stable session with no
+        run in flight. Empty candidate set ⇒ False (the start is
+        refused)."""
         owned = set(self.cfg.pool.slots)
         candidates = sorted(
             (
                 r
                 for r in self.cfg.registry.list_sessions()
                 if r.state in (ALLOCATED, LIVE) and r.slot in owned
-                and not r.stable and not self._is_running(r.id)
+                and not r.stable and not self._run_in_flight(r.id)
             ),
             key=lambda r: r.last_activity,
         )

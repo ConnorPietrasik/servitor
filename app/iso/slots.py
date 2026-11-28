@@ -1,8 +1,8 @@
 """16 static slot uids.
 
-One per LIVE session (running or awaiting release); a stable session pins
-its slot until closed. Uids are discovered from the passwd database (created
-at guest image build) — never hardcoded. ``$HOME`` follows the uid, not an
+One per LIVE session (a run in flight or a settled process); a stable
+session pins its slot until closed. Uids are discovered from the passwd
+database (created at guest image build) — never hardcoded. ``$HOME`` follows the uid, not an
 env var. Signals are uid-gated, not cgroup-gated.
 """
 from __future__ import annotations
@@ -15,8 +15,9 @@ from app.iso.layout import SLOT_HOME, SLOT_NAMES
 
 
 class NoFreeSlot(RuntimeError):
-    """No free slot: release the oldest non-stable non-running session
-    (the caller's policy); if none is releasable the start is refused."""
+    """No free slot: release the oldest non-stable session with no run
+    in flight (the caller's policy); if none is releasable the start is
+    refused."""
 
 
 class SlotQuarantined(RuntimeError):
@@ -103,8 +104,8 @@ class SlotPool:
                 s.stable = stable
                 return s
         raise NoFreeSlot(
-            "all 16 slots are live sessions (running or awaiting release); "
-            "release the oldest non-stable non-running session, or refuse the start"
+            "all 16 slots are live sessions; release the oldest non-stable "
+            "session with no run in flight, or refuse the start"
         )
 
     def mark_cleaning(self, session_id: str) -> Slot:
