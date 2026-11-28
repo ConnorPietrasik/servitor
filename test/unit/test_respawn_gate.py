@@ -11,10 +11,16 @@ the same gate — a probe never runs beside a respawn (it reads through
 the driver a respawn leaves behind). A release landing under an
 in-flight spawn has the driver discarded and meets every caller with
 the typed SessionNotResumable (409), never AttributeError → 500; a
-fatal spawn tears down its own driver (release() would never see it —
-it is not on the Live) and still reaches the release; a respawned
-process that dies before pickup surfaces as the process failure it is,
-never the 409 "terminal" claim on a still-live row.
+release that wins in the stray scan's thread hop is refused before the
+kill (the freed slot may already be another session's), and the kill
+itself is pid-scoped — exactly the scanned pids, never a uid rescan
+that could strike the session owning the slot in the grace window; a
+discard unpublishes the Live a racing release's live read missed (its
+mounts unmounted, the entry popped — a FREE row gets no second
+release); a fatal spawn tears down its own driver (release() would
+never see it — it is not on the Live) and still reaches the release; a
+respawned process that dies before pickup surfaces as the process
+failure it is, never the 409 "terminal" claim on a still-live row.
 
 Root-free: real registry (sqlite in tmp_path) + real Lifecycle; the
 process-shaped bits are faked, per the unit-suite pattern.
@@ -22,6 +28,7 @@ process-shaped bits are faked, per the unit-suite pattern.
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -296,6 +303,117 @@ async def test_release_winning_the_respawn_race_is_typed(tmp_path, monkeypatch):
     assert GateDriver.alive() == 0
     assert lc.cfg.registry.get(SID).state == FREE
     assert SID not in lc.live
+
+
+async def test_release_winning_in_the_scan_window_does_not_kill_stale_uid(tmp_path, monkeypatch):
+    """A release that wins while the stray scan runs in its thread
+    frees the slot: the pre-kill row re-check refuses with the typed
+    SessionNotResumable (409) and the kill never runs — the uid may
+    already be another session's, and release's own stray kill covers
+    it anyway."""
+    lc, _ = _make_lc(tmp_path, monkeypatch)
+    lc._make_driver = lambda sid, sf, live: GateDriver()
+    GateDriver.reset(0.0)
+    killed: list[tuple[int, list[int]]] = []
+
+    def fake_pids(uid):
+        # widen the scan's window so the release lands in it
+        time.sleep(0.05)
+        return [4242]
+
+    monkeypatch.setattr(Lifecycle, "_pids_of_uid", staticmethod(fake_pids))
+    monkeypatch.setattr(
+        lcmod, "kill_pids_of_uid",
+        lambda uid, pids: killed.append((uid, list(pids))))
+
+    async def release_after():
+        await asyncio.sleep(0.01)
+        await lc.release(SID, reason="race test")
+
+    prompt_res, release_res = await asyncio.gather(
+        lc.prompt(SID, "hi"), release_after(), return_exceptions=True)
+    assert release_res is None
+    assert isinstance(prompt_res, SessionNotResumable)
+    assert killed == []  # the stale uid is never killed
+    assert len(GateDriver.made) == 0  # no process on a freed slot
+    assert lc.cfg.registry.get(SID).state == FREE
+
+
+async def test_stray_kill_is_pid_scoped_and_spawn_proceeds(tmp_path, monkeypatch):
+    """A stray on the slot uid with the row still ours: the kill strikes
+    exactly the scanned pids (a uid rescan would outlive the re-check)
+    and the respawn proceeds on the same slot."""
+    lc, _ = _make_lc(tmp_path, monkeypatch)
+    lc._make_driver = lambda sid, sf, live: GateDriver()
+    GateDriver.reset(0.0)
+    killed: list[tuple[int, list[int]]] = []
+
+    monkeypatch.setattr(
+        Lifecycle, "_pids_of_uid", staticmethod(lambda uid: [4242]))
+    monkeypatch.setattr(
+        lcmod, "kill_pids_of_uid",
+        lambda uid, pids: killed.append((uid, list(pids))))
+
+    assert await lc.prompt(SID, "hi") == "handled"
+    assert killed == [(9001, [4242])]  # exactly the scan's pids, our uid
+    assert len(GateDriver.made) == 1
+    assert lc.cfg.registry.get(SID).state == LIVE
+
+
+async def test_release_winning_in_the_kill_window_drops_the_publish(tmp_path, monkeypatch):
+    """A release that wins while the kill runs in its thread lands in a
+    window the re-check cannot see: the kill still strikes only the
+    scanned pids (never a uid rescan), and the discard unpublishes the
+    Live the release's live read missed — its mounts unmounted, the
+    entry popped (a FREE row gets no second release)."""
+    lc, _ = _make_lc(tmp_path, monkeypatch)
+    lc._make_driver = lambda sid, sf, live: GateDriver()
+    GateDriver.reset(0.0)
+    sp = SessionMountPaths.for_session(SID, str(lc.cfg.state.scratch))
+    # the workdir is NOT up: the respawn must mount it, so the publish
+    # carries ops the racing release never owed
+    lc.cfg.registry.set_config_version(SID, "v1")
+    (tmp_path / "config" / "v1").mkdir(parents=True, exist_ok=True)
+    mounted: set[str] = set()
+    monkeypatch.setattr(M, "mounted_targets", lambda: set(mounted))
+    monkeypatch.setattr(M, "ensure_session_dirs", lambda sp_, st: None)
+
+    def fake_mount(sp_, lower, st, uid, gid, toolkit):
+        mounted.add(sp_.workdir)
+        return [M.MountOp("overlay", sp_.workdir, "lowerdir=/x")]
+
+    monkeypatch.setattr(M, "mount_session", fake_mount)
+    unmounted: list[str] = []
+
+    def fake_unmount(ops):
+        unmounted.extend(op.target for op in ops)
+        return []
+
+    monkeypatch.setattr(M, "aunmount_all_safe", fake_unmount)
+    killed: list[tuple[int, list[int]]] = []
+
+    def slow_kill(uid, pids):
+        killed.append((uid, list(pids)))
+        time.sleep(0.05)  # widen the kill's window so the release lands in it
+
+    monkeypatch.setattr(
+        Lifecycle, "_pids_of_uid", staticmethod(lambda uid: [4242]))
+    monkeypatch.setattr(lcmod, "kill_pids_of_uid", slow_kill)
+
+    async def release_after():
+        await asyncio.sleep(0.01)
+        await lc.release(SID, reason="race test")
+
+    prompt_res, release_res = await asyncio.gather(
+        lc.prompt(SID, "hi"), release_after(), return_exceptions=True)
+    assert release_res is None
+    assert isinstance(prompt_res, SessionNotResumable)
+    assert killed == [(9001, [4242])]  # the scanned pids only, once
+    d = GateDriver.made[0]
+    assert d.shutdown_calls >= 1 and d.close_calls >= 1  # discarded
+    assert unmounted == [sp.workdir]  # the racing release never owed it
+    assert SID not in lc.live
+    assert lc.cfg.registry.get(SID).state == FREE
 
 
 async def test_double_crash_is_process_failure_not_terminal_409(tmp_path, monkeypatch):

@@ -172,6 +172,50 @@ def kill_strays_by_uid(uid: int, *, term_grace: float = 2.0) -> list[int]:
     return pids + survivors
 
 
+def _pid_alive_of_uid(pid: int, uid: int) -> bool:
+    """pid is alive AND real-uid-owned by uid — a liveness test that
+    tolerates pid reuse: a recycled pid under another uid is settled."""
+    try:
+        with open(f"/proc/{pid}/status", "rb") as f:
+            for line in f:
+                if line.startswith(b"Uid:"):
+                    return int(line.split()[1]) == uid
+    except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError):
+        return False
+    return False
+
+
+def kill_pids_of_uid(uid: int, pids: list[int], *, term_grace: float = 2.0) -> list[int]:
+    """Kill exactly ``pids`` — the caller's scan of ``uid`` — TERM first,
+    KILL after grace. No uid rescan: the caller's ownership of the uid
+    can end while the grace runs (a release frees the slot in the scan's
+    window), and a rescan would strike the session that owns it now.
+    A pid that is gone, or recycled to another uid, is settled; reuse to
+    the same uid is still this slot's. Returns the pids signalled."""
+    import os as _os
+    import signal
+    import time
+
+    live = [p for p in pids if _pid_alive_of_uid(p, uid)]
+    for pid in live:
+        try:
+            _os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    if live:
+        deadline = time.monotonic() + term_grace
+        while time.monotonic() < deadline and any(_pid_alive_of_uid(p, uid) for p in live):
+            time.sleep(0.05)
+    survivors = [p for p in live if _pid_alive_of_uid(p, uid)]
+    for pid in survivors:
+        try:
+            _os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        time.sleep(0.02)
+    return live
+
+
 def _pids_of_uid(uid: int) -> list[int]:
     out: list[int] = []
     for entry in os.listdir("/proc"):

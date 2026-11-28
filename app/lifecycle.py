@@ -20,7 +20,7 @@ from app.iso.configswap import require_active_dir
 from app.iso.layout import SessionMountPaths, StatePaths
 from app.iso.slots import NoFreeSlot, SlotOutsidePool, SlotPool
 from app.iso.spawn import slot_identity
-from app.iso.sweep import kill_strays_by_uid
+from app.iso.sweep import kill_pids_of_uid, kill_strays_by_uid
 from app.iso.release import ReleaseOutcome, area_footprint, pinned_versions, release_session
 from app.api.sse import SseHub
 from app.api.transcript import (
@@ -766,8 +766,15 @@ class Lifecycle:
         """The respawn itself, holding the gate — the only code that
         puts a process on a session file. Liveness is re-checked at the
         top (a driver started while a caller waited for the gate is kept,
-        never killed and respawned) and row + Live are re-checked after
-        the spawn (a release that won the race takes the driver with it)."""
+        never killed and respawned); the row is re-checked before the
+        stray kill (a release that won in the scan's window frees the
+        slot — the stale uid may now be another session's); and row +
+        Live are re-checked after the spawn (a release that won the race
+        takes the driver with it). The scan and the kill run in threads:
+        the kill's TERM grace blocks up to ~2 s and must not stall the
+        loop — and that yield is what opens the windows the re-checks
+        guard. A discarded or fatal publish is unpublished by the same
+        path (_drop_live_entry) — the racing release never owed it."""
         if self.shutting_down:
             raise RuntimeError("app is shutting down; respawns refused")
         row = self.cfg.registry.get(session_id)
@@ -785,10 +792,23 @@ class Lifecycle:
         slot_name = row.slot
         ident = slot_identity(slot_name)
 
-        # kill a live process on the slot uid before respawning
-        stray = self._pids_of_uid(ident.uid)
+        # kill a live process on the slot uid before respawning.
+        # Runs in a thread: a blocking proc scan (release() precedent).
+        stray = await asyncio.to_thread(self._pids_of_uid, ident.uid)
         if stray:
-            kill_strays_by_uid(ident.uid)
+            # the scan yielded to the loop: a release that won there
+            # frees the slot, and the stale-uid kill would take down
+            # whatever session now owns it. Refuse on the fresh row
+            # (the API maps to 409) — release's step-3 stray kill covers
+            # the uid, so nothing is owed.
+            row = self.cfg.registry.get(session_id)
+            if row is None or row.state not in (ALLOCATED, LIVE):
+                raise SessionNotResumable(
+                    session_id, row.state if row else "GONE")
+            # pid-scoped, not a uid rescan: the kill's grace outlives the
+            # re-check, and a rescan would strike a session that took the
+            # slot in the window
+            await asyncio.to_thread(kill_pids_of_uid, ident.uid, stray)
 
         if live is None:
             sp = SessionMountPaths.for_session(session_id, str(self.cfg.state.scratch))
@@ -837,6 +857,11 @@ class Lifecycle:
                 await driver.close()
             except Exception:
                 pass
+            # unpublish before the release: a release racing this spawn
+            # may have read self.live before the publish and never owed
+            # the entry's unmount — and the release below sees no entry,
+            # so its area delete meets unmounted paths
+            await self._drop_live_entry(session_id, live)
             await self.release(session_id, reason="fatal spawn error")
             raise
         # identity assert: the process must be on OUR session
@@ -854,11 +879,28 @@ class Lifecycle:
                 or self.live.get(session_id) is not live):
             await driver.shutdown(eof_grace=1, term_grace=1)
             await driver.close()
+            await self._drop_live_entry(session_id, live)
             raise SessionNotResumable(
                 session_id, row2.state if row2 else "GONE")
         live.driver = driver
         self.cfg.registry.touch(session_id)
         self.events.add(session_id, "respawned", "transcript intact")
+
+    async def _drop_live_entry(self, session_id: str, live: Live) -> None:
+        """Unpublish a Live the abandoning flow published (discarded
+        driver, fatal spawn): the release that won the race read
+        self.live before the publish and never owed its unmount or pop,
+        and no later release comes — a FREE row's release is a no-op.
+        Best effort: an adopting release's targets are already unmounted
+        (not mounted anymore, skipped) and its pop is a no-op against
+        ours; a stuck mount is loud in the log, never a raise."""
+        ops = [op for op in live.mount_ops if op.target in M.mounted_targets()]
+        if ops:
+            stuck = await asyncio.to_thread(M.aunmount_all_safe, ops)
+            if stuck:
+                log.error("respawn %s: discard unmount stuck: %s",
+                          session_id, ", ".join(stuck))
+        self.live.pop(session_id, None)
 
     def _spawn_task_done(self, session_id: str, task: "asyncio.Task") -> None:
         """Drop a finished gate entry. The identity check matters: a
