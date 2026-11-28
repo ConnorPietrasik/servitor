@@ -267,12 +267,15 @@ the panel's `servitor-doctor`/`servitor-sync` budget is 10 min).
 On the first sync — and any shape change that triggers the live doctor —
 the realistic outcome is instead `sync: OK — update-WAITING` (exit 0):
 the staged update takes TWO in-guest doctor runs (pre-restart +
-post-restart cert, each with a 300 s live-run cap) plus the restart —
+post-restart cert, each capped at 600 s) plus the restart —
 longer than the sync's 150 s staging wait, so the sync exits and the app's
-tick finishes the job. Certify with `deploy/doctor.sh` (§9) once it
-settles.
-Exit 3 = deploy landed but doctor red (the `update.sh` path owns
-automatic rollback); exit 1 = pre-deploy failure, nothing landed.
+tick finishes the job. The sync still verifies the service before
+calling it waiting: a unit that is failed/inactive will never apply the
+flag, and that is exit 3, not OK. Certify with `deploy/doctor.sh` (§9)
+once it settles.
+Exit 3 = deploy landed but red (the doctor failed, or the service is not
+serving to apply the staged flag; the `update.sh` path owns automatic
+rollback); exit 1 = pre-deploy failure, nothing landed.
 
 ## 8. Merge into portcullis (the edge side)
 

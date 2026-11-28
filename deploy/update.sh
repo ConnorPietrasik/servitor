@@ -610,8 +610,10 @@ if [[ "$SYNC_RC" -eq 3 ]] || grep -q "shape deployed" "$SYNC_LOG" || (( SYNC_WAI
   SYNC_DEPLOYED=1
 fi
 
-# sync rc contract: 0 = NO-OP / deployed + doctor green / update-waiting;
-# 3 = deploy LANDED but doctor red; 1+ = pre-deploy failure: nothing to
+# sync rc contract: 0 = NO-OP / deployed + doctor green / update-waiting
+# (the service was confirmed alive or transitioning); 3 = deploy LANDED
+# but red — the doctor failed, or the service is not serving to apply the
+# staged flag; 1+ = pre-deploy failure: nothing to
 # roll back when the image did NOT swap; when it did, the guest is a
 # consistent new-image + unchanged-shape state — the IMAGE rolls back
 # anyway; the shape rolls back only if THIS run's sync deployed it.
@@ -704,6 +706,13 @@ r.close()"
       fi
       rm -f /opt/servitor/app.previous
     fi
+    # the unit may sit in a start-limit failed state (the just-rolled-back
+    # tree crash-looped at boot and systemd gave up): while the start-rate
+    # counter is hot a plain restart is REFUSED, and the || true below
+    # would swallow that refusal — the service never comes back and the
+    # doctor reads red. reset-failed clears the counter + failed state so
+    # the restart is startable; a no-op when the unit is not failed.
+    systemctl reset-failed servitor 2>/dev/null || true
     systemctl restart servitor || true
   ' || echo "    WARNING: the guest-side shape rollback hit an error (continuing; manual check needed)" >&2
   sleep 5
@@ -777,6 +786,26 @@ PYEOF" || { echo "    WARNING: could not re-inject the guest env version lines �
   # later run — the guest doctor asserts installed == env). GUARDED: this
   # function runs in a `||` context, where set -e is suppressed.
   restore_env_floors || return 1
+  # the service must be SERVING before the verify doctor: the shape
+  # rollback's restart (often from a start-limit failed state — a full
+  # cold boot) and the swap-back's VM start both precede the doctor, but
+  # doctor.sh's host probes are one-shot — a still-binding app would read
+  # red and turn a good rollback into a false ROLLBACK FAILED. Wait on
+  # the real edge port (keyed: the gate 403s keyless), mirroring the
+  # sync's post-clear boot budget; the swap-back case passes instantly
+  # (swap_image already waited for the same port).
+  local pok=0 tw=0
+  while (( tw < 90 )); do
+    if printf '%s\n' "header = \"X-Servitor-Edge-Key: ${SERVITOR_EDGE_KEY}\"" \
+        | curl -sf -m 2 -K - "http://${SERVITOR_VM_IP}:${SERVITOR_PORT}/healthz" >/dev/null 2>&1; then
+      pok=1
+      break
+    fi
+    sleep 2; tw=$((tw + 2))
+  done
+  if [[ "$pok" != "1" ]]; then
+    echo "    WARNING: the service is not answering on ${SERVITOR_VM_IP}:${SERVITOR_PORT} after the post-rollback boot wait (~90 s when refused fast; ≤ ~180 s when each probe holds for its 2 s timeout) (check: journalctl -u servitor) — the doctor will read red" >&2
+  fi
 }
 
 if [[ "$ROLLBACK_NEEDED" == "1" || "$FINAL_OK" == "0" ]]; then
@@ -803,7 +832,7 @@ else
   IMG_REPORT="$OLD_IMAGE (unchanged; kernel ${OLD_KERNEL:-?}; built ${IMAGE_AGE_DAYS}d ago)"
 fi
 if (( SYNC_WAITING )); then
-  echo "update: OK — update-WAITING (a run is active; the tick applies the rest at the first idle moment — nothing was interrupted)"
+  echo "update: OK — update-WAITING (the service is up and the tick applies the staged restart + doctor at the first idle moment — nothing was interrupted; certify with deploy/doctor.sh once it settles)"
 elif (( SYNC_NOOP )) && (( ! SWAPPED )) && (( ! PI_MOVE )) && (( ! EXT_MOVE )); then
   echo "update: NO-OP (world current: pi $PI_TARGET, ext ${GUEST_EXT:-none}, image age ${IMAGE_AGE_DAYS}d (floor ${IMAGE_MAX_AGE_DAYS}d), shape unchanged — nothing touched, no restart)"
 else

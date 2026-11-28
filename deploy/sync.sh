@@ -24,7 +24,13 @@
 # Restart policy: when the deployed SHAPE changed, the sync writes
 # the update-pending flag (restart + doctor) and NEVER blocks on a run:
 #   - no run active  -> the app's tick restarts within a few seconds; the
-#                       sync waits briefly, runs the doctor, and reports
+#                       sync waits briefly, runs the doctor, and reports.
+#                       A wait expiry with the flag still staged is NORMAL
+#                       (a full apply outlives the wait) — the sync then
+#                       distinguishes "tick mid-apply" (unit alive or
+#                       transitioning -> OK) from "nothing will apply it"
+#                       (unit failed/inactive -> exit 3: the update path
+#                       rolls back)
 #   - run active     -> the flag survives, the sync exits 0 immediately
 #                       ("update-waiting": the tick applies at the first
 #                       idle moment; doctor then runs on the new instance)
@@ -521,17 +527,27 @@ print('update-pending flag written')
 # If a run is ACTIVE right now, exit 0 IMMEDIATELY (never block on a
 # run). The flag survives; the app's tick applies restart+doctor at the
 # first idle moment. Query the app over the edge (the port is open from
-# the edge subnet by design).
+# the edge subnet by design). The edge gate 403s a keyless request (the
+# app enforces the credential on EVERY request while it is set —
+# production is always keyed), so the probe carries the credential on a
+# quoted curl-config line via stdin (curl -K -), never argv — the same
+# contract as the healthz probe below: an unkeyed probe would silently
+# read "no session" and defeat this branch.
+# Busy is read FROM THE LISTING (per row, from the in-memory live state —
+# the probe endpoint computes the identical value) — never a per-session
+# probe: a probe of a parked session (transcript, no live driver) would
+# spawn a short-lived pi RPC as the slot uid just to answer what the
+# listing already answers, and a curl that gives up (-m 5) would leave
+# that spawn running on the guest.
 RUN_ACTIVE=0
-SESS_JSON="$(curl -sf -m 5 "http://${SERVITOR_VM_IP}:${SERVITOR_PORT}/api/v1/sessions" 2>/dev/null || true)"
+SESS_JSON="$(printf '%s\n' "header = \"X-Servitor-Edge-Key: ${SERVITOR_EDGE_KEY}\"" \
+    | curl -sf -m 5 -K - "http://${SERVITOR_VM_IP}:${SERVITOR_PORT}/api/v1/sessions" 2>/dev/null || true)"
 if [[ -n "$SESS_JSON" ]]; then
-  while IFS= read -r sid; do
-    [[ -n "$sid" ]] || continue
-    if curl -sf -m 5 "http://${SERVITOR_VM_IP}:${SERVITOR_PORT}/api/v1/sessions/$sid/probe" \
-        2>/dev/null | grep -q '"busy": *true'; then
-      RUN_ACTIVE=1; break
-    fi
-  done < <(printf '%s' "$SESS_JSON" | python3 -c 'import json,sys; [print(s["id"]) for s in json.load(sys.stdin).get("sessions", [])]' 2>/dev/null || true)
+  # malformed/empty JSON -> empty output -> no run detected (the tick's
+  # own active check is authoritative at apply time; a miss here only
+  # delays the WAITING verdict, never interrupts a run)
+  RUN_ACTIVE="$(printf '%s' "$SESS_JSON" \
+      | python3 -c 'import json,sys; d=json.load(sys.stdin); print(1 if any(s.get("busy") for s in d.get("sessions",[])) else 0)' 2>/dev/null || true)"
 fi
 if [[ "$RUN_ACTIVE" == "1" ]]; then
   echo "sync: OK — update-WAITING (a run is active; the flag survives and the tick applies restart+doctor at the first idle moment). Nothing was interrupted."
@@ -592,13 +608,61 @@ if [[ "$APPLIED" == "1" ]]; then
     exit 3
   fi
 else
-  # Not applied within the wait. (A run being active can't be the reason:
-  # that exits earlier.) So the tick is still applying the flag: pre-restart
-  # doctor + restart + post-restart doctor, and EACH doctor carries a
-  # 300 s live-run cap — a full apply can take ~4–12 min, past the 150 s
-  # staging wait. Fine: the flag survives, the tick finishes the job, and
-  # the post-restart doctor certifies in-guest. Never blocks, always
-  # exit 0.
-  echo "sync: OK — update-WAITING (no run active; the tick is still applying the staged restart + doctor — that can take up to ~10 min: two doctor runs, each with a 300 s live-run cap). The post-restart doctor certifies in-guest; verify with deploy/doctor.sh once it settles."
+  # Not applied within the wait. Two very different worlds look the same
+  # to the file test above:
+  #   (a) the tick is MID-APPLY: pre-restart doctor + restart + post-restart
+  #       doctor, each doctor capped at 600 s — a full apply routinely runs
+  #       past the 150 s staging wait (worst case ~24 min: two doctor caps
+  #       plus the ≤90 s drain and the ≤60 s boot). The unit is active, or
+  #       deactivating (drain) / activating (boot) around the restart —
+  #       never failed.
+  #   (b) NOTHING will apply it: the service was down when the flag was
+  #       written, or the NEW tree dies at boot and systemd's restart loop
+  #       has hit its start limit (unit failed). The doctor-only flag a
+  #       failed boot leaves behind reads exactly like (a) to `test -f`.
+  # A healthz probe cannot discriminate: the port is genuinely down
+  # through (a)'s drain + boot, so one probe (or a short budget) would
+  # roll back a healthy tree. The unit's STATE is the discriminator —
+  # sample it a few times: the ~2 s RestartSec "failed" window of a
+  # legitimate one-off crash of the old instance must not be read as (b).
+  #   alive or transitioning -> (a): keep the OK-WAITING outcome; the flag
+  #       survives, the tick finishes the job, the post-restart doctor
+  #       certifies in-guest.
+  #   persistently failed/inactive — or the unit unreadable across the
+  #       whole window (the VM itself is gone) — or NO SUCH UNIT (rc 4,
+  #       definitive on the first read: the unit is not installed) ->
+  #       (b): nothing will ever clear the flag; exit 3, the update path
+  #       rolls back.
+  APPLIER_ALIVE=0
+  UNIT_STATE=""
+  for ((i = 0; i < 4; i++)); do
+    if (( i > 0 )); then sleep 5; fi   # pace the samples; never after the last
+    rc=0
+    UNIT_STATE="$(run_guest "systemctl is-active servitor" 2>/dev/null)" || rc=$?
+    # is-active: rc 0 = active, rc 3 = a valid NOT-active state (text in
+    # UNIT_STATE), rc 4 = no such unit — a DEFINITIVE read, not an
+    # unreadable sample: the unit is not installed, nothing will ever
+    # apply the flag, so break without burning the window. Anything else
+    # (255 = ssh hiccup) is an UNREADABLE sample — it must not count as
+    # (b), or a transient ssh failure races a healthy apply into a false
+    # exit 3 (the same contract as the flag-file loop above).
+    if [[ $rc -eq 4 ]]; then
+      # is-active prints "inactive" for a missing unit — relabel so the
+      # verdict below says what it means
+      UNIT_STATE="no such unit"
+      break
+    fi
+    if [[ $rc -ne 0 && $rc -ne 3 ]]; then
+      continue
+    fi
+    case "$UNIT_STATE" in
+      active|activating|deactivating|reloading) APPLIER_ALIVE=1; break ;;
+    esac
+  done
+  if [[ "$APPLIER_ALIVE" != "1" ]]; then
+    echo "sync: FAIL — the update-pending flag is still staged and the service is not applying it (systemd unit: ${UNIT_STATE:-unreadable}) — exit 3: deploy landed; the update path must roll back" >&2
+    exit 3
+  fi
+  echo "sync: OK — update-WAITING (no run active; the tick is still applying the staged restart + doctor — that can take well past the staging wait: two doctor runs, each capped at 600 s, plus the drain and boot). The post-restart doctor certifies in-guest; verify with deploy/doctor.sh once it settles."
   exit 0
 fi
