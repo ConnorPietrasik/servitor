@@ -1,10 +1,16 @@
 """Update-pending gate (root-free unit tests).
 
 - A doctor-only flag is cleared ONLY by a PASSED cert: a failed doctor
-  keeps the flag (visible — panel update_waiting, doctor update.waiting
-  warn — and retried by the SAME instance on its next tick). "File
+  keeps the flag (visible — doctor update.waiting warn — and retried by
+  the SAME instance on its next tick). "File
   gone" is the fact sync's post-clear edge probe trusts: it must imply
   an instance's cert passed against a live port.
+- A doctor-only flag DEFERS while a run is active — labeled deferred,
+  never no_op: the flag survives, the doctor does not run, and no
+  session is stamped (nothing is staged to restart).
+- A staged restart DEFERS the same way — one deferred shape for both
+  paths (the active sessions + the flag's reason) — and stamps its
+  sessions ``update_waiting``.
 - A pre-restart doctor FAIL must not hold the staged restart
   (provisioning: the restart IS the fix).
 - A degenerate all-false flag is cleared (a lingering file would wedge
@@ -57,7 +63,7 @@ def _flag(tmp_path) -> "object":
     return p
 
 
-# --- doctor-only flag: clear on pass, keep on fail --------------------- #
+# --- doctor-only flag: pass clears, fail keeps, active defers ---------- #
 
 
 async def test_doctor_only_flag_cleared_on_pass(tmp_path):
@@ -88,7 +94,56 @@ async def test_doctor_only_flag_kept_on_failure(tmp_path):
     )
 
 
+async def test_doctor_only_defers_while_a_run_is_active(tmp_path):
+    flag = _flag(tmp_path)
+    save(flag, UpdatePending(reason="test", restart=False, doctor=True,
+                             ts=time.time()))
+    lc = _lc(tmp_path, flag)
+    lc._run_doctor = AsyncMock(return_value={"ok": True, "rc": 0,
+                                             "output": "GREEN"})
+    lc.any_run_active = lambda: [SID]
+    stamped = []
+    lc.cfg.registry = SimpleNamespace(
+        set_update_waiting=lambda sid, v: stamped.append((sid, v)))
+    out = await lc.update_tick()
+    # a deferred cert is NOT a no_op: the label must not read "nothing
+    # pending" (the degenerate all-false flag is the only no_op); the
+    # shape matches the restart deferral (one shape for both)
+    assert out == {"deferred": True, "active": [SID], "reason": "test"}
+    assert lc._run_doctor.await_count == 0, \
+        "the cert must not run while a run is active"
+    f = load(flag)
+    assert f is not None and f.doctor is True and f.restart is False, (
+        "a deferred cert must survive: the next idle tick retries it")
+    assert stamped == [], \
+        "nothing is staged to restart: no update_waiting stamp"
+
+
 # --- restart bit: the pre-restart cert never holds it ------------------ #
+
+
+async def test_restart_staged_defers_and_stamps_while_a_run_is_active(tmp_path):
+    flag = _flag(tmp_path)
+    save(flag, UpdatePending(reason="test", restart=True, doctor=True,
+                             ts=time.time()))
+    lc = _lc(tmp_path, flag)
+    lc._run_doctor = AsyncMock(return_value={"ok": True, "rc": 0,
+                                             "output": "GREEN"})
+    lc.any_run_active = lambda: [SID]
+    stamped = []
+    lc.cfg.registry = SimpleNamespace(
+        set_update_waiting=lambda sid, v: stamped.append((sid, v)))
+    out = await lc.update_tick()
+    # one deferred shape for both deferral paths: the active sessions
+    # and the flag's reason
+    assert out == {"deferred": True, "active": [SID], "reason": "test"}
+    assert lc._run_doctor.await_count == 0
+    f = load(flag)
+    assert f is not None and f.doctor is True and f.restart is True, (
+        "the staged restart must survive the deferral: the next idle "
+        "tick applies it")
+    assert stamped == [(SID, True)], \
+        "a staged-restart deferral stamps its active sessions"
 
 
 async def test_pre_restart_doctor_failure_does_not_hold_restart(tmp_path):

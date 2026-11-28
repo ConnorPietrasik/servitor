@@ -1337,7 +1337,7 @@ class Lifecycle:
 
     def start_update_tick(self) -> None:
         """Apply the pending restart + doctor at the first idle moment;
-        defer (and flag the sessions) while a run is active."""
+        defer while a run is active."""
         if self._update_task is None:
             self._update_task = asyncio.get_running_loop().create_task(
                 self._update_loop()
@@ -1407,7 +1407,7 @@ class Lifecycle:
                     "update deferred (run active: %s) — flag survives, tick retries",
                     active,
                 )
-                return {"deferred": True, "active": active}
+                return {"deferred": True, "active": active, "reason": flag.reason}
             # clear the per-session flags, then consume the restart bit
             # BEFORE restarting (crash-safe)
             for row in self.cfg.registry.list_sessions(include_released=False):
@@ -1429,7 +1429,12 @@ class Lifecycle:
                 "output": out.decode(errors="replace")[-2000:],
             }
 
-        return {"no_op": True, "reason": flag.reason}
+        # Only the doctor-only shape reaches here (a run is active): the
+        # cert defers — the flag survives, the tick retries. Labeled, not
+        # ``no_op``: an operator must not read "nothing pending". No
+        # ``update_waiting`` stamp: nothing is staged to restart. The
+        # shape matches the restart deferral above: one deferred shape.
+        return {"deferred": True, "active": active, "reason": flag.reason}
 
     async def _run_doctor(self) -> dict:
         """Run the guest doctor in a subprocess (own venv on the guest;
