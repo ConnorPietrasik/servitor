@@ -13,8 +13,11 @@
 #                 is moved to a free suffixed name and survives), a file a
 #                 human saved from the UI survives, and a repo deletion
 #                 propagates through the previous push's manifest)
-#   3. app     -> /opt/servitor/app (code only; the venv is preserved,
-#                 previous tree retained for the update rollback)
+#   3. app     -> /opt/servitor/app (code only, re-pushed on every non-NO-OP
+#                 sync; the venv is image-owned and preserved — the pushed
+#                 tree must IMPORT under it before the restart is staged,
+#                 or the previous tree is restored and the sync exits 1
+#                 pre-deploy, the service untouched)
 #   4. key slice -> the guest's 0600 env file (OMNISSIAH_API_KEY /
 #                 EXA_API_KEY; rotation = edit host .env, re-run)
 #   5. extension -> pi-web-access at the .env selection (host npm stage,
@@ -276,6 +279,61 @@ run_guest "rm -rf /opt/servitor/app/app"
 tar -C "$REPO" --exclude='app/__pycache__' --exclude='app/*/__pycache__' -cf "$WORK/app.tar" app pyproject.toml
 SCp "$WORK/app.tar" "$SSH_TARGET:/tmp/servitor-app.tar"
 run_guest "tar -xf /tmp/servitor-app.tar -C /opt/servitor/app && rm -f /tmp/servitor-app.tar"
+
+# import gate: the pushed tree must import under the guest's venv BEFORE
+# the restart is staged — on EVERY non-NO-OP sync, not only when the app
+# content moved: the tree is re-pushed (rm + extract) on every push and a
+# restart is staged for it. A raised python floor (new syntax the guest's
+# interpreter cannot compile), a module-level import the venv lacks, or a
+# broken venv/.pth fails this — the previous tree is restored, no flag is
+# staged, and the running service never notices. The smoke mirrors the
+# unit's environment: cwd / (the unit has NO WorkingDirectory) and the
+# absolute venv path — from the app root the package would resolve via cwd
+# (sys.path[0]) and a broken .pth would pass the gate yet crash-loop the
+# unit, which imports through the .pth only. (The build bakes the same
+# check — an image whose app cannot import never gets a name; this is the
+# gate for the in-place half.) It does NOT catch a venv missing a dep the
+# app imports only deferred — the app defers every third-party import
+# (function-level), so `import app.main` passes even on a venv with no
+# fastapi/uvicorn, and that breakage dies at the restart instead (a dep
+# ADDED to pyproject over a stale image is the common case: update.sh's
+# venv-contract preflight refuses that skew pre-swap; a standalone sync of
+# it deploys a tree whose new dep is first exercised at runtime). The
+# smoke sources the guest env file like the doctor does, and -B keeps the
+# pushed tree pristine (no pycache, the content hash is the identity).
+# restore_previous_tree — the previous tree back over the pushed one (the
+# retain above the push is its source). Best-effort by contract: a second
+# ssh failure leaves the pushed tree on disk, and the message says so.
+restore_previous_tree() {
+  run_guest '
+    set -e
+    if test -d /opt/servitor/app.previous.app; then
+      rm -rf /opt/servitor/app/app
+      mv /opt/servitor/app.previous.app /opt/servitor/app/app
+      if test -f /opt/servitor/app.previous.pyproject; then
+        mv /opt/servitor/app.previous.pyproject /opt/servitor/app/pyproject.toml
+      fi
+      rm -f /opt/servitor/app.previous
+      echo "    previous tree restored"
+    else
+      echo "    WARNING: no previous tree retained — the pushed tree stays on disk (no flag staged: the running service never sees it)"
+    fi
+  ' || echo "    WARNING: could not restore the previous tree (manual: see /opt/servitor/app.previous*)" >&2
+}
+SMOKE_RC=0
+run_guest 'set -a; . /etc/servitor/servitor.env; set +a; cd / && exec /opt/servitor/app/.venv/bin/python -B -c "import app.main"' || SMOKE_RC=$?
+if [[ "$SMOKE_RC" -ne 0 ]]; then
+  restore_previous_tree
+  if [[ "$SMOKE_RC" -eq 255 ]]; then
+    # ssh's own failure, not the remote command's verdict (the 255 rule
+    # from state_read): the guest is UNREADABLE here — nothing is
+    # certified, so the tree is not called bad.
+    echo "sync: FAIL — the guest was unreachable for the import check (ssh rc 255 — the guest is unreadable; the tree is not certified either way) — previous tree restored best-effort, no flag staged, the service was never touched. Re-run once ssh to $SSH_TARGET works" >&2
+  else
+    echo "sync: FAIL — the pushed app does not import under the guest venv (rc=$SMOKE_RC — a raised python floor, a module-level import the venv lacks, or a broken venv/.pth; a dep merely added to pyproject only fails this gate if imported at module level — the app defers every third-party import) — previous tree restored, no flag staged, the service was never touched. If the repo's pyproject moved since the image was built, rebuild it to carry the contract: FORCE_IMAGE_REBUILD=1 make update (an age floor cannot force it — a same-day image has age 0, within every floor; on a same-day running image that rebuild shuts the VM down first — its file is replaced in place, downtime); otherwise the tree names a module no venv provides (an undeclared import) — fix the tree" >&2
+  fi
+  exit 1
+fi
 
 # ui (the static dist; the app serves it on the same port — rm+extract
 # like the app: a tar -x over the old tree keeps deleted asset files).

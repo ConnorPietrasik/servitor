@@ -15,6 +15,11 @@ make check             # contract + python lint — run after ANY change; fast, 
 make test              # unit + conformance vs the mock router
 ```
 
+**Send suite output to a file, not the terminal**: `make test >/tmp/test.log 2>&1`
+(same for `make check` and the root suites). Command tails are truncated — when
+a suite fails, grep and page the file for the deep context instead of
+re-running the suite to see what the tail cut off.
+
 UI changes: `cd ui && npm ci && npm run build` (build is `tsc --noEmit && vite build`).
 `ui/dist/` and `ui/.ui-src-sha` are git-ignored build outputs; `deploy/sync.sh`
 rebuilds the dist host-side when the source hash moves. Do not hand-edit `dist/`.
@@ -68,6 +73,16 @@ changes:
     read,grep,find,ls`, `--exclude-tools mcp__*`, `--system-prompt
     STRICT_SYSTEM.md`, no search extension, no EXA key — the one surface
     the agent cannot rewrite, re-applied on every respawn/probe (README §15).
+11. **A build never predates its own gate.** The image's app venv (the
+    service's interpreter; the agent toolkit keeps its own separate venv
+    for workdir scripts, not part of the app contract) is installed from
+    `pyproject.toml` (never a parallel hand-maintained pip line) and its
+    record (python version + pip freeze) is written to the manifest entry.
+    `update.sh` refuses to keep or swap an image whose record fails the
+    current pyproject (a reused candidate included), and `sync.sh` refuses
+    to stage a restart for a tree that does not import under the guest's
+    venv — it restores the previous tree and exits pre-deploy; the service
+    is never touched (README §16).
 
 ## Coding contracts (enforced by `make check`: AST + parse lint + pyflakes)
 
@@ -111,7 +126,7 @@ changes:
 | `ui/` | chat UI (React 18 / Vite / TS), static, served by the app same-port; `/api`, `/panel`, `/healthz` same-origin |
 | `agent-config/` | system prompt, model config, skills — synced **read-only** to the guest, spawn-time only |
 | `lib/` | durable human-curated library — synced RO to the agent, never agent-writable, never GC'd |
-| `deploy/` | guest image build, systemd units, firewall, `sync.sh`/`update.sh`/`doctor.sh`, portcullis install/runbook |
+| `deploy/` | guest image build, systemd units, firewall, `sync.sh`/`update.sh`/`doctor.sh`, `venv_contract.py` (the venv-record gate), portcullis install/runbook |
 | `test/` | `check_contract.py` (the lint), `unit/`, `conformance/` (mock router), `stage2/` (root, stdio lifecycle), `sandbox_smoke/` (root, isolation) |
 
 ## Deploy
@@ -146,3 +161,6 @@ changes:
 - Chown a shared (nlink > 1) inode to a slot, or read/serve a session file the
   session's uid does not own.
 - Poll from the UI, or re-hash/re-sniff a file version a cache already knows.
+- Install the app venv from a hand-maintained pip list, or ship an image
+  whose app does not import under its own venv (the build's smoke is the
+  gate — a failure is a build failure, not a guest crash-loop).

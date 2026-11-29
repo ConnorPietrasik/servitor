@@ -27,9 +27,13 @@ deploy/
 │                             #   after the edge bridge (docker) is up — the
 │                             #   only boot-start mechanism (INSTALL.md §6)
 ├── sync.sh         # host-side one-way sync: config/lib push,
-│                   #   key slice, extension install, update-waiting flag
-├── update.sh       # host orchestrator: resolve -> float -> provision ->
-│                   #   swap -> doctor -> auto-rollback
+│                   #   key slice, extension install, import-gated app
+│                   #   swap, update-waiting flag
+├── update.sh       # host orchestrator: resolve -> preflight -> float ->
+│                   #   provision -> swap -> doctor -> auto-rollback
+├── venv_contract.py  # the app venv record (manifest) vs the repo's
+│                     #   pyproject — the build's --self check and the
+│                     #   update's pre-swap preflight (one rule, unit-tested)
 └── doctor.sh       # host wrapper -> guest `servitorctl doctor`
 ```
 
@@ -64,8 +68,12 @@ host packages, `.env` template, image, state disk, the libvirt domain from
    wildcard (same pattern as the panel) — ships in the same `make update`.
 3. `deploy/sync.sh` from a host checkout: versioned config swap, `lib/` push,
    key slice into the 0600 env file, pi-web-access install at the `.env`
-   selection, service restart (or the update-waiting flag when a run is
-   active — never blocks, always exit 0), then `deploy/doctor.sh`.
+   selection, the app swap import-gated on every push (the re-pushed tree
+   must import under the guest's venv — run from the unit's cwd /, so via
+   the venv's .pth — before a restart is staged; otherwise the previous
+   tree is restored and the sync exits pre-deploy), service restart (or
+   the update-waiting flag when a run is active — never blocks, always
+   exit 0), then `deploy/doctor.sh`.
 4. `doctor` green is the deploy gate: no-prompt spawn resolves a usable
    model (provider/baseUrl listed, `model.id != "unknown"` — no id/context
    pin), launch line == the asserted
@@ -120,18 +128,33 @@ fresh keys) and `accept-new` never accepts a CHANGED key, so the swap
 drops the recorded known_hosts entry and re-accepts on first contact
 (both directions: swap forward and rollback swap-back).
 
-Order, after the resolve: precondition doctor (deployed state must be
-green) → the `.env` lines are floated to the targets (bump before apply:
-the build and the sync's key slice both read the `.env`) → provision only
-what moved → the sync's swap-based deploy → doctor → AUTOMATIC ROLLBACK on
-failure. The rollback restores the image,
+Order, after the resolve: preflight → the `.env` lines are floated to the
+targets (bump before apply: the build and the sync's key slice both read
+the `.env`) → provision only what moved → the sync's swap-based deploy →
+doctor → AUTOMATIC ROLLBACK on failure. The preflight has two halves: a
+static venv-contract check — the kept image's manifest record (python
+version + pip freeze, baked at build from `pyproject.toml`) must satisfy
+the CURRENT `pyproject.toml`, because the sync overlays the app tree on
+the image's app venv in place and a drifted record would compose a world
+the doctor rejects only after the swap (it runs on every KEPT-image run —
+free, two local file reads; a rebuild run carries the contract at the
+build instead, and a reused candidate is checked at adoption; an image
+predating the record is refused — rebuild once with
+`FORCE_IMAGE_REBUILD=1 make update`, the age floor cannot force it: a
+same-day image has age 0, within every floor) — then the deployed doctor
+(skipped only on a world-current run). A forced rebuild whose name IS the
+running image's (same pi, same day) shuts the VM down before the build
+(explicit downtime) and replaces the file in place — that run has no
+rollback target; build.sh refuses the in-place replacement while the
+domain is up. The rollback restores the image,
 the manifest's `active` and the `.env` to what is actually running —
 always; the shape back to the retained previous too, but only when THIS
 run's sync deployed it. No failure path leaves the world ahead of what is
 running: a BUILD failure restores the floated `.env` lines, and a SWAP
 failure additionally restores the manifest's `active` to the still-running
-image. Re-run `make update` either way — a built-but-not-swapped image is
-reused (the swap retried), never rebuilt in place.
+image. Re-run `make update` either way — a built-but-not-swapped
+candidate is reused (the swap retried); only a contract move since that
+build falls back to a fresh build.
 
 The on-demand root suites (`make test`, `make sandbox-smoke`) run
 host-side (root) and need the host checkout's own `make venv` plus the

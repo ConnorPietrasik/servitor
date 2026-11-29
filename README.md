@@ -136,6 +136,19 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
     identically on every respawn and probe. The model-inference connection
     is infrastructure, not session reach: with no bash and no web tool the
     slot has no code path that opens a socket.
+16. **A build never predates its own gate.** The image is the venv and the
+    sync is the app tree: the image's app venv (the service's interpreter —
+    the agent toolkit keeps its own separate venv for workdir scripts) is
+    installed from `pyproject.toml` (never a parallel hand-maintained list)
+    and its record — python version + pip freeze — is written to the
+    manifest entry. `make update` refuses
+    to keep or swap an image whose record no longer satisfies the CURRENT
+    pyproject (a dep added, or a python floor raised, since the build would
+    otherwise surface only as a guest crash-loop after the swap), and
+    `make sync` refuses to stage a restart for a tree that does not import
+    under the guest's venv (the previous tree is restored, the service is
+    never touched). A deployed world is always one the repo's contract
+    describes — never a hybrid no single commit names.
 
 ## Repo layout
 
@@ -180,4 +193,9 @@ sudo make guest         # build the guest image
   kernel updates with it), deploy swap-based (image swap included) → doctor
   → automatic rollback on failure (a versioned deploy is certified by that
   doctor; the conformance suite stays on-demand — `make test`, e.g. before
-  accepting an out-of-major bump). Config-only pushes: `make sync`.
+  accepting an out-of-major bump). Before anything moves, the kept image's
+  app venv record (python + pip freeze, baked at build from `pyproject.toml`)
+  must satisfy the current pyproject — the image is the venv, the sync is
+  the app tree (invariant 16). Config-only pushes: `make sync` (the pushed
+  app must import under the guest's venv before a restart is staged —
+  otherwise the previous tree is restored and nothing is touched).

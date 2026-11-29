@@ -16,6 +16,16 @@
 # repos at build time, every installed version recorded in the manifest. The
 # pins + manifest reproduce an image; they do not freeze one.
 #
+# Venv contract: the app venv is installed from pyproject.toml (never a
+# hand-maintained pip line — that list drifts from the declared contract) and
+# its record — python version + pip freeze — is written to the manifest
+# entry. The pre-swap preflight (deploy/update.sh) then refuses to keep or
+# swap an image whose record does not satisfy the CURRENT pyproject: the
+# image is the venv, the sync is the app tree, and the composed world must
+# be one the repo's contract describes. The baked app must also IMPORT under
+# the baked venv before the image gets a name (an image that cannot import
+# its own app is not certifiable).
+#
 # Requirements: root (mkfs/loop mounts/chroot), qemu (qemu-img), network
 # (Arch repos + npm). Run from the repo root:
 #   sudo unshare -m deploy/guest/build.sh [--env .env] [--deploy-key ~/.srv/deploy_key.pub]
@@ -255,15 +265,40 @@ echo "\$PI_VER" > /tmp/pi-version.txt
 echo "    pi installed: \$PI_VER"
 # app venv (the service runs /opt/servitor/app/.venv/bin/python -m app.main)
 python -m venv /opt/servitor/app/.venv
-/opt/servitor/app/.venv/bin/pip install --no-cache-dir --disable-pip-version-check --quiet \
-    fastapi "uvicorn[standard]" python-magic httpx
+# The venv's deps come from pyproject.toml — the single declared contract.
+# The app package itself is NOT installed: the .pth below points the venv at
+# the tree, which the sync replaces in place (a site-packages copy would go
+# stale on the first sync).
+/opt/servitor/app/.venv/bin/python - <<'PYEOF'
+import subprocess, sys, tomllib
+deps = tomllib.load(open('/opt/servitor/app/pyproject.toml', 'rb'))['project']['dependencies']
+subprocess.check_call([sys.executable, '-m', 'pip', 'install',
+                       '--no-cache-dir', '--disable-pip-version-check', '--quiet', *deps])
+PYEOF
 # the app package is the tree itself: a .pth on the venv sys.path
 /opt/servitor/app/.venv/bin/python - <<'PYEOF'
 import site
 with open(site.getsitepackages()[0] + '/servitor.pth', 'w') as f:
     f.write('/opt/servitor/app\n')
 PYEOF
-python --version > /tmp/python-version.txt
+# venv contract, fail BEFORE the image gets a name, a manifest entry, and a
+# domain pointing at it: the interpreter satisfies requires-python (the base
+# floats; a floor raised in the repo is a build failure, not a guest
+# crash-loop), and the baked app imports under the baked venv. That import
+# covers the app's own module graph and the interpreter — NOT the declared
+# third-party deps: the app imports every one of them deferred
+# (function-level), so a venv missing them still passes this gate. Their
+# presence is pinned to pyproject by the install above (a failed install
+# aborts the build); the recorded freeze certifies it against any later
+# contract move at the next update's pre-swap preflight
+/opt/servitor/app/.venv/bin/python /tmp/venv_contract.py --self \
+    --pyproject /opt/servitor/app/pyproject.toml
+/opt/servitor/app/.venv/bin/python -B -c "import app.main"
+# the record the pre-swap preflight compares against: which python this
+# image carries, and exactly what the venv holds
+/opt/servitor/app/.venv/bin/pip freeze > /tmp/venv-freeze.txt
+python -c 'import sys; v = sys.version_info; print(f"{v.major}.{v.minor}.{v.micro}")' \
+    > /tmp/python-version.txt
 # toolkit: root-owned 0755, a plain directory (the overlay lower), and NO
 # context files at its root (doctor asserts this). The toolkit is the
 # LOWER of every session's workdir overlay, so the agent sees bin/python
@@ -302,6 +337,9 @@ mkdir -p /opt/pi-ext
 chmod 0755 /opt/pi-ext
 CHROOT_EOF
 cp "$WORK/chroot-setup.sh" "$WORK/disk/chroot-setup.sh"
+# the venv contract module rides to the chroot for the --self check (the
+# same host-side source the pre-swap preflight runs on the host — one rule)
+cp "$REPO/deploy/venv_contract.py" "$WORK/disk/tmp/venv_contract.py"
 env LC_ALL=C TZ=UTC chroot "$WORK/disk" /usr/bin/bash /chroot-setup.sh < /dev/null
 # the toolkit's gen CLI (media generation — the agent's only media surface):
 # stdlib-only, so it runs under the guest's system python; baked from the
@@ -309,7 +347,7 @@ env LC_ALL=C TZ=UTC chroot "$WORK/disk" /usr/bin/bash /chroot-setup.sh < /dev/nu
 # certifies it). The toolkit is the RO lower, so the agent can run it,
 # never rewrite it.
 install -m 0755 "$REPO/deploy/guest/toolkit/gen.py" "$WORK/disk/opt/toolkit/bin/gen"
-rm -f "$WORK/disk/chroot-packages.sh" "$WORK/disk/chroot-setup.sh"
+rm -f "$WORK/disk/chroot-packages.sh" "$WORK/disk/chroot-setup.sh" "$WORK/disk/tmp/venv_contract.py"
 
 echo "==> [5/7] systemd units + firewall + ssh + fstab"
 # node lives at /usr/sbin/node on this Arch (the build's chroot PATH sees
@@ -456,11 +494,33 @@ echo servitor > "$WORK/disk/etc/hostname"
 echo "==> [6/7] finalize (extract boot files, umount, compress, manifest)"
 cp "$WORK/disk/tmp/pkglist.txt" "$WORK/disk/opt/servitor/pkglist.txt"
 cp "$WORK/disk/tmp/pkglist.txt" "$WORK/pkglist.txt"
-rm -f "$WORK/disk/tmp/pacman.log" "$WORK/disk/tmp/npm.log"
+# the venv record leaves the disk before the unmount (read it while it is
+# still mounted — the manifest step runs after the convert)
+cp "$WORK/disk/tmp/venv-freeze.txt" "$WORK/venv-freeze.txt"
+cp "$WORK/disk/tmp/python-version.txt" "$WORK/python-version.txt"
+rm -f "$WORK/disk/tmp/pacman.log" "$WORK/disk/tmp/npm.log" \
+      "$WORK/disk/tmp/venv-freeze.txt" "$WORK/disk/tmp/python-version.txt"
 PI_VERSION="$(cat "$WORK/disk/tmp/pi-version.txt")"
 NODE_VERSION="$(cat "$WORK/disk/tmp/node-version.txt")"
+PY_VERSION="$(cat "$WORK/python-version.txt")"
 BUILD_DATE="$(date -u +%Y%m%d)"
 IMAGE_NAME="servitor-pi${PI_VERSION}-${BUILD_DATE}.qcow2"
+# the running image's file is never rewritten in place: a rebuild that
+# lands on the manifest's ACTIVE name (same pi + same UTC day — the forced
+# rebuild's collision) would convert over the qcow2 the domain boots, and a
+# not-shut-off domain reads that file live. Refuse while the domain is up;
+# a shut-off or absent domain holds no reference to the file, and
+# update.sh's forced path shuts the VM down before the build for exactly
+# this (a manual make guest over a running same-day image gets the same
+# refusal).
+ACTIVE_NAME="$(python3 -c "import json, sys; print(json.load(open(sys.argv[1])).get('active', ''))" "$IMAGES_DIR/manifest.json" 2>/dev/null || true)"
+if [[ "$ACTIVE_NAME" == "$IMAGE_NAME" ]] && command -v virsh >/dev/null 2>&1; then
+  DOM_STATE="$(virsh domstate servitor 2>/dev/null || echo none)"
+  if [[ -n "$DOM_STATE" && "$DOM_STATE" != "shut off" && "$DOM_STATE" != "none" ]]; then
+    echo "FATAL: $IMAGE_NAME is the manifest's active (the running image) and the domain is '$DOM_STATE' — the build would replace its file in place under the live VM. Shut it down (virsh shutdown servitor; a crashed domain needs virsh destroy) and re-run, or let make update's FORCE_IMAGE_REBUILD path do the shutdown itself" >&2
+    exit 1
+  fi
+fi
 # the libvirt domain boots with <kernel>/<initrd> (no bootloader in the
 # image on purpose): ship the boot files alongside the qcow2
 STEM="${IMAGE_NAME%.qcow2}"
@@ -612,10 +672,10 @@ IMAGE_SIZE="$(stat -c %s "$IMAGES_DIR/$IMAGE_NAME")"
 echo "==> [7/7] manifest (active + previous retained, older images pruned)"
 python3 - "$IMAGES_DIR/manifest.json" "$IMAGE_NAME" "$IMAGE_SHA" "$IMAGE_SIZE" \
   "$BASE_URL" "$BASE_SHA" "$PI_VERSION" "$NODE_VERSION" "$WORK/pkglist.txt" \
-  "$SERVITOR_PI_WEB_ACCESS_VERSION" <<'EOF'
+  "$SERVITOR_PI_WEB_ACCESS_VERSION" "$PY_VERSION" "$WORK/venv-freeze.txt" <<'EOF'
 import json, os, sys, tempfile, time
 (manifest_path, name, sha, size, base_url, base_sha, pi, node,
- pkglist, ext_spec) = sys.argv[1:11]
+ pkglist, ext_spec, pyver, freeze) = sys.argv[1:13]
 manifest = {"images": {}}
 if os.path.exists(manifest_path):
     manifest = json.load(open(manifest_path))
@@ -632,6 +692,8 @@ entry = {
     "pi": {"package": "@earendil-works/pi-coding-agent", "version": pi, "node": node},
     "pi_web_access_spec": ext_spec,
     "packages": packages,
+    "python": pyver,
+    "venv": [l.strip() for l in open(freeze).read().splitlines() if l.strip()],
 }
 if prev and prev != name:
     entry["retained_previous"] = manifest["images"].get(prev, {"name": prev})

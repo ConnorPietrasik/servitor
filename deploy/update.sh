@@ -10,9 +10,15 @@
 #                 newest npm release in the same MAJOR (the 0.x extension
 #                 floats across minors). A newer out-of-major release is
 #                 REPORTED (MAJOR AVAILABLE), never applied.
-#   2. PRECHECK   the deployed doctor must be green before anything moves
-#                 (a pre-existing failure would auto-revert the whole
-#                 update); skipped only on a world-current run.
+#   2. PRECHECK   the kept image carries the repo's venv contract (static:
+#                 its manifest record — python + pip freeze, baked at build
+#                 from pyproject.toml — must satisfy the CURRENT
+#                 pyproject; the sync overlays the app tree on the image's
+#                 venv in place, so a drifted record would compose a world
+#                 the doctor rejects only after the swap), and the deployed
+#                 doctor must be green before anything moves (a
+#                 pre-existing failure would auto-revert the whole update);
+#                 the doctor half is skipped only on a world-current run.
 #   3. SELECT     the .env lines are floated to the resolved targets —
 #                 bump before apply, portcullis order (build.sh reads the
 #                 .env; the sync's key slice carries the values into the
@@ -40,13 +46,18 @@
 # path leaves the machine NOT running: a BUILD failure restores the .env to
 # the pre-run selections (nothing moved); a SWAP failure additionally swaps
 # the domain BACK to the image that was running and brings the service up
-# before it reports, then restores the manifest's active and the .env. Only a
-# failed swap-back needs a human — and it prints the exact commands.
+# before it reports, then restores the manifest's active and the .env (the
+# same-day forced rebuild excepted: its swap-back re-boots the same
+# in-place-replaced file — the pre-rebuild world is gone, and the failure
+# path says so). Only a failed swap-back needs a human — and it prints the
+# exact commands.
 #
-# Re-run make update either way: a built-but-not-swapped image is REUSED
-# (the swap is retried), never rebuilt in place. That retry is for a
-# TRANSIENT swap failure; when the new image itself will not come up over
-# ssh, quarantine it first or the retry re-swaps the same broken image in.
+# Re-run make update either way: a built-but-not-swapped candidate is
+# REUSED (the swap is retried) — only the forced same-day rebuild replaces
+# its file in place, and then only after the pre-build shutdown. That retry
+# is for a TRANSIENT swap failure; when the new image itself will not come
+# up over ssh, quarantine it first or the retry re-swaps the same broken
+# image in.
 #
 # A world-current run (no in-major release newer, the image within the
 # freshness floor, the shape unchanged) touches nothing, restarts nothing,
@@ -54,13 +65,26 @@
 #
 # Runs as root only (the image build, the swap). Knobs —
 # precedence: a non-empty .env line > the caller's environment > the
-# default below (an empty .env line is "unset"):
+# default below (an empty .env line is "unset"). FORCE_IMAGE_REBUILD is
+# the exception: the caller's environment only, never a .env line — a
+# settled line would re-force a rebuild (a same-day one in place, with
+# its downtime) on every run.
 #   UPDATE_DOCTOR=1         precheck + verify doctor (0 = skip both)
 #   IMAGE_MAX_AGE_DAYS=7    rebuild the image when its manifest built_at is
 #                           older than this — the guest userland (kernel
 #                           included) is no older than the floor after an
 #                           update. 0 = rebuild as soon as the image is
 #                           older than TODAY.
+#   FORCE_IMAGE_REBUILD=0   rebuild the image this run regardless of the pi
+#                           move and the age floor — the remedy for the
+#                           venv-contract refusal (the kept record no longer
+#                           satisfies the pyproject): the age floor cannot
+#                           force it, a same-day image has age 0, within
+#                           every floor. On a same-day running image the
+#                           build's name IS the running image's: the VM is
+#                           shut down first (explicit downtime) and the file
+#                           is replaced in place — the pre-rebuild world has
+#                           no rollback target.
 #   SHUTDOWN_TIMEOUT=240    ACPI shutdown budget for the image swap
 #
 # Usage: sudo deploy/update.sh [--env .env] [--ssh root@<vm-edge-ip>] [--deploy-key K]
@@ -92,6 +116,7 @@ done
 IN_UPDATE_DOCTOR="${UPDATE_DOCTOR:-}"
 IN_IMAGE_MAX_AGE_DAYS="${IMAGE_MAX_AGE_DAYS:-}"
 IN_SHUTDOWN_TIMEOUT="${SHUTDOWN_TIMEOUT:-}"
+IN_FORCE_IMAGE_REBUILD="${FORCE_IMAGE_REBUILD:-}"
 set -a; source <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE"); set +a
 # The defaults are re-asserted AFTER the source (${VAR:-d} catches a
 # set-BUT-EMPTY line, not just an unset one — the caller's value sits
@@ -102,6 +127,10 @@ set -a; source <(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$ENV_FILE"); set +a
 UPDATE_DOCTOR="${UPDATE_DOCTOR:-${IN_UPDATE_DOCTOR:-1}}"
 IMAGE_MAX_AGE_DAYS="${IMAGE_MAX_AGE_DAYS:-${IN_IMAGE_MAX_AGE_DAYS:-7}}"
 SHUTDOWN_TIMEOUT="${SHUTDOWN_TIMEOUT:-${IN_SHUTDOWN_TIMEOUT:-240}}"
+# per-command only (see header): a .env line, if any, is IGNORED — the
+# source above may have set it, and the caller's value (or the default)
+# is re-asserted over it.
+FORCE_IMAGE_REBUILD="${IN_FORCE_IMAGE_REBUILD:-0}"
 : "${SERVITOR_PI_VERSION:?SERVITOR_PI_VERSION missing}"
 : "${SERVITOR_PI_WEB_ACCESS_VERSION:=0.48.0}"
 # the .env version lines are FLOORS: exact versions (X.Y.Z), never ranges
@@ -268,14 +297,66 @@ manifest_set_active() { # $1 = new active image name  $2 = its retained_previous
 import json, os, sys, tempfile
 path, active, prev = sys.argv[1:4]
 m = json.load(open(path))
-if active in m["images"] and prev in m["images"]:
+# equal args (the same-day forced rebuild lands on the running image's own
+# name): retained_previous would be the entry itself — a self-referential
+# dict the dump below cannot serialize.
+if active != prev and active in m["images"] and prev in m["images"]:
     m["images"][active]["retained_previous"] = m["images"][prev]
 m["active"] = active
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".")
-with os.fdopen(fd, "w") as fh:
-    json.dump(m, fh, indent=2, sort_keys=True)
-os.replace(tmp, path)
+try:
+    with os.fdopen(fd, "w") as fh:
+        json.dump(m, fh, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 EOF
+}
+
+# Bring the domain to "shut off": ACPI first, force-destroy past the
+# budget, a crashed domain destroyed outright (it holds its disk files
+# open — overwriting them in place would race the live reader). $1 = the
+# label for the downtime line. A missing or already-off domain succeeds
+# (nothing to shut); any other failure returns 1 for the caller to treat
+# as fatal. Callers run in conditional contexts where set -e is suppressed
+# — every state change is guarded explicitly, as in swap_image.
+shutdown_vm() { # $1 = label
+  local label="$1" state0
+  state0="$(virsh domstate servitor 2>/dev/null || echo none)"
+  case "$state0" in
+    "shut off"|none|"")
+      return 0
+      ;;
+    crashed)
+      echo "    WARNING: the VM is crashed — destroying before the $label" >&2
+      virsh destroy servitor || { echo "$label: could not destroy the crashed VM — manual attention (virsh console servitor)" >&2; return 1; }
+      ;;
+    *)
+      echo "    $label: shutting down the VM (downtime; the app's abort-then-drain is up to 120 s, budget ${SHUTDOWN_TIMEOUT} s)"
+      if ! virsh shutdown servitor; then
+        # the REQUEST was refused (set -e is suppressed for the callers).
+        # Still wait: a refusal is not proof the guest will not finish
+        # (a shutdown already in flight, a spurious libvirt error) — the
+        # loop gives it the full ACPI budget, then the same force-destroy.
+        echo "    WARNING: virsh shutdown was refused (its error is above) — waiting out the ACPI budget anyway, then forcing" >&2
+      fi
+      local t=0 state=""
+      while (( t < SHUTDOWN_TIMEOUT )); do
+        state="$(virsh domstate servitor 2>/dev/null || true)"
+        if [[ "$state" == "shut off" ]]; then break; fi
+        sleep 5; t=$((t + 5))
+      done
+      if [[ "$state" != "shut off" ]]; then
+        echo "    WARNING: ACPI shutdown did not finish in ${SHUTDOWN_TIMEOUT} s — forcing (virsh destroy)" >&2
+        virsh destroy servitor || { echo "$label: could not destroy the hung VM — manual attention (virsh console servitor)" >&2; return 1; }
+      fi
+      ;;
+  esac
+  return 0
 }
 
 # image swap: retarget the LIVE domain definition (the operator's sizing is
@@ -304,37 +385,12 @@ swap_image() { # $1 = image name (manifest name, includes .qcow2)
   if virsh dominfo servitor 2>/dev/null | grep -q '^Autostart:.*enable'; then autostart=1; fi
   local state0
   state0="$(virsh domstate servitor 2>/dev/null || echo unknown)"
-  case "$state0" in
-    "shut off") : ;;
-    unknown|"")
-      echo "swap: no 'servitor' domain (virsh domstate: ${state0:-empty}) — nothing to swap (define it first)" >&2
-      return 1
-      ;;
-    crashed)
-      echo "    WARNING: the VM is crashed — destroy before the swap" >&2
-      virsh destroy servitor || { echo "swap: could not destroy the crashed VM — manual attention (virsh console servitor)" >&2; return 1; }
-      ;;
-    *)
-      echo "    IMAGE SWAP: shutting down the VM (downtime; the app's abort-then-drain is up to 120 s, budget ${SHUTDOWN_TIMEOUT} s)"
-      if ! virsh shutdown servitor; then
-        # the REQUEST was refused (set -e is suppressed in this function).
-        # Still wait: a refusal is not proof the guest will not finish
-        # (a shutdown already in flight, a spurious libvirt error) — the
-        # loop gives it the full ACPI budget, then the same force-destroy.
-        echo "    WARNING: virsh shutdown was refused (its error is above) — waiting out the ACPI budget anyway, then forcing" >&2
-      fi
-      local t=0 state=""
-      while (( t < SHUTDOWN_TIMEOUT )); do
-        state="$(virsh domstate servitor 2>/dev/null || true)"
-        if [[ "$state" == "shut off" ]]; then break; fi
-        sleep 5; t=$((t + 5))
-      done
-      if [[ "$state" != "shut off" ]]; then
-        echo "    WARNING: ACPI shutdown did not finish in ${SHUTDOWN_TIMEOUT} s — forcing (virsh destroy)" >&2
-        virsh destroy servitor || { echo "swap: could not destroy the hung VM — manual attention (virsh console servitor)" >&2; return 1; }
-      fi
-      ;;
-  esac
+  if [[ -z "$state0" || "$state0" == "unknown" ]]; then
+    echo "swap: no 'servitor' domain (virsh domstate: ${state0:-empty}) — nothing to swap (define it first)" >&2
+    return 1
+  fi
+  # shut off / paused / crashed / running -> "shut off" (see shutdown_vm)
+  shutdown_vm "image swap" || return 1
   # dump the XML only once the domain is "shut off" (a running-domain dump
   # carries runtime-only state); the dump doubles as the restore source.
   virsh dumpxml servitor > "$WORK/domain.xml" \
@@ -433,7 +489,7 @@ EOF
 }
 
 # --------------------------------------------------------------------------
-echo "==> [1/7] state + resolve (.env floor -> newest in major)"
+echo "==> [1/8] state + resolve (.env floor -> newest in major)"
 GUEST_PI="$(run_guest "node -e \"try{console.log(require('/usr/lib/node_modules/@earendil-works/pi-coding-agent/package.json').version)}catch(e){console.log('')}\"" || true)"
 GUEST_EXT="$(run_guest "node -e \"try{console.log(require('/opt/pi-ext/pi-web-access/package.json').version)}catch(e){console.log('')}\"" || true)"
 OLD_IMAGE="$(jsonget active)"
@@ -470,25 +526,47 @@ fi
 PI_MOVE=0;  if [[ "$PI_TARGET" != "$GUEST_PI" ]]; then PI_MOVE=1; fi
 EXT_MOVE=0; if [[ -n "$EXT_TARGET" && "$EXT_TARGET" != "$GUEST_EXT" ]]; then EXT_MOVE=1; fi
 AGE_OUT=0;  if (( IMAGE_AGE_DAYS > IMAGE_MAX_AGE_DAYS )); then AGE_OUT=1; fi
-REBUILD=0;  if (( PI_MOVE || AGE_OUT )); then REBUILD=1; fi
+FORCED=0;   if [[ "$FORCE_IMAGE_REBUILD" == "1" ]]; then FORCED=1; fi
+REBUILD=0;  if (( PI_MOVE || AGE_OUT || FORCED )); then REBUILD=1; fi
 
 echo "    pi:    ${GUEST_PI:-none} -> $PI_TARGET  (newest overall: $PI_LATEST)"
 echo "    ext:   ${GUEST_EXT:-none} -> ${EXT_TARGET:-none}  (newest overall: ${EXT_LATEST:-none})"
 if (( REBUILD )); then
   echo "    image: $OLD_IMAGE (built ${IMAGE_AGE_DAYS}d ago; freshness floor ${IMAGE_MAX_AGE_DAYS}d) -> REBUILD"
+  if (( FORCED )); then
+    echo "        forced by FORCE_IMAGE_REBUILD=1 (the age floor cannot name a same-day image)"
+  fi
 else
   echo "    image: $OLD_IMAGE (built ${IMAGE_AGE_DAYS}d ago; freshness floor ${IMAGE_MAX_AGE_DAYS}d) -> keep"
 fi
 
 # --------------------------------------------------------------------------
+# pre-swap venv contract: the kept image must carry the venv the CURRENT
+# repo's pyproject declares. The sync overlays the app tree on the image's
+# venv in place (the venv is image-owned), so a dep added to the repo, or a
+# python floor raised, since the image was built would surface only as a
+# guest crash-loop AFTER the swap. The record is the manifest entry the
+# build writes; a rebuild bakes a fresh record, so only the KEPT image is
+# checked here (a reused candidate — built from an earlier run's repo state
+# — is checked where it is adopted). Static: no live probe, a world-current
+# run pays nothing but the read of two local files.
+if (( ! REBUILD )); then
+  echo "==> [2/8] precondition: the kept image carries the repo's venv contract (static — no live probe)"
+  if ! python3 "$REPO/deploy/venv_contract.py" --manifest "$MANIFEST" --image "$OLD_IMAGE" --pyproject "$REPO/pyproject.toml"; then
+    echo "refusing to compose a world the synced app's doctor would reject (nothing was touched; the .env is not yet floated). Rebuild the image to bake the current contract: FORCE_IMAGE_REBUILD=1 make update (an age floor cannot force it — a same-day image has age 0, within every floor; on a same-day running image that rebuild shuts the VM down first — its file is replaced in place, downtime)" >&2
+    exit 1
+  fi
+else
+  echo "==> [2/8] precondition: the kept image carries the repo's venv contract (skipped — the rebuild bakes a fresh record; a reused candidate is checked at adoption)"
+fi
 if (( REBUILD || EXT_MOVE )) && [[ "$UPDATE_DOCTOR" == "1" ]]; then
-  echo "==> [2/7] precondition: deployed doctor must be green before anything moves"
+  echo "==> [3/8] precondition: deployed doctor must be green before anything moves"
   if ! bash "$REPO/deploy/doctor.sh" --env "$ENV_FILE" --ssh "$SSH_TARGET" --deploy-key "$DEPLOY_KEY"; then
     echo "doctor is not green — the failures above are pre-existing (nothing was touched); fix them, then re-run" >&2
     exit 1
   fi
 else
-  echo "==> [2/7] precondition doctor (skipped)"
+  echo "==> [3/8] precondition doctor (skipped)"
   if (( ! REBUILD && ! EXT_MOVE )); then
     echo "    nothing versioned moves — a world-current run spends no live model run on a precheck"
   else
@@ -498,7 +576,7 @@ fi
 
 # --------------------------------------------------------------------------
 if (( PI_MOVE || EXT_MOVE )); then
-  echo "==> [3/7] selections: float the .env to the resolved targets"
+  echo "==> [4/8] selections: float the .env to the resolved targets"
   # bump before apply — portcullis order: the rebuild reads the .env for
   # the pi install, and the sync's key slice carries these into the
   # guest's 0600 env file.
@@ -511,7 +589,7 @@ if (( PI_MOVE || EXT_MOVE )); then
     echo "    .env: SERVITOR_PI_WEB_ACCESS_VERSION -> $EXT_TARGET"
   fi
 else
-  echo "==> [3/7] selections (skipped: nothing versioned moves)"
+  echo "==> [4/8] selections (skipped: nothing versioned moves)"
 fi
 
 # --------------------------------------------------------------------------
@@ -539,19 +617,60 @@ if (( REBUILD )); then
     NEW_IMAGE="$cand"
     CANDIDATE=1
     echo "    reusing the previously built candidate $NEW_IMAGE (a swap failed after it built) — retrying the swap without a rebuild"
-  else
-    echo "==> [4/7] provision: image rebuild (the Arch packages re-resolve — kernel/node/python float to the current repo state, recorded in the manifest)"
-    unshare -m bash "$REPO/deploy/guest/build.sh" --env "$ENV_FILE" --deploy-key "${DEPLOY_KEY}.pub" \
-      || { echo "image build failed — nothing deployed (the VM is untouched; the .env is restored to the pre-run selections)" >&2
-           restore_env_floors
-           exit 1; }
-    NEW_IMAGE="$(jsonget active)"
-    if [[ -z "$NEW_IMAGE" || "$NEW_IMAGE" == "$OLD_IMAGE" ]]; then
-      echo "build did not set the manifest's active to a new image (unexpected — the manifest must name the build's output) — aborting" >&2
+    # the candidate was built from the repo state of THAT run: a contract
+    # move since (a dep added to pyproject, a raised python floor) would
+    # make the reuse swap in a stale venv record — fall back to the fresh
+    # build below. The reuse is an optimization, never a preflight bypass.
+    if ! python3 "$REPO/deploy/venv_contract.py" --manifest "$MANIFEST" --image "$NEW_IMAGE" --pyproject "$REPO/pyproject.toml"; then
+      echo "    the candidate's venv record no longer satisfies the current pyproject — rebuilding fresh instead" >&2
+      CANDIDATE=0
+    fi
+  fi
+  # the forced rebuild's deterministic name (pi + UTC day) is the running
+  # image's EXACTLY when there is no pi move and the image was built
+  # today — the venv-contract remedy's common case. The build replaces
+  # that file in place, so the domain must be shut off FIRST (explicit
+  # downtime, budget ${SHUTDOWN_TIMEOUT} s): build.sh refuses the in-place
+  # replacement while the domain is up, and the post-build swap then boots
+  # the fresh file (its retarget is the same path). A candidate can never
+  # carry this name (it is excluded when it equals OLD_IMAGE), so the
+  # reuse path never triggers this.
+  PREBUILD_SHUTDOWN=0
+  if [[ "$cand" == "$OLD_IMAGE" ]]; then
+    echo "    the forced rebuild's name is the running image's (same pi, same day) — its file is replaced in place: shutting the VM down before the build (downtime)"
+    if ! shutdown_vm "pre-build shutdown"; then
+      echo "pre-build shutdown failed — nothing deployed (the VM is untouched; the .env is restored to the pre-run selections)" >&2
       restore_env_floors
       exit 1
     fi
-    echo "    new image: $NEW_IMAGE (previous retained: $OLD_IMAGE — the rollback target)"
+    PREBUILD_SHUTDOWN=1
+  fi
+  if (( ! CANDIDATE )); then
+    echo "==> [5/8] provision: image rebuild (the Arch packages re-resolve — kernel/node/python float to the current repo state, recorded in the manifest)"
+    unshare -m bash "$REPO/deploy/guest/build.sh" --env "$ENV_FILE" --deploy-key "${DEPLOY_KEY}.pub" \
+      || { if [[ "$PREBUILD_SHUTDOWN" == "1" ]]; then
+             echo "image build failed — nothing deployed (the VM was shut down by this run and is still OFF — virsh start servitor to bring it back; the .env is restored to the pre-run selections)" >&2
+           else
+             echo "image build failed — nothing deployed (the VM is untouched; the .env is restored to the pre-run selections)" >&2
+           fi
+           restore_env_floors
+           exit 1; }
+    NEW_IMAGE="$(jsonget active)"
+    if [[ -z "$NEW_IMAGE" ]]; then
+      echo "build did not set the manifest's active (unexpected — the manifest must name the build's output) — aborting" >&2
+      restore_env_floors
+      exit 1
+    fi
+    if [[ "$NEW_IMAGE" == "$OLD_IMAGE" && "$PREBUILD_SHUTDOWN" != "1" ]]; then
+      echo "build did not set the manifest's active to a NEW image (unexpected — only a same-day forced rebuild may land on the running image's name, and that path shuts the VM down first) — aborting" >&2
+      restore_env_floors
+      exit 1
+    fi
+    if [[ "$NEW_IMAGE" == "$OLD_IMAGE" ]]; then
+      echo "    new image: $NEW_IMAGE (in-place replacement after the pre-build shutdown — the pre-rebuild world is gone: this run has no rollback target)"
+    else
+      echo "    new image: $NEW_IMAGE (previous retained: $OLD_IMAGE — the rollback target)"
+    fi
   fi
   if ! swap_image "$NEW_IMAGE"; then
     # The domain is DEFINED ON $NEW_IMAGE and that boot is what just failed.
@@ -567,13 +686,25 @@ if (( REBUILD )); then
       manifest_set_active "$OLD_IMAGE" "$NEW_IMAGE" \
         || echo "    WARNING: could not restore the manifest's active to $OLD_IMAGE — fix by hand (set 'active' to $OLD_IMAGE in $MANIFEST), or the next update measures the wrong image" >&2
       restore_env_floors
-      echo "IMAGE SWAP FAILED — $OLD_IMAGE is running again (manifest + .env restored to it). $NEW_IMAGE is built and retained: re-run make update to retry the swap. If the guest will not come up over ssh, the image is the suspect, not the swap — read the console (virsh console servitor) and quarantine the candidate (mv it out of $IMAGES_DIR) before re-running, or the retry swaps the same broken image back in." >&2
+      if [[ "$PREBUILD_SHUTDOWN" == "1" ]]; then
+        # in-place: the swap-back above re-booted the SAME file, so the
+        # generic "retry the swap / quarantine the candidate" advice does
+        # not apply — quarantining $NEW_IMAGE would orphan the defined
+        # domain, and there is no pre-rebuild file to retry against.
+        echo "IMAGE SWAP FAILED — the just-built $NEW_IMAGE is running again (the file was replaced IN PLACE under the same name: the 'swap-back' above re-booted that same file — the pre-rebuild world is gone, there is nothing to swap back to; manifest + .env restored). If the guest will not come up over ssh, the image is the suspect: read the console (virsh console servitor) and recover with another FORCE_IMAGE_REBUILD=1 make update (it shuts the VM down first) or by hand: virsh shutdown servitor, make guest, make update." >&2
+      else
+        echo "IMAGE SWAP FAILED — $OLD_IMAGE is running again (manifest + .env restored to it). $NEW_IMAGE is built and retained: re-run make update to retry the swap. If the guest will not come up over ssh, the image is the suspect, not the swap — read the console (virsh console servitor) and quarantine the candidate (mv it out of $IMAGES_DIR) before re-running, or the retry swaps the same broken image back in." >&2
+      fi
       exit 1
     fi
     # nothing is serving and the domain still names $NEW_IMAGE: the manifest
     # stays pointing at what the domain definition actually carries (it is the
     # record of "which image the domain boots", not of "which image is good").
     restore_env_floors
+    if [[ "$PREBUILD_SHUTDOWN" == "1" ]]; then
+      echo "IMAGE SWAP FAILED AND THE SWAP-BACK FAILED — nothing is serving. This run replaced the image file IN PLACE (same name — the pre-rebuild world is gone): the only copy is the just-built $NEW_IMAGE at $IMAGES_DIR/$NEW_IMAGE. Recover by hand: virsh destroy servitor, then rebuild (make guest with the VM off, or FORCE_IMAGE_REBUILD=1 make update), then make update." >&2
+      exit 1
+    fi
     echo "IMAGE SWAP FAILED AND THE SWAP-BACK FAILED — nothing is serving. The domain is defined on $NEW_IMAGE; $OLD_IMAGE is intact at $IMAGES_DIR/$OLD_IMAGE. Restore by hand:" >&2
     echo "    virsh destroy servitor; virsh dumpxml servitor > /tmp/dom.xml" >&2
     echo "    sed -i 's#servitor-pi[^/]*\\.qcow2#$OLD_IMAGE#g; s#servitor-pi[^/]*\\.vmlinuz#${OLD_IMAGE%.qcow2}.vmlinuz#g; s#servitor-pi[^/]*\\.initramfs.img#${OLD_IMAGE%.qcow2}.initramfs.img#g' /tmp/dom.xml" >&2
@@ -589,11 +720,11 @@ if (( REBUILD )); then
   fi
   SWAPPED=1
 else
-  echo "==> [4/7] provision (skipped: no pi move and the image is within the freshness floor)"
+  echo "==> [5/8] provision (skipped: no pi move and the image is within the freshness floor)"
 fi
 
 # --------------------------------------------------------------------------
-echo "==> [5/7] deploy the shape (app/config/lib/extension/key slice — the sync's swap-based path)"
+echo "==> [6/8] deploy the shape (app/config/lib/extension/key slice — the sync's swap-based path)"
 SYNC_LOG="$WORK/sync.log"
 set +e
 bash "$REPO/deploy/sync.sh" --env "$ENV_FILE" --ssh "$SSH_TARGET" --deploy-key "$DEPLOY_KEY" 2>&1 | tee "$SYNC_LOG"
@@ -639,12 +770,12 @@ fi
 # --------------------------------------------------------------------------
 FINAL_OK=1
 if [[ "$ROLLBACK_NEEDED" == "0" && "$SWAPPED" == "1" && "$SYNC_GREEN" == "0" && "$SYNC_WAITING" == "0" && "$UPDATE_DOCTOR" == "1" ]]; then
-  echo "==> [6/7] verify: doctor on the new image (after a pure swap the sync may have NO-OP'd: shape unchanged, nothing deployed, no doctor — the new image is certified here)"
+  echo "==> [7/8] verify: doctor on the new image (after a pure swap the sync may have NO-OP'd: shape unchanged, nothing deployed, no doctor — the new image is certified here)"
   if ! bash "$REPO/deploy/doctor.sh" --env "$ENV_FILE" --ssh "$SSH_TARGET" --deploy-key "$DEPLOY_KEY"; then
     FINAL_OK=0
   fi
 else
-  echo "==> [6/7] verify (the doctor already ran on the deployed state, or nothing changed)"
+  echo "==> [7/8] verify (the doctor already ran on the deployed state, or nothing changed)"
 fi
 
 rollback_all() { # $1 = 1 when the image must go back too  $2 = 1 when THIS
@@ -819,15 +950,23 @@ if [[ "$ROLLBACK_NEEDED" == "1" || "$FINAL_OK" == "0" ]]; then
     fi
     exit 0
   fi
-  echo "update: ROLLBACK FAILED — manual intervention required (previous artifacts retained on the guest; the old image is at $IMAGES_DIR/$OLD_IMAGE)" >&2
+  if [[ "${PREBUILD_SHUTDOWN:-0}" == "1" ]]; then
+    echo "update: ROLLBACK FAILED — manual intervention required (previous artifacts retained on the guest; the pre-rebuild image is GONE — the in-place-replaced file at $IMAGES_DIR/$NEW_IMAGE is the only copy)" >&2
+  else
+    echo "update: ROLLBACK FAILED — manual intervention required (previous artifacts retained on the guest; the old image is at $IMAGES_DIR/$OLD_IMAGE)" >&2
+  fi
   exit 1
 fi
 
 # --------------------------------------------------------------------------
-echo "==> [7/7] report"
+echo "==> [8/8] report"
 NEW_KERNEL="$(manifest_pkg "$NEW_IMAGE" linux)"
 if (( SWAPPED )); then
-  IMG_REPORT="$OLD_IMAGE -> $NEW_IMAGE (kernel: ${OLD_KERNEL:-?} -> ${NEW_KERNEL:-?})"
+  if [[ "$PREBUILD_SHUTDOWN" == "1" ]]; then
+    IMG_REPORT="$NEW_IMAGE (in-place rebuild over the same name — the pre-rebuild file is gone)"
+  else
+    IMG_REPORT="$OLD_IMAGE -> $NEW_IMAGE (kernel: ${OLD_KERNEL:-?} -> ${NEW_KERNEL:-?})"
+  fi
 else
   IMG_REPORT="$OLD_IMAGE (unchanged; kernel ${OLD_KERNEL:-?}; built ${IMAGE_AGE_DAYS}d ago)"
 fi

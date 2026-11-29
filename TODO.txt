@@ -1,4 +1,3 @@
-Build must not predate its own gate — the image build should verify against the current repo's doctor contract (or at least refuse to swap an image that the synced app's doctor would reject); "checkout lag + in-place app sync" produced a world no single commit describes.
 Add SearXNG integration
 Autoscroll + automatically start where left off
 A way to have the thinking + tool calls expanded without having to click
