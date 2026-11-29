@@ -1291,6 +1291,13 @@ def check_update_waiting(rep: Report, args: argparse.Namespace) -> None:
         return
     detail = f"staged target pending: restart={flag.restart} doctor={flag.doctor} " \
         f"reason={flag.reason}"
+    if flag.doctor_backoff_sec > 0:
+        # an armed cert-retry backoff can hold the flag past this run:
+        # surface the delay + the next attempt in the verdict
+        retry_in = max(0, int(flag.doctor_attempt_ts
+                              + flag.doctor_backoff_sec - time.time()))
+        detail += (f" cert retry backoff: delay {int(flag.doctor_backoff_sec)}s, "
+                   f"next attempt in {retry_in}s")
     rep.add("update.waiting", WARN, detail + " (certifies the RUNNING state; full green after the deferred restart)")
 
 

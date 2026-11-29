@@ -154,6 +154,12 @@ class LifecycleConfig:
     sse_ring_bytes: int | None = None  # None = 50 MB default
     update_pending_path: str | None = None  # flag file, written by sync/update
     update_tick_sec: float = 5.0
+    # doctor-cert retry backoff (the doctor-only flag path): a
+    # persistently red cert must not re-burn its live model call on the
+    # tick interval — deferred base * 2**consecutive-fails, capped; the
+    # delay rides the flag (see app.update_pending)
+    doctor_backoff_base_sec: float = 60.0
+    doctor_backoff_cap_sec: float = 21600.0
     restart_cmd: tuple[str, ...] | None = None  # default: systemctl restart servitor
     doctor_cmd: tuple[str, ...] | None = None  # default: own venv python -m app.doctor
 
@@ -1374,9 +1380,39 @@ class Lifecycle:
             return {"no_op": True, "reason": flag.reason}
 
         if flag.doctor and not active:
+            # cert-only backoff (armed on the flag by a failed cert —
+            # see app.update_pending): a persistently red doctor must
+            # not re-burn its live model call on the tick interval.
+            # A re-sync is the unblock (the fresh host flag resets it);
+            # deploy/doctor.sh only shows the verdict — it never
+            # advances or clears the flag.
+            now = time.time()
+            retry_at = flag.doctor_attempt_ts + flag.doctor_backoff_sec
+            # a restart-staged flag is never deferred: its cert is
+            # pre-restart, one-shot — a stale armed backoff (an on-disk
+            # artifact of an older build) must not hold the restart
+            if (flag.doctor_backoff_sec > 0 and not flag.restart
+                    and now < retry_at):
+                log.debug(
+                    "update doctor deferring: %ds into a %ds backoff",
+                    int(now - flag.doctor_attempt_ts),
+                    int(flag.doctor_backoff_sec),
+                )
+                return {
+                    "doctor_backoff": True,
+                    "retry_in_sec": int(retry_at - now),
+                    "reason": flag.reason,
+                }
             # the in-guest cert: applied inline for a doctor-only flag,
             # pre-restart cert when a restart is staged
-            result = await self._run_doctor()
+            try:
+                result = await self._run_doctor()
+            except Exception as e:
+                # a raising cert is a red one: cert-only it arms the
+                # backoff; pre-restart it must not hold the staged
+                # restart (the post-restart tick re-certs)
+                log.exception("update doctor (cert) raised")
+                result = {"ok": False, "rc": None, "output": f"raised: {e}"}
             if not flag.restart:
                 # clear the flag only on a PASSED cert: its existence means
                 # "staged target pending" (sync's APPLIED gate keys on it)
@@ -1384,11 +1420,51 @@ class Lifecycle:
                     from app.update_pending import clear as _clear_flag
                     _clear_flag(path)
                     return {"doctor_applied": True, "rc": result.get("rc")}
-                log.error(
-                    "update doctor (cert) failed — flag kept for retry:\n%s",
-                    (result.get("output") or "")[-2000:],
+                from app.update_pending import arm_doctor_backoff
+                armed = arm_doctor_backoff(
+                    path,
+                    self.cfg.doctor_backoff_base_sec,
+                    self.cfg.doctor_backoff_cap_sec,
                 )
-                return {"doctor_failed": True, "rc": result.get("rc")}
+                tail = (result.get("output") or "")[-2000:]
+                if armed is None or not armed.doctor:
+                    # the flag vanished or lost its doctor bit mid-cert:
+                    # this cert no longer concerns it — nothing kept, no
+                    # retry scheduled (the next tick acts on the flag as
+                    # it now stands)
+                    log.error(
+                        "update doctor (cert) failed — flag vanished or "
+                        "re-written without a doctor bit mid-cert; no "
+                        "retry scheduled:\n%s",
+                        tail,
+                    )
+                    return {"doctor_failed": True, "rc": result.get("rc")}
+                if armed.restart:
+                    # the host staged a restart mid-cert: its cert is
+                    # pre-restart, one-shot — no backoff (it never holds
+                    # the restart); the next tick certs + restarts
+                    log.error(
+                        "update doctor (cert) failed — a restart is now "
+                        "staged; the pre-restart cert runs on the next "
+                        "tick (no backoff):\n%s",
+                        tail,
+                    )
+                    return {
+                        "doctor_failed": True,
+                        "rc": result.get("rc"),
+                        "restart_staged": True,
+                    }
+                log.error(
+                    "update doctor (cert) failed — flag kept, next attempt "
+                    "in %ds (backoff):\n%s",
+                    int(armed.doctor_backoff_sec),
+                    tail,
+                )
+                return {
+                    "doctor_failed": True,
+                    "rc": result.get("rc"),
+                    "retry_in_sec": int(armed.doctor_backoff_sec),
+                }
             if result.get("ok") is False:
                 # a pre-restart doctor FAIL must not hold the staged restart
                 # (the image ships keyless: it can never pass pre-restart);
