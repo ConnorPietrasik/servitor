@@ -1,3 +1,4 @@
 Add SearXNG integration
-Autoscroll + automatically start where left off
 A way to have the thinking + tool calls expanded without having to click
+Maybe a real browser + way to interact with it?
+A custom skill library with certain skills selected per session

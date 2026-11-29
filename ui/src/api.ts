@@ -387,19 +387,29 @@ export function forgetStaged(sid: string, uploadId: string): void {
   writeStaged(sid, localStaged(sid).filter((r) => r.upload_id !== uploadId));
 }
 
-/** Per-session localStorage (the kept-badge map, the staged-upload records)
- * is keyed by session id. When a session leaves the list — release, idle GC,
- * the FREE row deleted — its keys are residue: nothing will ever read them,
- * and a badge that survives a release points at a shelf path for a session
- * that is gone. The list is the authority on which sessions are alive, so a
- * successful fetch drops the keys for ids that are not. A FAILED fetch must
- * not drop anything: an error would otherwise read as "every session dead".
+// the per-session storage key scheme is servitor-<kind>:<sid>; the scroll
+// prefix is THE literal for its kind — Chat.tsx builds its key from it, so
+// a rename cannot desync from the prune regex below
+export const SCROLL_KEY_PREFIX = "servitor-scroll:";
+
+const SCROLL_KEY_RE = new RegExp(`^${SCROLL_KEY_PREFIX}(.+)$`);
+
+/** Per-session localStorage (the kept-badge map, the staged-upload records,
+ * the scroll position) is keyed by session id. When a session leaves the
+ * list — release, idle GC, the FREE row deleted — its keys are residue:
+ * nothing will ever read them, and a badge that survives a release points at
+ * a shelf path for a session that is gone. The list is the authority on
+ * which sessions are alive, so a successful fetch drops the keys for ids
+ * that are not. A FAILED fetch must not drop anything: an error would
+ * otherwise read as "every session dead".
  */
 export function pruneGoneSessionStorage(liveIds: string[]): void {
   try {
     const live = new Set(liveIds);
     for (const key of Object.keys(localStorage)) {
-      const m = /^servitor-(?:kept|staged|lib):(.+)$/.exec(key);
+      const m =
+        /^servitor-(?:kept|staged|lib):(.+)$/.exec(key) ??
+        SCROLL_KEY_RE.exec(key);
       if (m && !live.has(m[1])) localStorage.removeItem(key);
     }
   } catch {

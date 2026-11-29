@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import * as api from "../api";
 import type {
@@ -43,6 +43,81 @@ interface ToolLine {
 function fp(m: { role: string; text: string; thinking: string }): string {
   return `${m.role}|${m.text}|${m.thinking}`;
 }
+
+// ---- per-session scroll position (restored after a re-attach) ---------
+// tail: the human was at the latest — land at the bottom and keep
+// following. pin: they read up — remember the message at the top of the
+// viewport and where the top edge sat relative to its top (negative: in
+// the gap above it). The anchor is a fingerprint, not an id: a re-attach
+// re-fetches live messages under the transcript's ids, but a completed
+// message's text does not change. The index is a hint, not the identity —
+// the snapshot renders tool results as rows after the assistant row, so
+// the anchor's index only ever shifts up; the restore takes the
+// fingerprint match closest to it (a tie: the later row).
+type ScrollPos =
+  | { mode: "tail" }
+  | { mode: "pin"; fp: string; index: number; offsetPx: number };
+
+// the write gate is EXACT — a flush must converge disk to the current
+// position (the 32px tolerance is onScroll's queueing gate, not this one)
+function samePos(a: ScrollPos, b: ScrollPos): boolean {
+  if (a.mode === "tail") return b.mode === "tail";
+  if (b.mode === "tail") return false;
+  return a.fp === b.fp && a.index === b.index && a.offsetPx === b.offsetPx;
+}
+
+const SCROLL_KEY = (sid: string) => `${api.SCROLL_KEY_PREFIX}${sid}`;
+
+// The restore point is the DISK copy, written 250ms-throttled — every
+// re-attach must be preceded by a flushPersist(), else an unflushed
+// scroll restores up to 250ms stale.
+function loadScrollPos(sid: string): ScrollPos {
+  try {
+    const raw = localStorage.getItem(SCROLL_KEY(sid));
+    if (!raw) return { mode: "tail" };
+    const p = JSON.parse(raw) as ScrollPos;
+    if (
+      p.mode === "pin" &&
+      typeof p.fp === "string" &&
+      Number.isInteger(p.index) &&
+      p.index >= 0 &&
+      Number.isFinite(p.offsetPx) &&
+      // negative = the top edge sat in the gap/padding above the anchor
+      // (bounded by the list's padding + gap + 8px straddle threshold)
+      p.offsetPx >= -64
+    )
+      return p;
+    if (p.mode === "tail") return p;
+  } catch {
+    /* private mode / corrupt: the latest is the safe default */
+  }
+  return { mode: "tail" };
+}
+
+// the anchor's fingerprint: a short hash of role + tool name + a bounded
+// slice of the text/thinking, plus their full lengths. Raw text cannot sit
+// in the persisted pin (a tool_result's text is the FULL result — the
+// quota is shared), and the lengths keep a still-streaming anchor from
+// matching its completed form. Collision-resistant, not unique: the index
+// disambiguates twins.
+function fnv1a(s: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function anchorFp(m: Msg): string {
+  const t = m.text;
+  const th = m.thinking;
+  const h = fnv1a(`${m.role}|${m.tool_name ?? ""}|${t.slice(0, 512)}|${th.slice(0, 512)}`);
+  return `${h}.${t.length}.${th.length}`;
+}
+
+// how close to the latest still counts as "at the latest" (px)
+const NEAR_BOTTOM = 120;
 
 let seq = 0;
 const nextSeq = () => ++seq;
@@ -99,6 +174,84 @@ export default function Chat() {
   const unsubRef = useRef<(() => void) | null>(null);
   const runningRef = useRef(false);
   runningRef.current = running;
+
+  // ---- scroll: follow the latest, or remember where the human read up ---
+  // stickRef/posRef are refs, not state: the follow decision runs on every
+  // streamed delta and must not re-render the list. restoreRef is the
+  // one-shot position for the next full snapshot — a re-attach replaces
+  // the transcript wholesale, so the old live view must not mix in first.
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const stickRef = useRef(true);
+  const posRef = useRef<ScrollPos>({ mode: "tail" });
+  // what is on disk: seeded by the restore, updated by savePos on a
+  // successful write (and skipped when the position is already there).
+  // onScroll's persist threshold compares against this, not the previous
+  // in-memory position — the latter would let a slow scroll drift
+  // unboundedly from disk without ever queueing
+  const savedPosRef = useRef<ScrollPos>({ mode: "tail" });
+  const restoreRef = useRef<ScrollPos | null>(null);
+  const landedRef = useRef(false);
+  const persistTimer = useRef<number | null>(null);
+  // the session whose snapshot actually landed this visit: only its
+  // position may hit the disk — a visit that dies in the fetch window
+  // still holds the reset default and would clobber a saved pin
+  const realSidRef = useRef<string | null>(null);
+  // true while a programmatic glide (jumpToBottom) is animating: its scroll
+  // events are the animation passing, not the human reading — onScroll
+  // swallows them (no pin, no atBottom flip). It ends on a backward move
+  // (the human cut it off — the animation only moves down) or the bottom
+  // reached. A silent gap is NOT a terminator: a slow frame on a struggling
+  // phone is not a dead animation, and misreading it would pin mid-list;
+  // a guard that outlives its animation is harmless
+  const glidingRef = useRef(false);
+  const glideLastY = useRef(0);
+  // the fork's delayed re-attach. Cleared in the attach cleanup (unmount
+  // OR sid change): idRef outlives unmount, so the timeout's
+  // `idRef.current === sid` check alone would let a navigation within the
+  // 500ms window open an EventSource no cleanup will ever close
+  const forkTimer = useRef<number | null>(null);
+  // set by send() (a prompt lands before the first snapshot) and by fork
+  // (a scroll in the re-attach window points at the old branch): this
+  // visit must end at the latest no matter what the saved pin says
+  // (consumed by the restore branch of the layout effect)
+  const forceTailRef = useRef(false);
+  const [atBottom, setAtBottom] = useState(true);
+
+  // sid is explicit where a write can outlive the render it came from
+  // (the unmount cleanup: idRef already points at the NEW session by then,
+  // and a stale write would stamp one session's position on another's key)
+  const savePos = useCallback((s?: string) => {
+    const sid = s ?? idRef.current;
+    if (!sid || sid !== realSidRef.current) return;
+    // if it is already on disk, done: no rewrite of identical bytes on
+    // every send/jump/leave
+    if (samePos(posRef.current, savedPosRef.current)) return;
+    try {
+      localStorage.setItem(SCROLL_KEY(sid), JSON.stringify(posRef.current));
+      // only a write that landed counts as saved: a failed one (quota,
+      // private mode) leaves the old value as the threshold
+      savedPosRef.current = posRef.current;
+    } catch {
+      /* private mode: the position is simply not restored across a reload */
+    }
+  }, []);
+  const queuePersist = useCallback(() => {
+    if (persistTimer.current !== null) return;
+    persistTimer.current = window.setTimeout(() => {
+      persistTimer.current = null;
+      savePos();
+    }, 250);
+  }, [savePos]);
+  const flushPersist = useCallback(
+    (s?: string) => {
+      if (persistTimer.current !== null) {
+        window.clearTimeout(persistTimer.current);
+        persistTimer.current = null;
+      }
+      savePos(s);
+    },
+    [savePos],
+  );
 
   // ---- live event application -----------------------------------------
   const applyEvent = useCallback((name: string, data: unknown) => {
@@ -333,9 +486,15 @@ export default function Chat() {
   }, [applyEvent]);
 
   // ---- attach: fetch (authoritative base) then follow the live tail ----
+  // generation of the latest attach call: a re-attach (gap, visibility,
+  // fork, sid change) supersedes an older one still in flight — a stale
+  // fetch must not re-apply its snapshot or open a second stream for the
+  // same session (events would apply twice, and tool starts have no dedup)
+  const attachGen = useRef(0);
   const attach = useCallback(async () => {
     if (!idRef.current) return;
     const s = idRef.current;
+    const gen = ++attachGen.current;
     unsubRef.current?.();
     // a re-attach (gap re-sync, fork) replaces the transcript wholesale:
     // drop the old stream's queued events, else a pending flush applies
@@ -343,9 +502,23 @@ export default function Chat() {
     queue.current = [];
     try {
       const m = await api.getMessages(s);
+      if (gen !== attachGen.current) return; // superseded by a newer attach
       if (idRef.current !== s) return; // navigated away
       setMsgs(m.messages);
+      // the snapshot renders completed tool results as rows: a live entry
+      // whose result is already in it would re-render the call inside the
+      // assistant row. The rest stays — a running tool's end event arrives
+      // on the fresh stream from the cursor, and a done entry whose row is
+      // not (yet) in the snapshot is still its only status line
+      const settled = new Set<string>();
+      for (const x of m.messages)
+        if (x.role === "tool_result") settled.add(x.tool_call_id ?? "");
+      setTools((cur) => cur.filter((t) => !settled.has(t.toolCallId)));
+      // a full snapshot is the restore point: put the human back where the
+      // tab last left them (or at the latest, the default)
+      restoreRef.current = loadScrollPos(s);
       const r = await api.getSession(s);
+      if (gen !== attachGen.current) return; // superseded by a newer attach
       if (idRef.current !== s) return; // navigated away during fetch
       setRow(r);
       // seed run state from the row, not the stream tail: agent_start/
@@ -365,22 +538,42 @@ export default function Chat() {
           // the ring evicted past our position: re-fetch + re-attach
           // (never partial data) — and revalidate the file listing: its
           // deltas were in the evicted window and will not be re-published
+          flushPersist();
           void attach();
           setFileEv((c) => ({ seq: (c?.seq ?? 0) + 1, delta: null }));
         },
       );
     } catch (e) {
+      if (gen !== attachGen.current) return; // superseded: the newer attach owns the error
       setBanner(String(e));
     }
-  }, [scheduleFlush]);
+  }, [scheduleFlush, flushPersist]);
 
   useEffect(() => {
     void attach();
     return () => {
+      // invalidate any in-flight attach: on unmount nothing else stops a
+      // resolving fetch — the gen is not bumped by anything else, and idRef
+      // keeps the last rendered sid, so both guards would pass and it would
+      // open a stream no cleanup will ever close
+      attachGen.current++;
       unsubRef.current?.();
-      if (flushTimer.current !== null) window.clearTimeout(flushTimer.current);
+      if (flushTimer.current !== null) {
+        // null it as well: a cleared-but-recorded id would trip
+        // scheduleFlush's pending guard forever
+        window.clearTimeout(flushTimer.current);
+        flushTimer.current = null;
+      }
+      if (forkTimer.current !== null) {
+        window.clearTimeout(forkTimer.current);
+        forkTimer.current = null;
+      }
+      // leave with the position on disk, under this session's own key:
+      // the pending throttled write would die with the component, and
+      // idRef already moved on to the next session
+      flushPersist(sid);
     };
-  }, [attach, sid]);
+  }, [attach, sid, flushPersist]);
 
   // A hidden tab holds its socket open (and the radio with it) — the cost
   // that matters. Close the stream when hidden; on show, re-attach from the
@@ -389,6 +582,9 @@ export default function Chat() {
   useEffect(() => {
     const onVis = () => {
       if (document.hidden) {
+        // the tab is leaving with the position possibly mid-capture — make
+        // sure the throttled write has landed before the stream goes down
+        flushPersist();
         unsubRef.current?.();
         unsubRef.current = null;
       } else {
@@ -398,7 +594,152 @@ export default function Chat() {
     };
     document.addEventListener("visibilitychange", onVis);
     return () => document.removeEventListener("visibilitychange", onVis);
-  }, [attach]);
+  }, [attach, flushPersist]);
+
+  // Where the list lands. After a full snapshot: the restored position.
+  // After a files→chat remount (scrollTop resets to 0): the in-memory one.
+  // On every delta while following: hold the bottom — including the
+  // running tool's partial result, which grows the last row without a
+  // message delta. A pin is NOT re-applied on deltas — everything above
+  // the anchor is completed and static, and the browser's own scroll
+  // anchoring covers content edits above it.
+  const place = (el: HTMLDivElement, p: ScrollPos) => {
+    const ms = msgsRef.current;
+    if (p.mode === "tail" || ms.length === 0) {
+      stickRef.current = true;
+      posRef.current = { mode: "tail" };
+      setAtBottom(true);
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    // the anchor usually sits at a HIGHER index than saved (the snapshot
+    // renders tool results as rows after the assistant row): take the
+    // fingerprint match closest to it, not one at or below
+    let idx = -1;
+    let best = Infinity;
+    for (let j = 0; j < ms.length; j++) {
+      if (anchorFp(ms[j]) !== p.fp) continue;
+      const d = Math.abs(j - p.index);
+      // a tie goes to the LATER row: the swap only shifts the anchor's
+      // index up, so the higher twin is the moved one
+      if (d <= best) {
+        best = d;
+        idx = j;
+      }
+    }
+    if (idx < 0) {
+      // the anchor is gone (a fork cut the branch) or was still streaming
+      // when saved (its text grew): the latest is the only honest place;
+      // persist so the dead pin does not re-fail on every later re-attach
+      stickRef.current = true;
+      posRef.current = { mode: "tail" };
+      setAtBottom(true);
+      el.scrollTop = el.scrollHeight;
+      savePos();
+      return;
+    }
+    const node = el.children[idx] as HTMLElement | undefined;
+    if (!node) {
+      stickRef.current = true;
+      posRef.current = { mode: "tail" };
+      setAtBottom(true);
+      el.scrollTop = el.scrollHeight;
+      savePos();
+      return;
+    }
+    const top = Math.max(0, node.offsetTop + p.offsetPx);
+    if (el.scrollHeight - top - el.clientHeight <= NEAR_BOTTOM) {
+      // the pin now sits at the latest (the transcript shrank after the
+      // save — compaction): land at the bottom and follow, else the pill
+      // would show while the human is already there; persist so the stale
+      // pin does not re-convert on the next re-attach
+      stickRef.current = true;
+      posRef.current = { mode: "tail" };
+      setAtBottom(true);
+      el.scrollTop = el.scrollHeight;
+      savePos();
+      return;
+    }
+    stickRef.current = false;
+    setAtBottom(false);
+    el.scrollTop = top;
+  };
+
+  useLayoutEffect(() => {
+    if (subview !== "chat") {
+      // the list unmounts: any running animation dies with it
+      landedRef.current = false;
+      glidingRef.current = false;
+      return;
+    }
+    const el = listRef.current;
+    if (!el) return;
+    if (restoreRef.current) {
+      // seed the on-disk tracker with what loadScrollPos returned, before
+      // any force-tail conversion: the restore's own scroll event would
+      // otherwise re-capture the pin and rewrite the value just read
+      const fromDisk = restoreRef.current;
+      savedPosRef.current = fromDisk;
+      let r = fromDisk;
+      restoreRef.current = null;
+      if (r.mode === "pin" && forceTailRef.current)
+        // the human spoke or forked before this snapshot landed — their
+        // action already chose the latest; the saved pin must not yank
+        // them back into history
+        r = { mode: "tail" };
+      forceTailRef.current = false;
+      posRef.current = r;
+      // this session's snapshot is applied (attach guarded idRef before
+      // it landed): the position is real — persistence is allowed
+      realSidRef.current = idRef.current ?? null;
+      // place() hard-sets scrollTop (cancelling any running animation): a
+      // stale guard would swallow the human's next scroll event
+      glidingRef.current = false;
+      place(el, r);
+      landedRef.current = true;
+      return;
+    }
+    if (!landedRef.current) {
+      // the list (re)mounted with no pending restore: land on the
+      // in-memory position
+      place(el, posRef.current);
+      landedRef.current = true;
+      return;
+    }
+    if (stickRef.current && el.scrollTop + el.clientHeight + 1 < el.scrollHeight) {
+      setAtBottom(true);
+      // a glide is in flight: retarget it toward the grown bottom instead
+      // of teleporting — the hard set would kill the animation, and the
+      // delta's growth IS the new bottom
+      if (glidingRef.current)
+        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      else el.scrollTop = el.scrollHeight;
+    }
+    // place is re-created per render but reads only refs; msgs + tools +
+    // subview are the real triggers
+  }, [msgs, tools, subview]);
+
+  // The composer and the dialog block resize the list's viewport: while
+  // following, hold the bottom through those, not just deltas
+  useEffect(() => {
+    if (subview !== "chat") return;
+    const el = listRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (stickRef.current && posRef.current.mode === "tail")
+        el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [sid, subview]);
+
+  // the phone can die without an unmount (an app kill): flush the
+  // position on the last event that reliably fires on the way out
+  useEffect(() => {
+    const f = () => flushPersist();
+    window.addEventListener("pagehide", f);
+    return () => window.removeEventListener("pagehide", f);
+  }, [flushPersist]);
 
   // ---- composer ---------------------------------------------------------
   const [text, setText] = useState("");
@@ -435,6 +776,24 @@ export default function Chat() {
     setClosing(false);
     setComposerPrefill(null);
     setFileEv(null);
+    // the scroll position is per-session: a stale pin from the previous
+    // session must not be applied to the new transcript
+    stickRef.current = true;
+    posRef.current = { mode: "tail" };
+    savedPosRef.current = { mode: "tail" };
+    restoreRef.current = null;
+    landedRef.current = false;
+    realSidRef.current = null;
+    forceTailRef.current = false;
+    glidingRef.current = false;
+    // a pending persist from the previous session would stamp a key the
+    // new one never queued; its position is already on disk (the attach
+    // cleanup flushed it before this reset ran)
+    if (persistTimer.current !== null) {
+      window.clearTimeout(persistTimer.current);
+      persistTimer.current = null;
+    }
+    setAtBottom(true);
   }, [sid]);
 
   async function send(mode: "auto" | "followup") {
@@ -454,6 +813,17 @@ export default function Chat() {
         const r = await api.prompt(sid, t);
         if (r.disposition !== "handled") setRunning(true);
       }
+      // the human just spoke — land at the latest and follow the answer
+      posRef.current = { mode: "tail" };
+      stickRef.current = true;
+      setAtBottom(true);
+      // snapshot not landed yet: its restore would otherwise apply the
+      // previous visit's pin on top of this send — force the latest
+      if (idRef.current === sid && realSidRef.current !== sid)
+        forceTailRef.current = true;
+      flushPersist();
+      const el = listRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
       setBanner(null);
     } catch (e) {
       // navigated away: the session switch already reset this composer —
@@ -653,15 +1023,112 @@ export default function Chat() {
       }
       setComposerPrefill(m.text);
       setBanner(null);
+      // a fork swaps the branch: the old pin points into a transcript
+      // that is half gone. forceTail also catches scrolls captured in the
+      // re-attach window — they point at the old branch
+      posRef.current = { mode: "tail" };
+      stickRef.current = true;
+      setAtBottom(true);
+      forceTailRef.current = true;
+      flushPersist();
       // the fork switches the process to a new session file: re-attach
-      // for the fresh transcript (only if still on this session — a nav
-      // away already switched targets)
-      window.setTimeout(() => {
+      // for the fresh transcript (delayed: the file swap is not instant)
+      if (forkTimer.current !== null) window.clearTimeout(forkTimer.current);
+      forkTimer.current = window.setTimeout(() => {
+        forkTimer.current = null;
         if (idRef.current === sid) void attach();
       }, 500);
     } catch (e) {
       setBanner(String(e));
     }
+  }
+
+  // "back to the latest": re-arm the follow and glide down. The glide's
+  // own scroll events are swallowed by the glide guard — persisting a
+  // mid-glide position would land the next visit mid-list
+  function jumpToBottom() {
+    posRef.current = { mode: "tail" };
+    stickRef.current = true;
+    setAtBottom(true);
+    flushPersist();
+    const el = listRef.current;
+    if (!el) return;
+    if (el.scrollTop + el.clientHeight + 1 >= el.scrollHeight)
+      return; // already at the latest: no glide, no guard to leak
+    glidingRef.current = true;
+    glideLastY.current = el.scrollTop;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }
+
+  // What the human's own scroll means: within NEAR_BOTTOM of the latest =
+  // "keep following"; further up = "I am reading — remember this spot"
+  function onScroll() {
+    const el = listRef.current;
+    const ms = msgsRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const bottom = dist <= NEAR_BOTTOM;
+    if (glidingRef.current) {
+      // the animation's own events move toward the bottom (scrollTop
+      // non-decreasing): a backward move is the human cutting the glide
+      // off, reaching the bottom is arrival — either way this event is
+      // the human's: end the guard and process it as reading. A silent
+      // gap does not end the guard (see glidingRef)
+      const y = el.scrollTop;
+      const cut = y < glideLastY.current;
+      glideLastY.current = y;
+      if (!cut && !bottom) return;
+      glidingRef.current = false;
+    }
+    setAtBottom((b) => (b === bottom ? b : bottom));
+    if (bottom) {
+      stickRef.current = true;
+      if (posRef.current.mode !== "tail") {
+        posRef.current = { mode: "tail" };
+        queuePersist();
+      }
+      return;
+    }
+    stickRef.current = false;
+    if (ms.length === 0) return;
+    // the anchor: the first message still straddling the top of the
+    // viewport (the one being read) and how far into it the top edge
+    // sits — that pair is what a re-attach matches on
+    const kids = el.children;
+    const st = el.scrollTop;
+    // child bottom edges are monotonic (flex column, fixed gap): binary
+    // search keeps the per-scroll-frame DOM reads to O(log n)
+    let lo = 0;
+    let hi = kids.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const kid = kids[mid] as HTMLElement;
+      if (kid.offsetTop + kid.offsetHeight > st + 8) hi = mid;
+      else lo = mid + 1;
+    }
+    const idx = lo === kids.length ? kids.length - 1 : lo;
+    if (idx >= ms.length) return; // DOM/msgs mid-update mismatch: keep the last anchor
+    const m = ms[idx];
+    if (!m) return;
+    const c = savedPosRef.current;
+    const p: ScrollPos = {
+      mode: "pin",
+      fp: anchorFp(m),
+      index: idx,
+      // may be negative: the top edge can sit in the gap above the anchor
+      // (or the list's top padding) — clamping would land the restore low
+      offsetPx: st - (kids[idx] as HTMLElement).offsetTop,
+    };
+    posRef.current = p;
+    // persist when the position moved meaningfully from what is on DISK
+    // (the in-memory copy is always current)
+    if (
+      c.mode !== "pin" ||
+      c.index !== p.index ||
+      c.fp !== p.fp ||
+      Math.abs(c.offsetPx - p.offsetPx) > 32
+    )
+      queuePersist();
   }
 
   if (!sid) return null;
@@ -736,33 +1203,40 @@ export default function Chat() {
 
       {subview === "chat" && (
         <>
-          <div className="messages">
-            {msgs.map((m, i) => {
-              const tool =
-                m.role === "assistant"
-                  ? tools.filter((t) =>
-                      m.tool_calls.some((tc) => tc.id === t.toolCallId),
-                    )
-                  : [];
-              return (
-                <Message
-                  key={m.id}
-                  m={m}
-                  showThinking={showThinking}
-                  tools={tool}
-                  streaming={
-                    i === msgs.length - 1 && m.role === "assistant" && running
-                  }
-                  onEdit={
-                    m.role === "user" && m.text !== "" && m.id !== lastUserId
-                      ? editAt
-                      : undefined
-                  }
-                />
-              );
-            })}
-            {msgs.length === 0 && !running && (
-              <div className="empty">No messages yet — start below.</div>
+          <div className="chat-body">
+            <div className="messages" ref={listRef} onScroll={onScroll}>
+              {msgs.map((m, i) => {
+                const tool =
+                  m.role === "assistant"
+                    ? tools.filter((t) =>
+                        m.tool_calls.some((tc) => tc.id === t.toolCallId),
+                      )
+                    : [];
+                return (
+                  <Message
+                    key={m.id}
+                    m={m}
+                    showThinking={showThinking}
+                    tools={tool}
+                    streaming={
+                      i === msgs.length - 1 && m.role === "assistant" && running
+                    }
+                    onEdit={
+                      m.role === "user" && m.text !== "" && m.id !== lastUserId
+                        ? editAt
+                        : undefined
+                    }
+                  />
+                );
+              })}
+              {msgs.length === 0 && !running && (
+                <div className="empty">No messages yet — start below.</div>
+              )}
+            </div>
+            {!atBottom && (
+              <button className="jump" onClick={jumpToBottom}>
+                ↓ latest
+              </button>
             )}
           </div>
 
