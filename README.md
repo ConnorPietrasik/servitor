@@ -149,6 +149,50 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
     under the guest's venv (the previous tree is restored, the service is
     never touched). A deployed world is always one the repo's contract
     describes — never a hybrid no single commit names.
+17. **A browser is a slot resource, and its profile is that slot's.**
+    A session that asks for one gets a real headed chromium (plus its own Xvfb
+    and x11vnc) started **as the slot uid** — which is what makes cleanup free:
+    `release()` step 3 kills the uid's browser, and there is no second lifecycle
+    to get wrong. It belongs to its session's *process*: raised with the process
+    (start, and every respawn, including the first one after a reboot) and
+    stopped with it when the idle kill finds a settled session nobody is watching
+    — a headed chromium held for hours by an idle session is a pool of them held
+    against the guest's RAM. That teardown is the same `stop()` the human's stop
+    button calls, never a second one, and it never touches the profile. A
+    restart re-raises only the handoff-pending browser — no timer, and no
+    restart, closes the door a human was called to — and a "done, hand back"
+    with the process already reaped stops the browser through the same
+    `stop()`, since nothing else would ever stop it. An app
+    restart empties the in-process children list while the browser (whose profile
+    is durable) stays up, so stop finds the stack again by uid plus argv: a
+    browser nobody can stop is a browser nobody can wipe, and a wipe is the only
+    way out of a rotted profile. Ports, display and profile path are derived from
+    the slot name in the registry row and never supplied by a caller; each
+    endpoint is loopback-only and the guest firewall pins it to that uid
+    (`meta skuid`), so no session can drive another session's logged-in browser.
+    The pin covers `slot1`–`slot16`, so that is the range a browser can be
+    planned for: a pool wider than it (or a row on a renamed slot) is refused a
+    browser with the reason rather than handed a port every other slot can reach.
+    `browser/<slot>`
+    is a **durable** Chrome profile — its logins, saved credentials and autofill
+    are what make a slot warm for the next session — so `release()` excludes it
+    from the owner sweep and an explicit human **wipe** is the only thing that
+    ever deletes it; `browser/golden` is an optional seed for a slot that has
+    never had one, owned by the unprivileged `browser` user at mode 0700 so no
+    agent can read it, and nothing writes back into it. The human viewer rides
+    the app's own published port as a proxied websocket; nothing new is exposed.
+    Live frames of the agent's tab are **transient**: the app is a
+    second, watching-only CDP client, the frames live in a two-frame RAM ring
+    behind an explicit ask, and they never reach disk, the registry, or a
+    transcript. The ask is the viewer's (a preference in that viewer), the stream
+    the session's — there is no viewer identity to key a cast on, so the first
+    viewer to ask starts it for the session and any one of them saying off stops
+    it for all. A viewer that did not ask pays nothing: the frames another
+    viewer's ask produces are dropped unread, never fetched. Chrome sends no
+    screencast frame until a page renders (and stops three frames in unless every
+    one is acknowledged, on the page it came from), so the watcher captures one
+    itself when it takes a subject — a viewer sees the tab, not an empty box. A strict session gets no browser and no CDP URL (invariant 15's
+    launch-line boundary).
 
 ## Repo layout
 

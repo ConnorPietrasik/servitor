@@ -25,6 +25,7 @@ class _FakeLifecycle:
         # the CLI-fed defaults: the value that would win without the env wiring
         self.cfg = SimpleNamespace(
             sse_ring_bytes=None,
+            browser_ports=None,
             gc_idle_days=14.0,
             files_sweep_sec=4.0,
             stable_grace_sec=60.0,

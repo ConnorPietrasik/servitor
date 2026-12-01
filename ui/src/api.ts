@@ -1,4 +1,5 @@
 import type {
+  BrowserStatus,
   DialogsResp,
   FilesChanged,
   FilesResp,
@@ -40,11 +41,67 @@ async function jpost<T>(path: string, body?: unknown): Promise<T> {
 export const listSessions = () =>
   jget<{ sessions: SessionRow[] }>("/api/v1/sessions");
 export const getSession = (sid: string) => jget<SessionRow>(`/api/v1/sessions/${sid}`);
-export const createSession = (display_name?: string, strict = false) =>
+export const createSession = (display_name?: string, strict = false, browser = false) =>
   jpost<{ session_id: string; slot: string }>("/api/v1/sessions", {
     display_name,
     strict,
+    browser,
   });
+
+// ---- browser (this session's own chromium) ----
+// Status is a fetch on open and one per browser SSE event; the viewer is a
+// single websocket that lives as long as the panel. No interval anywhere.
+export const browserStatus = (sid: string) =>
+  jget<BrowserStatus>(`/api/v1/sessions/${sid}/browser`);
+export const browserStart = (sid: string) =>
+  jpost<{ started: boolean; already?: boolean; viewer?: boolean; note?: string | null }>(
+    `/api/v1/sessions/${sid}/browser`,
+  );
+export const browserStop = (sid: string) =>
+  jpost<{ stopped: number }>(`/api/v1/sessions/${sid}/browser/stop`);
+/** human-only: stop the browser and delete this slot's durable profile (its
+    saved logins). The only way a browser profile is ever removed. */
+export const browserWipe = (sid: string) =>
+  jpost<{ wiped: boolean; files: number; bytes: number; path: string; stopped: number }>(
+    `/api/v1/sessions/${sid}/browser/wipe`,
+  );
+export const browserHandoff = (sid: string, note?: string | null) =>
+  jpost<{ handoff: string | null }>(`/api/v1/sessions/${sid}/browser/handoff`, { note });
+export const browserWsUrl = (sid: string) =>
+  `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/v1/sessions/${sid}/browser/ws`;
+export const browserWatch = (sid: string, on: boolean) =>
+  jpost<{ watching: boolean; subject?: { url: string; title: string } | null }>(
+    `/api/v1/sessions/${sid}/browser/watch`,
+    { on },
+  );
+/** One frame from the app's two-frame RAM ring. A 404 is the NORMAL answer for
+ * a seq the page already moved past, so this resolves to null instead of
+ * throwing — a rolled-over frame is next second's news, not a failure. */
+export const browserFrame = async (sid: string, seq: number): Promise<Blob | null> => {
+  const r = await fetch(`/api/v1/sessions/${sid}/browser/frame/${seq}`);
+  return r.ok ? await r.blob() : null;
+};
+/** Live frames are the VIEWER's preference (localStorage, opt-in), never the
+ * session's property. The stream is the session's, though — the first viewer to
+ * ask starts it for all of them and any one "off" stops it for all. Off is not
+ * a slower stream: the app tears the DevTools connection down, so the radio
+ * pays nothing at all. A viewer that never asked pays nothing: the default is
+ * off, and a browser session's frames are turned on from the browser tab. */
+const FRAMES_KEY = "servitor.frames";
+export const framesWanted = (): boolean => {
+  try {
+    return localStorage.getItem(FRAMES_KEY) === "1";
+  } catch {
+    return false;
+  }
+};
+export const setFramesWanted = (on: boolean) => {
+  try {
+    localStorage.setItem(FRAMES_KEY, on ? "1" : "0");
+  } catch {
+    /* private mode: the preference lives as long as the tab does */
+  }
+};
 export const releaseSession = (sid: string, reason = "user close") =>
   jpost<{ released: boolean; quarantined: boolean; errors: string[] }>(
     `/api/v1/sessions/${sid}/release`,
@@ -626,6 +683,7 @@ export function subscribeGlobal(
     "extension_dialog_resolved",
     "agent_start",
     "agent_end",
+    "browser_handoff",
     "agent_settled",
     "file_uploaded",
     "file_kept",
@@ -711,6 +769,10 @@ export function subscribeEvents(
     "extension_dialog",
     "extension_dialog_answered",
     "extension_dialog_resolved",
+    "browser_up",
+    "browser_down",
+    "browser_handoff",
+    "browser_frame",
     "file_uploaded",
     "file_kept",
     "lib_saved",

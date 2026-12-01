@@ -11,6 +11,11 @@ license = { text = "MIT" }
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
+    # the app's own DevTools client for the chat-header frames: it attaches to
+    # a slot browser's loopback endpoint to watch, never to drive. Declared
+    # explicitly — uvicorn's standard extra happens to carry websockets, and a
+    # watcher must not depend on that accident.
+    "websockets>=13",
     "python-magic>=0.4",  # MIME by magic for uploads (needs system libmagic)
     "PyYAML>=6",
 ]

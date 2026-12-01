@@ -1,0 +1,86 @@
+# Base resume: maximally general SWE resume (backend, embedded, full stack,
+# systems). Includes every education entry, every class, every project, the
+# generic bullets plus all complementary facets, and the full skill pool.
+# Trimmed only to hold the one-pager (verify.mjs enforces page count = 1).
+#
+# deanza_degree: default (network-programming) — best all-round fit; the other
+# AAs render in the awards block via the degree_pool marker.
+
+education:
+  - sjsu-ms
+  - deanza
+
+coursework:
+  sjsu-ms:
+    - computer-network-design
+    - server-side-web
+    - embedded-software
+    - data-mining
+    - enterprise-software-platforms
+    - computer-architecture
+    - internet-of-things
+    - sw-security
+    - mobile-device-development
+    - artificial-intelligence
+    - computer-graphics-algorithms
+  deanza:
+    - adv-cpp
+    - adv-c
+    - data-comm-networking
+    - network-security
+    - tcp-ip
+    - business-info-systems
+    - db-management-systems
+
+projects:
+  # KIM: generic bullets + kim-access (complementary facet; kim-deploy /
+  # kim-testing overlap kim-stack's tech list and stay cut).
+  - kindness-is-magic:
+      - kim-impact
+      - kim-stack
+      - kim-maint
+      # kim-access (multi-role flow) dropped: not worth the length on the base.
+  # Renderer: rt-desc generic (rt-benchmark is a same-fact alternate). Kept
+  # over teamify — the only C++ project; teamify's REST/MySQL facts are
+  # redundant with KIM's modern backend on a general resume.
+  - renderer:
+      - rt-desc
+  # temp-control: core embedded bullet only; temp-web (Flask+Apache WSGI,
+  # overlaps Flask skill + KIM's deploy) and temp-ai (ChatGPT fine-tune,
+  # niche) dropped to hold the one-pager.
+  - temp-control:
+      - temp-desc
+  # teamify dropped to hold the one-pager (redundant with KIM here).
+
+work:
+  chamber:
+    - migrated-records
+    - own-all-tech
+    - expanded-scope   # always
+    # chamber-stream / chamber-av (AV/IT-ops facets) and fgt-rfid dropped to
+    # hold the one-pager; fgt-security kept (supports Network Security skill).
+  fgt:
+    - it-lead
+    - gifts-20k        # always
+    # fgt-security (cameras/locks) dropped to hold the one-pager.
+
+# Full pool: every always skill + every optional skill (right column has
+# ample room — skills don't drive the one-pager constraint).
+skills:
+  - Agile Development
+  - Git
+  - Windows
+  - Linux
+  - Network Security
+  - AI
+  - Local LLMs
+  - Database Management
+  - Multithreading
+  - Flask
+  - FastAPI
+  - Agentic AI
+  - UML
+  - Leadership
+  - Teamwork
+  - Communication
+  - Problem Solving

@@ -1,9 +1,16 @@
 {
-  "defaultTools": ["read", "bash", "edit", "write"],
+  "defaultTools": [
+    "read",
+    "bash",
+    "edit",
+    "write"
+  ],
   "compaction": {
     "enabled": true,
     "keepRecentTokens": 40000,
     "reserveTokens": 40000
   },
-  "skills": []
+  "skills": [
+    "skills"
+  ]
 }

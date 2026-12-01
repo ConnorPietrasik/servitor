@@ -10,6 +10,10 @@ export default defineConfig({
     outDir: "dist",
     // hashed asset names: safe long-term cache
     assetsDir: "assets",
+    // noVNC 1.7 measures WebCodecs support at import time with a top-level
+    // await, which es2020 has no syntax for. The app already needs a modern
+    // browser (ESM, SSE, WS); this just says so to the bundler.
+    target: "es2022",
   },
   server: {
     // dev convenience: proxy the API to a local app instance

@@ -71,6 +71,13 @@ class SessionRow:
     loaded_extensions: tuple[str, ...] = ()
     new_extensions: tuple[str, ...] = ()
     strict: bool = False
+    #: create-time, like strict: this session gets its own browser (a slot-
+    #: owned chromium on its own display, reachable only by this slot and the
+    #: app). Immutable — a session never gains or loses a browser mid-life.
+    browser: bool = False
+    #: the agent's "I need a human" marker (a captcha, a login, an irreversible
+    #: submit). None = nothing pending.
+    browser_handoff: Optional[str] = None
 
     def is_running_or_awaiting_release(self) -> bool:
         """'16 slots = 16 live sessions (running OR awaiting release)'."""
@@ -107,7 +114,9 @@ class Registry:
                 update_waiting INTEGER NOT NULL DEFAULT 0,
                 loaded_extensions TEXT NOT NULL DEFAULT '[]',
                 new_extensions TEXT NOT NULL DEFAULT '[]',
-                strict INTEGER NOT NULL DEFAULT 0
+                strict INTEGER NOT NULL DEFAULT 0,
+                browser INTEGER NOT NULL DEFAULT 0,
+                browser_handoff TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_slot ON sessions(slot);
             CREATE INDEX IF NOT EXISTS idx_sessions_state ON sessions(state);
@@ -127,7 +136,15 @@ class Registry:
             self.db.execute(
                 "ALTER TABLE sessions ADD COLUMN strict INTEGER NOT NULL DEFAULT 0"
             )
-            self.db.commit()
+        # the browser flag is create-time too (a pre-existing session never had
+        # a browser); the handoff note is transient and NULL by default.
+        if "browser" not in cols:
+            self.db.execute(
+                "ALTER TABLE sessions ADD COLUMN browser INTEGER NOT NULL DEFAULT 0"
+            )
+        if "browser_handoff" not in cols:
+            self.db.execute("ALTER TABLE sessions ADD COLUMN browser_handoff TEXT")
+        self.db.commit()
 
     # -- version stamps (what the guest actually runs) -----------------
 
@@ -168,6 +185,8 @@ class Registry:
             loaded_extensions=tuple(json.loads(r["loaded_extensions"])),
             new_extensions=tuple(json.loads(r["new_extensions"])),
             strict=bool(r["strict"]),
+            browser=bool(r["browser"]),
+            browser_handoff=r["browser_handoff"],
         )
 
     def upsert_session(
@@ -179,14 +198,15 @@ class Registry:
         state: str = ALLOCATED,
         config_version: str | None = None,
         strict: bool = False,
+        browser: bool = False,
     ) -> SessionRow:
         now = time.time()
         existing = self.get(session_id)
         if existing is None:
             self.db.execute(
                 "INSERT INTO sessions (id, display_name, slot, state, created_at,"
-                " updated_at, last_activity, config_version, strict)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
+                " updated_at, last_activity, config_version, strict, browser)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
                     session_id,
                     display_name or session_id[:8],
@@ -197,12 +217,13 @@ class Registry:
                     now,
                     config_version,
                     int(strict),
+                    int(browser),
                 ),
             )
         else:
             # a released row is never re-allocated: session ids are uuids,
-            # minted once. strict is create-time: the update branch never
-            # touches the column (a respawn keeps the session it is).
+            # minted once. strict and browser are create-time: the update branch
+            # never touches them (a respawn keeps the session it is).
             if existing.state == FREE:
                 raise RegistryError(f"session {session_id} is released; mint a new id")
             self.db.execute(
@@ -302,6 +323,16 @@ class Registry:
         self.db.execute(
             "UPDATE sessions SET stable=?, updated_at=? WHERE id=?",
             (int(stable), time.time(), session_id),
+        )
+        self.db.commit()
+
+    def set_browser_handoff(self, session_id: str, note: str | None) -> None:
+        """The agent's 'a human should look at the browser' marker. Transient
+        like ``interrupted`` — it describes the live browser, not the
+        transcript, and a released session has none."""
+        self.db.execute(
+            "UPDATE sessions SET browser_handoff=?, updated_at=? WHERE id=?",
+            (note, time.time(), session_id),
         )
         self.db.commit()
 

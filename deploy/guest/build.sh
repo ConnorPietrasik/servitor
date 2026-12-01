@@ -77,6 +77,12 @@ fi
 # the panel machine gen surface (optional — empty = media gen disabled;
 # the gen CLI fails closed with a clear error, and the doctor reports it)
 : "${SERVITOR_GEN_BASE_URL:=}"
+# the browser pool: loopback port bases (slot i gets base+i) and the browser
+# CLI floor the sync installs. Defaults mirror app/env.py — a first boot has no
+# synced env file, and the firewall unit reads these lines directly.
+: "${SERVITOR_PLAYWRIGHT_CLI_VERSION:=0.1.25}"
+: "${SERVITOR_BROWSER_CDP_PORT_BASE:=9300}"
+: "${SERVITOR_BROWSER_VNC_PORT_BASE:=5900}"
 : "${SERVITOR_PORT:=8787}"
 : "${SERVITOR_EDGE_SUBNET:?SERVITOR_EDGE_SUBNET missing in $ENV_FILE}"
 : "${SERVITOR_OPS_SUBNET:?SERVITOR_OPS_SUBNET missing in $ENV_FILE}"
@@ -321,6 +327,18 @@ for i in \$(seq 0 16); do
   useradd -u \$((9000 + i)) -m -s /usr/sbin/nologin "slot\$i" 2>/dev/null || true
   chmod 0700 "/home/slot\$i"
 done
+# the browser user (uid 9020, outside the slot range): owns the GOLDEN seed at
+# <state>/browser/golden, mode 0700. It runs nothing and logs in nowhere — it
+# exists so the seed's owner is neither root nor any slot: no agent process can
+# read the logins, while root can copy them into a slot that has never had one.
+# Making or refreshing the seed is a human act.
+useradd -u 9020 -m -s /usr/sbin/nologin browser 2>/dev/null || true
+chmod 0700 /home/browser
+# the browser stack (pins.json): chromium + Xvfb + x11vnc are what the app
+# supervises per slot, and ttf-dejavu because fontconfig alone resolves while
+# drawing nothing — with no font file installed every page is blank boxes.
+# No systemd unit enables any of it: the app starts and kills them with the
+# session, and release's step 3 (kill by uid) reaches whatever outlived it.
 # state volume dirs (root fs; the state DISK mounts over /var/lib/servitor):
 # derived from the app's STATE_AREAS — the image creates the WHOLE set at
 # build time (the service also creates each area on first use, so a new
@@ -386,6 +404,12 @@ SERVITOR_TOOLKIT_DIR=/opt/toolkit
 # disabled — the CLI fails closed with a clear error). The sync's key
 # slice keeps this current without an image rebuild.
 SERVITOR_GEN_BASE_URL=$SERVITOR_GEN_BASE_URL
+# the browser pool's loopback bases: the firewall unit pins slot i's CDP/VNC
+# pair (base+i) to that slot's uid from these lines, and the app derives the
+# same numbers — one source, and a first boot agrees with a synced one.
+SERVITOR_BROWSER_CDP_PORT_BASE=$SERVITOR_BROWSER_CDP_PORT_BASE
+SERVITOR_BROWSER_VNC_PORT_BASE=$SERVITOR_BROWSER_VNC_PORT_BASE
+SERVITOR_PLAYWRIGHT_CLI_VERSION=$SERVITOR_PLAYWRIGHT_CLI_VERSION
 EOF
 chmod 0600 "$WORK/disk/etc/servitor/servitor.env"
 
@@ -479,6 +503,15 @@ rm -f "$WORK/disk/chroot-systemd.sh"
 # fstype `auto` (not ext4): the label is the contract, and the doctor only
 # requires a local non-overlay fs — the install creates ext4, but a
 # xfs/btrfs state disk must mount too.
+# /tmp/.X11-unix, created sticky: every slot's X socket lives in this one
+# directory, and without the sticky bit another slot could unlink it. Sticky +
+# the per-display xauth cookie (the app writes the file before Xvfb starts —
+# a cookie-less Xvfb accepts any local connection) + the socket's own 0700
+# (the app sets it after Xvfb creates it) keep a display to its slot.
+mkdir -p "$WORK/disk/etc/tmpfiles.d"
+cat > "$WORK/disk/etc/tmpfiles.d/servitor-x11.conf" <<'EOF'
+d /tmp/.X11-unix 1777 root root -
+EOF
 cat > "$WORK/disk/etc/fstab" <<EOF
 # / etc/fstab
 UUID=$ROOT_UUID  /  ext4  defaults  0 1
@@ -646,6 +679,16 @@ want_file /opt/servitor/app/.venv/bin/python "the unit's interpreter is gone"
 want_file /usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js "SERVITOR_PI_CLI_JS points at nothing: every spawn fails"
 want_file /opt/servitor/app/ui/dist/index.html "a UI-less image is a 404 behind the gate, with nothing saying why"
 want_file /opt/servitor/agent-config/SYSTEM.md "first-boot config staging has no source"
+# the browser stack the app supervises per slot: a session created with a
+# browser cannot start one the image never shipped, and a viewer that is missing
+# is discovered by the one person who cannot fix it from inside the session
+want_file /usr/bin/chromium "a browser session starts nothing: chromium is not installed"
+want_file /usr/bin/Xvfb "no virtual display: the browser cannot start headed"
+want_file /usr/bin/x11vnc "no viewer: a human can never take the browser over"
+want_file /usr/share/fonts/TTF/DejaVuSans.ttf \
+  "no font file: every page renders as blank boxes (fontconfig alone resolves)"
+grep -q '^browser:x:9020:' "$CHK/etc/passwd" 2>/dev/null \
+  || BAD+=("no 'browser' user (uid 9020): the golden seed has no owner that is not a slot")
 want_file /opt/servitor/agent-config/STRICT_SYSTEM.md "strict sessions cannot start on a first-boot config (the doctor would flag it too)"
 want_file /opt/toolkit/bin/gen "media generation is a broken image (the toolkit carries no gen CLI)"
 want_file /opt/servitor/pkglist.txt "a step-[6/7] write is absent: the image was read while still mounted"

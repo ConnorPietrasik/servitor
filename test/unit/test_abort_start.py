@@ -134,7 +134,8 @@ def _make_lc(tmp_path, monkeypatch):
 
 def _areas(state) -> tuple[str, ...]:
     """Every per-session area release deletes (and the excludes it hands the
-    owner sweep, which additionally spares ``keep/``)."""
+    owner sweep, which additionally spares ``keep/`` and the slot's durable
+    ``browser/<slot>`` profile)."""
     return (
         state.inbox_for(SID),
         state.outbox_for(SID),
@@ -186,11 +187,11 @@ async def test_failed_start_after_spawn_cleans_and_frees(tmp_path, monkeypatch):
     # deletes itself, plus keep/ (its contents are the store's root-owned
     # blob inodes — a keep links the app's copy, never the session's file —
     # which the sweep walking by slot uid cannot see; the area is root-owned
-    # so nothing else can be in it)
+    # so nothing else can be in it) and the slot's durable browser profile
     assert calls["kill"] == [UID]
     uid, excludes, kw = calls["sweep"][0]
     assert uid == UID
-    assert excludes == _areas(state) + (state.keep,)
+    assert excludes == _areas(state) + (state.keep, state.browser_for(SLOT))
     assert kw == {"keep_dir": pool.get(SLOT).home_path}
     # the state areas are GONE (deleted wholesale, not just the row)
     for area in _areas(state):
@@ -294,3 +295,32 @@ def test_no_second_free_path_exists():
     free path (SlotPool.release_slot_if_owned) must not exist."""
     assert not hasattr(SlotPool, "release_slot_if_owned")
     assert hasattr(SlotPool, "verify_free")
+
+
+async def test_release_keeps_the_browser_profile_a_human_logged_in(tmp_path, monkeypatch):
+    """Release stops the browser (the uid kill) but must NOT sweep
+    ``browser/<slot>``: the area survives on disk while every session area is
+    deleted, so a slot logged into once stays warm for the next session. That
+    durability is why a human wipe is the only path that removes a profile.
+    """
+    lc, state, pool, reg, calls = _make_lc(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        M, "mount_session",
+        lambda sp, lower, st, uid, gid, tk: [FakeOp(sp.workdir)],
+    )
+    lc._make_driver = lambda sid, sf, live: FakeDriver(state_error=TimeoutError("get_state (simulated)"))
+
+    area = Path(state.browser_for(SLOT))
+    (area / "profile" / "Default").mkdir(parents=True)
+    (area / "profile" / "Default" / "Cookies").write_text("the slot's own logins")
+    (area / "browser.log").write_text("chromium said hi")
+
+    with pytest.raises(TimeoutError):
+        await lc.start_session()
+
+    assert state.browser_for(SLOT) in calls["sweep"][0][1], "the sweep must be told to spare it"
+    assert (area / "profile" / "Default" / "Cookies").read_text() == "the slot's own logins"
+    assert (area / "browser.log").exists()
+    for session_area in _areas(state):
+        assert not os.path.lexists(session_area)
+    assert pool.get(SLOT).state == "free"

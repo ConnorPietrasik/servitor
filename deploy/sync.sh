@@ -80,6 +80,11 @@ case "$SERVITOR_EDGE_KEY" in
   *\"*|*\\*|*$'\n'*) echo "SERVITOR_EDGE_KEY is not a plain value (quote/backslash/newline) — the curl config line can't carry it" >&2; exit 1 ;;
 esac
 : "${SERVITOR_PI_WEB_ACCESS_VERSION:=0.48.0}"
+# the browser CLI + the browser pool's port bases: defaults mirror app/env.py
+# (the documented defaults) so an omitted .env line never changes the world.
+: "${SERVITOR_PLAYWRIGHT_CLI_VERSION:=0.1.25}"
+: "${SERVITOR_BROWSER_CDP_PORT_BASE:=9300}"
+: "${SERVITOR_BROWSER_VNC_PORT_BASE:=5900}"
 : "${SERVITOR_VM_IP:?SERVITOR_VM_IP missing in $ENV_FILE (the guest edge address)}"
 # doctor.sh defaults the same way: the .env may omit settled-default lines
 # ("the file may omit any non-REQUIRED line"), and a bare $SERVITOR_PORT
@@ -138,9 +143,10 @@ r = Registry('/var/lib/servitor/registry.db')
 print(r.get_version('pi_web_access') or '')
 r.close()\"" 1
 state_read "extension installed" GUEST_EXT_INSTALLED "node -e \"try{console.log(require('/opt/pi-ext/pi-web-access/package.json').version)}catch(e){console.log('')}\""
+state_read "playwright cli installed" GUEST_PW_CLI "node -e \"try{console.log(require('/opt/playwright-cli/node_modules/@playwright/cli/package.json').version)}catch(e){console.log('')}\""
 state_read "app tree hash" GUEST_APP_SHA "cd /opt/servitor/app && find app pyproject.toml -type f -not -path '*/__pycache__/*' 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1"
 state_read "ui dist hash" GUEST_UI_SHA "cd /opt/servitor/app/ui/dist 2>/dev/null && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1"
-state_read "env key slice" GUEST_ENV_SHA "grep -E '^(OMNISSIAH_API_KEY|EXA_API_KEY|SERVITOR_EDGE_KEY|SERVITOR_PI_VERSION|SERVITOR_PI_WEB_ACCESS_VERSION|SERVITOR_GEN_BASE_URL)=' /etc/servitor/servitor.env | LC_ALL=C sort | sha256sum | cut -d' ' -f1"
+state_read "env key slice" GUEST_ENV_SHA "grep -E '^(OMNISSIAH_API_KEY|EXA_API_KEY|SERVITOR_EDGE_KEY|SERVITOR_PI_VERSION|SERVITOR_PI_WEB_ACCESS_VERSION|SERVITOR_PLAYWRIGHT_CLI_VERSION|SERVITOR_BROWSER_CDP_PORT_BASE|SERVITOR_BROWSER_VNC_PORT_BASE|SERVITOR_GEN_BASE_URL)=' /etc/servitor/servitor.env | LC_ALL=C sort | sha256sum | cut -d' ' -f1"
 # the stamp of the last lib push (NOT the guest tree — the library also
 # holds UI saves, which must never re-trigger a push)
 state_read "lib push stamp" GUEST_LIB_SHA "cat /var/lib/servitor/.lib-manifest.sha 2>/dev/null"
@@ -204,7 +210,7 @@ if [[ ! -f "$REPO/ui/dist/index.html" || "$(cat "$REPO/ui/.ui-src-sha" 2>/dev/nu
 fi
 bash "$REPO/deploy/check_ui_dist.sh" "$REPO/ui/dist"
 UI_DIST_SHA="$(cd "$REPO/ui/dist" && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)"
-KEYS_SHA="$( { printf 'OMNISSIAH_API_KEY=%s\nEXA_API_KEY=%s\nSERVITOR_EDGE_KEY=%s\nSERVITOR_PI_VERSION=%s\nSERVITOR_PI_WEB_ACCESS_VERSION=%s\nSERVITOR_GEN_BASE_URL=%s\n' "$OMNISSIAH_API_KEY" "${EXA_API_KEY:-}" "$SERVITOR_EDGE_KEY" "${SERVITOR_PI_VERSION:-}" "${SERVITOR_PI_WEB_ACCESS_VERSION:-}" "${SERVITOR_GEN_BASE_URL:-}"; } | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
+KEYS_SHA="$( { printf 'OMNISSIAH_API_KEY=%s\nEXA_API_KEY=%s\nSERVITOR_EDGE_KEY=%s\nSERVITOR_PI_VERSION=%s\nSERVITOR_PI_WEB_ACCESS_VERSION=%s\nSERVITOR_PLAYWRIGHT_CLI_VERSION=%s\nSERVITOR_BROWSER_CDP_PORT_BASE=%s\nSERVITOR_BROWSER_VNC_PORT_BASE=%s\nSERVITOR_GEN_BASE_URL=%s\n' "$OMNISSIAH_API_KEY" "${EXA_API_KEY:-}" "$SERVITOR_EDGE_KEY" "${SERVITOR_PI_VERSION:-}" "${SERVITOR_PI_WEB_ACCESS_VERSION:-}" "${SERVITOR_PLAYWRIGHT_CLI_VERSION:-}" "${SERVITOR_BROWSER_CDP_PORT_BASE:-}" "${SERVITOR_BROWSER_VNC_PORT_BASE:-}" "${SERVITOR_GEN_BASE_URL:-}"; } | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
 
 # extension: host npm stage at the .env selection (the same command the
 # conformance suite uses — --ignore-scripts, absolute prefix)
@@ -232,10 +238,40 @@ if [[ -n "$SERVITOR_PI_WEB_ACCESS_VERSION" ]]; then
   EXT_VERSION="$(node -e "console.log(require('$EXT_STAGING/node_modules/pi-web-access/package.json').version)")"
 fi
 
+# the browser CLI (@playwright/cli): staged the same way and installed GLOBALLY
+# in the guest, linked into /usr/local/bin — which is on every session's PATH.
+# Never `npx` at spawn: a registry round-trip per command. --ignore-scripts
+# also skips playwright's browser download: the agent attaches to the guest's
+# own chromium over CDP and needs no bundled browser.
+PW_CLI_VERSION=""
+if [[ -n "$SERVITOR_PLAYWRIGHT_CLI_VERSION" ]]; then
+  PW_STAGING="$WORK/pw-prefix"
+  mkdir -p "$PW_STAGING"
+  PW_PKG="$PW_STAGING/node_modules/@playwright/cli"
+  if [[ ! -f "$PW_PKG/package.json" ]]; then
+    npm install --ignore-scripts --no-audit --no-fund \
+      "--prefix=$PW_STAGING" "@playwright/cli@$SERVITOR_PLAYWRIGHT_CLI_VERSION" >/dev/null \
+      || { echo "browser CLI stage failed (@playwright/cli@$SERVITOR_PLAYWRIGHT_CLI_VERSION)" >&2; exit 1; }
+  fi
+  # self-contain it (npm hoists deps to siblings; only @playwright/ ships)
+  PNM="$PW_STAGING/node_modules"
+  mkdir -p "$PNM/@playwright/cli/node_modules"
+  shopt -s dotglob nullglob
+  for entry in "$PNM"/*; do
+    [ "$(basename "$entry")" = "@playwright" ] && continue
+    mv "$entry" "$PNM/@playwright/cli/node_modules/"
+  done
+  shopt -u dotglob nullglob
+  [[ -x "$PW_PKG/playwright-cli.js" ]] \
+    || { echo "browser CLI stage has no executable playwright-cli.js — the package layout changed under us" >&2; exit 1; }
+  PW_CLI_VERSION="$(node -e "console.log(require('$PW_PKG/package.json').version)")"
+fi
+
 # ---- shape change? --------------------------------------------------------
 CHANGED=()
 [[ "$CONFIG_VERSION" != "$(basename "${GUEST_ACTIVE:-}")" ]] && CHANGED+=("config")
 [[ "$EXT_VERSION" != "${GUEST_EXT_INSTALLED:-}" ]] && CHANGED+=("extension")
+[[ "$PW_CLI_VERSION" != "${GUEST_PW_CLI:-}" ]] && CHANGED+=("browser-cli")
 [[ "$APP_SHA" != "$GUEST_APP_SHA" ]] && CHANGED+=("app")
 [[ "$UI_DIST_SHA" != "$GUEST_UI_SHA" ]] && CHANGED+=("ui")
 [[ "$KEYS_SHA" != "$GUEST_ENV_SHA" ]] && CHANGED+=("env")
@@ -487,7 +523,7 @@ fi
 # rejects a process substitution ("/dev/fd/N is not a regular"). The file
 # lives in $WORK (0700 mktemp dir, removed by the trap).
 KEYS_TMP="$WORK/servitor-keys.$$"
-{ printf 'OMNISSIAH_API_KEY=%s\nEXA_API_KEY=%s\nSERVITOR_EDGE_KEY=%s\nSERVITOR_PI_VERSION=%s\nSERVITOR_PI_WEB_ACCESS_VERSION=%s\nSERVITOR_GEN_BASE_URL=%s\n' "$OMNISSIAH_API_KEY" "${EXA_API_KEY:-}" "$SERVITOR_EDGE_KEY" "${SERVITOR_PI_VERSION:-}" "${SERVITOR_PI_WEB_ACCESS_VERSION:-}" "${SERVITOR_GEN_BASE_URL:-}"; } > "$KEYS_TMP"
+{ printf 'OMNISSIAH_API_KEY=%s\nEXA_API_KEY=%s\nSERVITOR_EDGE_KEY=%s\nSERVITOR_PI_VERSION=%s\nSERVITOR_PI_WEB_ACCESS_VERSION=%s\nSERVITOR_PLAYWRIGHT_CLI_VERSION=%s\nSERVITOR_BROWSER_CDP_PORT_BASE=%s\nSERVITOR_BROWSER_VNC_PORT_BASE=%s\nSERVITOR_GEN_BASE_URL=%s\n' "$OMNISSIAH_API_KEY" "${EXA_API_KEY:-}" "$SERVITOR_EDGE_KEY" "${SERVITOR_PI_VERSION:-}" "${SERVITOR_PI_WEB_ACCESS_VERSION:-}" "${SERVITOR_PLAYWRIGHT_CLI_VERSION:-}" "${SERVITOR_BROWSER_CDP_PORT_BASE:-}" "${SERVITOR_BROWSER_VNC_PORT_BASE:-}" "${SERVITOR_GEN_BASE_URL:-}"; } > "$KEYS_TMP"
 chmod 600 "$KEYS_TMP"
 SCp "$KEYS_TMP" "$SSH_TARGET:/tmp/servitor-keys"
 run_guest "
@@ -570,6 +606,30 @@ r = Registry('/var/lib/servitor/registry.db')
 r.set_version('pi_web_access', '$EXT_VERSION')
 r.close()
 print('stamp: pi-web-access $EXT_VERSION')
+\""
+fi
+
+# browser CLI: same stage/rename shape, plus the link that puts it on PATH
+if [[ -n "$PW_CLI_VERSION" ]]; then
+  tar -C "$PW_STAGING/node_modules" -cf "$WORK/pw.tar" @playwright
+  SCp "$WORK/pw.tar" "$SSH_TARGET:/tmp/servitor-pw.tar"
+  run_guest "
+    set -e
+    mkdir -p /opt/playwright-cli/node_modules
+    cd /opt/playwright-cli/node_modules
+    if test -d @playwright; then rm -rf .previous; mv @playwright .previous; fi
+    rm -rf .staging && mkdir .staging
+    tar -xf /tmp/servitor-pw.tar -C .staging
+    mv .staging/@playwright @playwright && rmdir .staging
+    rm -f /tmp/servitor-pw.tar
+    chmod +x @playwright/cli/playwright-cli.js
+    ln -sfn /opt/playwright-cli/node_modules/@playwright/cli/playwright-cli.js /usr/local/bin/playwright-cli
+    cd /opt/servitor/app && .venv/bin/python -c \"
+from app.registry import Registry
+r = Registry('/var/lib/servitor/registry.db')
+r.set_version('playwright_cli', '$PW_CLI_VERSION')
+r.close()
+print('stamp: @playwright/cli $PW_CLI_VERSION')
 \""
 fi
 

@@ -8,6 +8,8 @@ export interface SessionRow {
   busy: boolean; // a run is in flight (server: driver.run_active)
   stable: boolean;
   strict: boolean; // strict session: read-only tools, no web (create-time)
+  browser: boolean; // this session owns a browser (create-time, like strict)
+  browser_handoff: string | null; // the agent asked for a human on the browser
   interrupted: boolean;
   session_file: string | null;
   config_version: string | null;
@@ -16,6 +18,61 @@ export interface SessionRow {
   last_activity: number | null;
   live_process: boolean;
   dialogs_pending: number; // extension dialogs waiting on the human
+}
+
+// GET /sessions/{sid}/browser: what a human needs before tapping in. Every
+// field is derived from the live slot (ports, sockets, the profile on disk) —
+// nothing cached, so one fetch on open plus one per browser event is the whole
+// cost (no polling).
+export interface BrowserStatus {
+  session_id: string;
+  wanted: boolean; // the session was created with a browser
+  up: boolean; // chromium is answering on its CDP port
+  slot: string;
+  display: number;
+  cdp_port: number;
+  vnc_port: number;
+  cdp_url: string;
+  cdp: { answering: boolean; browser: string | null };
+  vnc_port_open: boolean;
+  xvfb_socket: boolean;
+  processes: number;
+  profile: {
+    path: string;
+    exists: boolean;
+    files: number;
+    bytes: number;
+    /** how stale the slot's logins look — the hand-over-vs-wipe meter
+        (the profile directory's mtime) */
+    age_days: number | null;
+    /** durable: release() keeps it, a human wipe is the only deletion */
+    durable: boolean;
+  };
+  /** `entries` is the top-level count: ensure_golden makes the directory on
+   any guest, so `exists` says nothing about whether the seed holds logins. */
+  golden: { path: string; exists: boolean; entries: number; mode: number | null; owner: string | null };
+  log: string;
+  handoff: string | null;
+  /** a viewer is being fed frames of the agent's tab right now */
+  watching: boolean;
+  /** which tab those frames come from (Chrome has no "front tab" answer: this is
+   * the newest page tab, and it is named on every frame for that reason) */
+  subject: { url: string; title: string } | null;
+  problems: string[];
+}
+
+/** What the session stream carries per rendered frame: the pointer, never the
+ * bytes. `seq` names a frame held in RAM for two generations. */
+export interface FramePointer {
+  seq: number;
+  /** the cast's generation: a re-created cast restarts its seq at 1, so the
+   *  viewer resets its bookkeeping on a higher gen and drops a lower one */
+  gen: number;
+  w: number;
+  h: number;
+  bytes: number;
+  url: string;
+  title: string;
 }
 
 export interface ToolCall {

@@ -69,6 +69,12 @@ PROBE_SLOT = "slot0"
 # blobs: content-addressed store (one copy of every upload's bytes).
 # keep:    human-kept artifacts/uploads — outside every session area, so
 #          release() cannot reach them and the owner sweep excludes them.
+# browser: the per-slot browser areas — browser/golden (the human's own
+#          profile used as an optional seed, owned by the `browser` user, mode
+#          0700) and browser/<slot> (that slot's real, durable Chrome profile,
+#          owned by the slot uid: release() stops the browser and EXCLUDES the
+#          area from the sweep, so logins survive; a human wipe is the only
+#          deletion).
 STATE_AREAS: tuple[str, ...] = (
     "config",
     "lib",
@@ -77,10 +83,10 @@ STATE_AREAS: tuple[str, ...] = (
     "staging",
     "blobs",
     "keep",
+    "browser",
     "scratch",
     "sessions",
 )
-
 #: pi's context-file surface — the exact names pi loads as instructions
 #: from the agent dir, the cwd, and every cwd ancestor (all case
 #: variants; the set --no-context-files disables). The session trees
@@ -122,6 +128,7 @@ class StatePaths:
     keep: str  # keep/<session>/<name> — human-kept bytes, never GC'd
     scratch: str  # scratch/<session>/ (overlay uppers, venv, web cache)
     sessions: str  # sessions/<session>/ (pi transcripts, flat)
+    browser: str  # browser/golden + browser/<slot> (per-slot browser profile)
 
     def inbox_for(self, session_id: str) -> str:
         return f"{self.inbox}/{session_id}"
@@ -151,6 +158,21 @@ class StatePaths:
         256 prefixes keeps a large store listable)."""
         return f"{self.blobs}/{sha256[:2]}/{sha256}"
 
+    @property
+    def browser_golden(self) -> str:
+        """The human's own profile, used only to *seed* a slot that has never
+        had one. Written only by a human, as the `browser` user; read by root
+        to copy. Nothing ever writes back into it."""
+        return f"{self.browser}/golden"
+
+    def browser_for(self, slot: str) -> str:
+        """One slot's browser area: its real, durable Chrome profile (plus its
+        log and xauth), owned by the slot uid. Excluded from release()'s owner
+        sweep — a slot's logins are what make it that slot — and removed only by
+        an explicit human wipe."""
+        return f"{self.browser}/{slot}"
+
+
 def state_paths(root: str) -> StatePaths:
     root = root.rstrip("/")
     return StatePaths(
@@ -164,6 +186,7 @@ def state_paths(root: str) -> StatePaths:
         keep=f"{root}/keep",
         scratch=f"{root}/scratch",
         sessions=f"{root}/sessions",
+        browser=f"{root}/browser",
     )
 
 

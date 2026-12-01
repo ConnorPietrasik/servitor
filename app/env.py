@@ -40,6 +40,10 @@ ENV_NAMES: tuple[str, ...] = (
     # version selections (version FLOORS — deploy/update.sh floats them in-major)
     "SERVITOR_PI_VERSION",
     "SERVITOR_PI_WEB_ACCESS_VERSION",
+    "SERVITOR_PLAYWRIGHT_CLI_VERSION",  # the browser CLI (a 0.x floor: in-major floats across its minors, like the extension)
+    # browser pool (loopback endpoints, one pair per slot; NEVER published)
+    "SERVITOR_BROWSER_CDP_PORT_BASE",  # slot i answers CDP on base+i, loopback only
+    "SERVITOR_BROWSER_VNC_PORT_BASE",  # slot i serves the viewer on base+i, loopback only
     # deployment layout (absolute paths; the guest unit passes them via the
     # EnvironmentFile — never resolved from PATH at runtime)
     "SERVITOR_PI_NODE_BIN",  # absolute node binary
@@ -193,6 +197,46 @@ DEPLOYMENT_ENV_NAMES: tuple[str, ...] = (
     "SERVITOR_GEN_BASE_URL",
     "SERVITOR_DOCTOR_CWD",
 )
+
+#: The integer deployment settings with their documented defaults (the browser
+#: pool's loopback port bases).
+DEPLOYMENT_INT_DEFAULTS: dict[str, int] = {
+    "SERVITOR_BROWSER_CDP_PORT_BASE": 9300,
+    "SERVITOR_BROWSER_VNC_PORT_BASE": 5900,
+}
+
+
+def deployment_ints(env: Mapping[str, str] | None = None) -> dict[str, int]:
+    """The integer deployment settings, validated as ports. A base must leave
+    the whole slot pool inside the 16-bit range (a base that would overflow is
+    a config error, not a silently wrapped port), and the two pools must not
+    overlap (a shared port is a bind failure at the first browser start).
+    Malformed values are a ConfigError like every other parse here — the
+    app dies with the env file's fault, not a bare ValueError."""
+    if env is None:
+        env = os.environ
+    out: dict[str, int] = {}
+    for name, default in DEPLOYMENT_INT_DEFAULTS.items():
+        raw = (env.get(name) or "").strip()
+        if not raw:
+            out[name] = default
+            continue
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
+        if not (1 <= value <= 65535 - 16):
+            raise ConfigError(f"{name} must leave room for the slot pool: got {value!r}")
+        out[name] = value
+    cdp = out["SERVITOR_BROWSER_CDP_PORT_BASE"]
+    vnc = out["SERVITOR_BROWSER_VNC_PORT_BASE"]
+    if cdp + 1 <= vnc + 16 and vnc + 1 <= cdp + 16:
+        raise ConfigError(
+            "SERVITOR_BROWSER_CDP_PORT_BASE and SERVITOR_BROWSER_VNC_PORT_BASE "
+            f"overlap: slot ports {cdp + 1}..{cdp + 16} and {vnc + 1}..{vnc + 16} "
+            "share a port"
+        )
+    return out
 
 
 def deployment_env(env: Mapping[str, str] | None = None) -> dict[str, str | None]:

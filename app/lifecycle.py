@@ -13,13 +13,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from app.iso import mounts as M
+from app.iso import browser as browser_pool
 from app.env import optional_env
 from app.iso.configswap import active_dir as config_active_dir
 from app.iso.configswap import prune as prune_config_versions
 from app.iso.configswap import require_active_dir
 from app.iso.layout import SessionMountPaths, StatePaths
 from app.iso.slots import NoFreeSlot, SlotOutsidePool, SlotPool
-from app.iso.spawn import slot_identity
+from app.iso.screencast import Screencast
+from app.iso.spawn import SpawnError, slot_identity
 from app.iso.sweep import kill_pids_of_uid, kill_strays_by_uid
 from app.iso.release import ReleaseOutcome, area_footprint, pinned_versions, release_session
 from app.api.sse import SseHub
@@ -87,6 +89,7 @@ GLOBAL_EVENTS = (
     "extension_dialog_resolved",
     "agent_start",
     "agent_end",
+    "browser_handoff",
     "agent_settled",
     "file_uploaded",
     "file_kept",
@@ -142,6 +145,9 @@ class LifecycleConfig:
     api_key: str
     exa_key: str | None = None
     gen_base_url: str | None = None
+    #: the browser pool's port bases (None = no pool: a browser row reports
+    #: itself down and never spawns — tests only; the app always builds one)
+    browser_ports: "browser_pool.BrowserPorts | None" = None
     toolkit_dir: str = "/opt/toolkit"
     baseline_extensions: tuple[str, ...] = ()
     idle_kill_sec: float = 3600.0
@@ -275,6 +281,21 @@ class Lifecycle:
         # per-session spawn gate: respawns and probe spawns share it so
         # one process is on a session file at a time
         self._spawn_tasks: dict[str, asyncio.Task] = {}
+        # outbox HANDOFF.md signature (mtime, size) per session: the marker
+        # fires once per write, not once per sweep
+        self._handoff_seen: dict[str, tuple[float, int] | None] = {}
+        # frame sources, live only while a viewer asked for them (see
+        # browser_watch / frames_watchdog): the pointer rides the session's SSE,
+        # the bytes live in RAM behind a route and die with the cast
+        self._casts: dict[str, Screencast] = {}
+        # the viewers' ask, kept apart from the cast: a phone that locks is not a
+        # viewer that said "off", and the same hub is re-attached when it wakes
+        self._frames_wanted: set[str] = set()
+        # stopped casts still carrying their own task, so nothing is GC'd while
+        # it exits; pruned on the tick that finds it finished
+        self._cast_graveyard: set[Screencast] = set()
+        # fire-and-forget browser raises (a respawn never waits on chromium)
+        self._browser_raises: set[asyncio.Task] = set()
         self.shutting_down = False
         self._gc_task: Optional[asyncio.Task] = None
         self._idle_kill_task: Optional[asyncio.Task] = None
@@ -456,9 +477,315 @@ class Lifecycle:
             exa_api_key=self.cfg.exa_key,
             web_cache_root=sp.web_cache,
             gen_base_url=self.cfg.gen_base_url,
+            browser_cdp_url=self._browser_cdp_url(row),
             strict=strict,
             strict_system_path=self._strict_system_path(row, live, sp) if strict else None,
         )
+
+    # ------------------------------------------------------------------ #
+    # browser pool (one real browser per session, as the slot uid)        #
+    # ------------------------------------------------------------------ #
+
+    def _browser_cdp_url(self, row: SessionRow) -> str | None:
+        """The launch-env URL for this row's own browser (None: no browser,
+        no pool, or a slot this pool cannot index — never a guess)."""
+        if not row.browser or self.cfg.browser_ports is None:
+            return None
+        try:
+            return browser_pool.cdp_url_for(row.slot, self.cfg.browser_ports)
+        except browser_pool.BrowserError:
+            return None
+
+    def browser_plan(self, row: SessionRow) -> browser_pool.BrowserPlan:
+        """The row's browser plan, from the slot name the registry holds."""
+        if self.cfg.browser_ports is None:
+            raise browser_pool.BrowserError(
+                "no browser pool configured (SERVITOR_BROWSER_CDP_PORT_BASE / "
+                "SERVITOR_BROWSER_VNC_PORT_BASE) — this host serves no browser"
+            )
+        try:
+            identity = slot_identity(row.slot)
+        except SpawnError as exc:
+            # A dev checkout, or a row whose slot this host cannot resolve:
+            # no uid to bind a browser to. That is a pool answer, never a crash
+            # — the status route turns it into a 200 with the reason, and a
+            # launch must not die over it.
+            raise browser_pool.BrowserError(str(exc)) from exc
+        return browser_pool.plan(
+            session_id=row.id,
+            slot=identity,
+            state=self.cfg.state,
+            ports=self.cfg.browser_ports,
+        )
+
+    async def browser_status(self, session_id: str) -> dict:
+        row = self._row_or_raise(session_id)
+        try:
+            p = self.browser_plan(row)
+        except browser_pool.BrowserError as exc:
+            return browser_pool.absent_status(row.id, row.slot, str(exc), row.browser)
+        st = await browser_pool.status(p, wanted=row.browser)
+        st["session_id"] = row.id
+        st["handoff"] = row.browser_handoff
+        cast = self._casts.get(row.id)
+        st["watching"] = bool(cast and cast.running)
+        st["subject"] = cast.subject if cast else None
+        return st
+
+    async def browser_ensure(self, session_id: str) -> dict:
+        """Bring this session's browser up (idempotent: an endpoint that
+        already answers is the browser, and is never stacked on)."""
+        row = self._row_or_raise(session_id)
+        if not row.browser:
+            raise browser_pool.BrowserError(
+                f"{session_id} was created without a browser (it is create-time, "
+                "like strict — start a new session to get one)"
+            )
+        if row.state not in (ALLOCATED, LIVE):
+            raise SessionNotResumable(session_id, row.state)
+        p = self.browser_plan(row)
+        out = await browser_pool.ensure_started(p)
+        if out["started"]:
+            self.events.add(session_id, "browser_up", f"cdp={p.cdp_port}")
+        return out
+
+    async def browser_stop(self, session_id: str) -> dict:
+        """Stop this session's browser stack. The profile survives — only
+        ``browser_wipe`` touches that. The count is the processes signalled
+        (see ``browser.stop``): a headcount of what was told to die, TERM
+        first — not a promise about every child the browser forks.
+
+        The frame cast is deliberately NOT stopped here: the watchdog owns the
+        cast's life, and a still-watching viewer is exactly the case its probe
+        loop exists for — the browser comes back (a human start, the next
+        pickup) and frames resume the moment it answers. Stopping the cast
+        would not even quiet it: the watchdog re-creates the cast on the next
+        tick for the same request, later than the running cast would re-probe.
+        The other teardown paths pop the cast because their session is leaving
+        (wipe, the idle kill, release) — here the session keeps it."""
+        row = self._row_or_raise(session_id)
+        if not row.browser:
+            raise browser_pool.BrowserError(
+                f"{session_id} was created without a browser (there is nothing of "
+                "its own to stop)"
+            )
+        p = self.browser_plan(row)
+        killed = await browser_pool.stop(p)
+        self.events.add(session_id, "browser_down", f"{killed} process(es) signalled")
+        return {"stopped": killed}
+
+    async def browser_wipe(self, session_id: str) -> dict:
+        """Human-only: stop this slot's browser and delete its durable profile.
+
+        Nothing else removes a profile — it is the slot's accumulated logins,
+        excluded from ``release()`` — so this is the escape hatch for the day
+        one rots. The next start seeds from golden if there is one, or starts
+        empty; frames stop with it, since there is nothing left to film.
+        """
+        row = self._row_or_raise(session_id)
+        if not row.browser:
+            raise browser_pool.BrowserError("this session has no browser to wipe")
+        p = self.browser_plan(row)
+        cast = self._casts.pop(session_id, None)
+        if cast is not None:
+            cast.request_stop()
+        # under the slot's start lock, so no raise can land between the stop
+        # and the rmtree: a browser that came up in that gap would be deleted
+        # mid-run (a rmtree succeeds on a live profile's open files, and the
+        # chromium keeps running on the corpse)
+        async with browser_pool.start_lock(p.slot):
+            killed = await browser_pool.stop_locked(p)
+            wiped = await browser_pool.wipe_area(p)
+        self.events.add(
+            session_id, "browser_down",
+            f"profile wiped: {wiped.get('files', 0)} file(s), {killed} process(es) signalled",
+        )
+        return {**wiped, "stopped": killed}
+
+    async def browser_handoff(self, session_id: str, note: str | None) -> dict:
+        """The agent asks for a human; the row carries it and the app-wide
+        stream announces it, so the sessions list can badge it without polling."""
+        row = self._row_or_raise(session_id)
+        if not row.browser:
+            raise browser_pool.BrowserError(f"{session_id} has no browser to hand over")
+        text = (note or "").strip() or None
+        if text is None:
+            # a human took over and is done: acknowledge the marker that is
+            # sitting in the outbox, so the same write does not call again
+            path = f"{self.cfg.state.outbox_for(session_id)}/{browser_pool.HANDOFF_FILE}"
+            sig = browser_pool.handoff_marker(path, self._slot_uid(row.slot))
+            self._handoff_seen[session_id] = sig[:2] if sig else None
+            # "done" ends the handoff's exemption from "a browser belongs to
+            # its process": with the process gone (the idle kill reaps it
+            # while the badge is up — that is what keeps the door open for
+            # the human), the browser has nothing to belong to, and nothing
+            # would ever stop it: the idle tick skips process-less rows. Stop
+            # it through the same stop() as everything else; the next pickup
+            # raises it with the process. A running process keeps the browser:
+            # the agent takes it back and works on.
+            live = self.live.get(session_id)
+            d = live.driver if live is not None else None
+            if d is None or d.exited or d.exit_code is not None:
+                await self.browser_stop(session_id)
+        self.cfg.registry.set_browser_handoff(session_id, text)
+        self.events.add(session_id, "browser_handoff", text or "cleared")
+        return {"handoff": text}
+
+    async def browser_watch(self, session_id: str, on: bool) -> dict:
+        """Frames of the agent's tab, for the chat header — on a viewer's ask.
+
+        Two gates that mean different things: this call is the *intent* ("I am
+        looking, and I want the bytes"), the hub's consumer count in
+        ``frames_watchdog`` is the *fact* (someone is really connected). Both
+        must hold — that is what makes "off" mean zero bytes: with the watch off
+        there is no CDP connection, no screencast, no frames in RAM.
+        """
+        row = self._row_or_raise(session_id)
+        if not row.browser:
+            raise browser_pool.BrowserError(f"{session_id} has no browser to watch")
+        if not on:
+            self._frames_wanted.discard(session_id)
+            cast = self._casts.pop(session_id, None)
+            if cast is not None:
+                await cast.stop()
+            return {"watching": False}
+        p = self.browser_plan(row)
+        self._frames_wanted.add(session_id)
+        cast = self._casts.get(session_id)
+        if cast is not None and cast.plan.cdp_url != p.cdp_url:
+            # defensive: the plan is derived from the slot and cannot move, so
+            # a mismatch means the cast is stale — stop it
+            await cast.stop()
+            cast = None
+        if cast is None:
+            cast = Screencast(p, on_frame=lambda f: self._publish_frame(session_id, f))
+            self._casts[session_id] = cast
+        await cast.start()
+        return {"watching": True, "subject": cast.subject}
+
+    def _publish_frame(self, session_id: str, frame) -> None:
+        """The pointer, never the bytes: the JPEG is fetched from RAM by seq.
+        A viewer holding an old seq gets a 404 and the next pointer arrives
+        in under a second."""
+        hub = self._hubs.get(session_id)
+        if hub is None or hub.closed:
+            return
+        hub.publish("browser_frame", frame.pointer())
+
+    def browser_frame(self, session_id: str, seq: int) -> bytes | None:
+        """One frame out of the two-frame RAM ring, or None (rolled over — the
+        normal outcome for a phone that was mid-flight when the page moved)."""
+        cast = self._casts.get(session_id)
+        if cast is None:
+            return None
+        frame = cast.frame(seq)
+        return frame.jpeg if frame is not None else None
+
+    async def frames_watchdog(self) -> list[str]:
+        """Keep the casts matching what the viewers asked for.
+
+        Stop any cast whose stream has no subscriber: a vanished viewer (phone
+        locked, tab closed) never said goodbye, and the consumer count is the
+        truth the UI cannot fake. Start a cast for an ask that outlived its
+        stream: a locked phone that wakes re-attaches to the same hub and does
+        not ask again, so the ask is remembered (``_frames_wanted``) and only
+        the viewer's own "off" clears it.
+
+        Teardown is never awaited here: this tick also carries the file deltas
+        and the handoff badges, and a screencast join can sit in an RPC timeout
+        on its way out. ``request_stop`` is synchronous and clears the frames at
+        once; the cast is held in the graveyard until its task is really done so
+        nothing collects it mid-exit.
+        """
+        if self.shutting_down:
+            return []
+        quiet: list[str] = []
+        for sid, cast in list(self._casts.items()):
+            if not self._watched(sid):
+                self._casts.pop(sid, None)
+                cast.request_stop()
+                self._cast_graveyard.add(cast)
+                quiet.append(sid)
+        self._cast_graveyard = {c for c in self._cast_graveyard if c.running}
+        for sid in sorted(self._frames_wanted):
+            if sid in self._casts:
+                continue
+            row = self.cfg.registry.get(sid)
+            if row is None:
+                self._frames_wanted.discard(sid)  # no row: nobody can ask again
+                continue
+            if not row.browser:
+                # a plain session never gets a cast: no ask could have come
+                # from it (watch refuses without the flag), so this is a bug —
+                # drop it rather than probe a port nothing will ever answer
+                self._frames_wanted.discard(sid)
+                continue
+            if not self._watched(sid):
+                continue  # a locked phone keeps its ask; it is not a viewer yet
+            try:
+                p = self.browser_plan(row)
+            except browser_pool.BrowserError:
+                self._frames_wanted.discard(sid)
+                continue
+            cast = Screencast(p, on_frame=lambda f, s=sid: self._publish_frame(s, f))
+            self._casts[sid] = cast
+            await cast.start()
+        return quiet
+
+    def _watched(self, session_id: str) -> bool:
+        """Is someone really connected to this session's stream?"""
+        hub = self._hubs.get(session_id)
+        return hub is not None and not hub.closed and hub.consumer_count > 0
+
+    async def restore_browsers(self) -> list[dict]:
+        """Re-raise the browsers a restart owes, after boot reconciliation
+        killed the processes (the profiles and logins survived). Runs as a
+        task off the startup path: a pool of chromium stacks is far longer
+        than the deploy's readiness window. Best-effort — one failure never
+        blocks the rest. Abandoned on shutdown.
+
+        A browser belongs to its session's process, so only the process-less
+        exemption is re-raised here: a session whose handoff badge is up —
+        no timer, and no restart, closes the door a human was called to.
+        Every other settled session stays quiet: its first pickup respawns
+        the process and raises the stack with it (including the first one
+        after a reboot), and nothing would ever stop a browser such a row
+        re-held (the idle tick skips process-less rows). The marker
+        recording runs for every browser row regardless, so an answered call
+        does not re-fire on the first tick after boot.
+        """
+        out: list[dict] = []
+        if self.cfg.browser_ports is None:
+            return out
+        for row in self.cfg.registry.list_sessions(include_released=False):
+            if self.shutting_down:
+                break
+            if not row.browser or row.state not in (ALLOCATED, LIVE):
+                continue
+            # remember whatever marker is sitting in the outbox — with or
+            # without the flag: a human's "done, hand back" clears the flag
+            # while the file stays (by design — only they clear the badge, and
+            # they are not told to delete the file), and a restart must not
+            # re-announce a call that was already answered
+            path = f"{self.cfg.state.outbox_for(row.id)}/{browser_pool.HANDOFF_FILE}"
+            sig = browser_pool.handoff_marker(path, self._slot_uid(row.slot))
+            if sig is not None:
+                self._handoff_seen[row.id] = sig[:2]
+            if row.browser_handoff is None:
+                continue
+            try:
+                res = await self.browser_ensure(row.id)
+                out.append({"session": row.id, "slot": row.slot, **res})
+            except Exception as exc:
+                out.append({"session": row.id, "slot": row.slot, "error": str(exc)})
+                log.warning("restore browser %s (%s): %s", row.id, row.slot, exc)
+        return out
+
+    def _row_or_raise(self, session_id: str) -> SessionRow:
+        row = self.cfg.registry.get(session_id)
+        if row is None:
+            raise KeyError(session_id)
+        return row
 
     def _strict_system_path(
         self, row: SessionRow, live: "Live | None", sp: SessionMountPaths
@@ -570,7 +897,10 @@ class Lifecycle:
     # ------------------------------------------------------------------ #
 
     async def start_session(
-        self, display_name: str | None = None, strict: bool = False
+        self,
+        display_name: str | None = None,
+        strict: bool = False,
+        browser: bool = False,
     ) -> dict:
         """Allocate slot + mounts + first spawn. Under slot pressure,
         release the oldest non-stable session with no run in flight; if
@@ -579,9 +909,14 @@ class Lifecycle:
         wake it, and with no slot it could not be released either).
         ``strict`` pins the session to the read-only launch line (see
         app.rpc.launch) — create-time, immutable: the registry row carries
-        it across respawn/probe."""
+        it across respawn/probe. ``browser`` gives the session its own
+        chromium on the slot (also create-time, also immutable, and refused
+        together with strict: a read-only session gets no browser and no CDP
+        URL)."""
         if self.shutting_down:
             raise RuntimeError("app is shutting down")
+        if strict and browser:
+            raise ValueError("a strict session gets no browser — it is read-only by design")
         session_id = _new_session_id()
         # the row exists before side effects
         slot = None
@@ -603,6 +938,7 @@ class Lifecycle:
             slot=slot.name,
             state=ALLOCATED,
             strict=strict,
+            browser=browser,
         )
 
         # A failure at ANY step from here rolls back through release_session
@@ -638,9 +974,17 @@ class Lifecycle:
             self.cfg.registry.set_state(session_id, LIVE, cause="spawn ok")
             self.cfg.registry.touch(session_id)
             self.events.add(session_id, "started", f"slot={slot.name} config={version}")
+            if browser:
+                # the browser is a session's tool, not a launch requirement: it
+                # comes up in the BACKGROUND after the process is live — a slow
+                # first profile start must never hold the create request, let
+                # alone make the session itself look like a failed start — and a
+                # failure is only a log line (the status route reports what is
+                # actually answering)
+                self._raise_browser(session_id)
             return {"session_id": session_id, "slot": slot.name,
                     "session_file": session_file, "config_version": version,
-                    "strict": strict}
+                    "strict": strict, "browser": browser}
         except Exception:
             await self._abort_start(session_id, live, slot)
             raise
@@ -902,6 +1246,59 @@ class Lifecycle:
         live.last_settled = None
         self.cfg.registry.touch(session_id)
         self.events.add(session_id, "respawned", "transcript intact")
+        if row2.browser:
+            # the browser belongs to the session's process, so it comes back
+            # with it: an idle reap stops it, and this respawn is what raises
+            # it again. Fire-and-forget: a prompt owes its transcript, not a
+            # browser.
+            self._raise_browser(session_id)
+
+    def _raise_browser(self, session_id: str) -> None:
+        """Bring a session's browser up in the background, as its process came
+        up. Fire-and-forget on purpose, and a failure is only a log line: the
+        status route reports what is actually answering, and the agent's
+        preflight asks the human when the endpoint stays silent.
+        """
+        if self.shutting_down:
+            return
+        task = asyncio.get_running_loop().create_task(
+            self._raise_browser_work(session_id)
+        )
+        self._browser_raises.add(task)
+        task.add_done_callback(self._browser_raises.discard)
+
+    async def _raise_browser_work(self, session_id: str) -> None:
+        try:
+            out = await self.browser_ensure(session_id)
+        except Exception as exc:
+            log.info("browser of %s did not come up with its session: %s",
+                     session_id, exc)
+            return
+        if not out.get("started"):
+            return
+        row = self.cfg.registry.get(session_id)
+        if row is None:
+            return
+        # a release that raced the raise already killed the uid: the browser
+        # this task just started is an orphan unless a live BROWSER session
+        # owns the slot now. A browser successor on the SAME slot keeps it
+        # (same profile, same ports: it IS the successor's browser); a plain
+        # successor, or one already releasing, would have no browser to keep
+        # it and no API to stop it, so only a live browser owner keeps it.
+        # The check and the kill run under the slot's start lock: a
+        # successor's browser can only come up while holding it, and its row
+        # lands before its spawn, so "no live browser owner" here cannot mean
+        # "a successor is starting" — the stop matches by uid plus profile,
+        # and a browser successor shares both
+        async with browser_pool.start_lock(row.slot):
+            owner = self.cfg.registry.session_for_slot(row.slot)
+            if (owner is None or not owner.browser
+                    or owner.state not in (ALLOCATED, LIVE)):
+                try:
+                    # the lock is already held: the un-locked core
+                    await browser_pool.stop_locked(self.browser_plan(row))
+                except Exception:
+                    log.warning("orphaned browser of %s not stopped", session_id)
 
     async def _drop_live_entry(self, session_id: str, live: Live) -> None:
         """Unpublish a Live the abandoning flow published (discarded
@@ -1122,6 +1519,21 @@ class Lifecycle:
             self.cfg.registry.touch(session_id)
             self.events.add(session_id, "idle_killed", f"exit={code}; mounts kept")
             killed.append(session_id)
+            # A browser belongs to its session's process: an idle session holds
+            # a headed chromium (plus Xvfb and a VNC port) for nobody. The
+            # profile is untouched — the logins are the slot's — and the next
+            # pickup raises the stack again. A handoff keeps the browser up (no
+            # timer closes the door a human was called to); a viewer watching
+            # already kept this session out of the tick.
+            fresh = self.cfg.registry.get(session_id)
+            if fresh is not None and fresh.browser and not fresh.browser_handoff:
+                cast = self._casts.pop(session_id, None)
+                if cast is not None:
+                    cast.request_stop()
+                try:
+                    await self.browser_stop(session_id)
+                except Exception as exc:
+                    log.warning("idle %s: browser not stopped: %s", session_id, exc)
         return killed
 
     # ------------------------------------------------------------------ #
@@ -1284,6 +1696,58 @@ class Lifecycle:
                 await self.files_tick()
             except Exception:
                 log.exception("file sweep failed")
+            try:
+                await self.handoff_tick()
+            except Exception:
+                log.exception("browser handoff sweep failed")
+            try:
+                await self.frames_watchdog()
+            except Exception:
+                log.exception("frame watchdog failed")
+
+    async def handoff_tick(self) -> list[str]:
+        """The agent's way to summon a human: it writes ``HANDOFF.md`` in its
+        own outbox, and the marker becomes a row flag plus one app-wide event.
+
+        No new surface for it: a session cannot be given a credential (with the
+        API authenticating no user, the edge key would let it drive every other
+        session), and a file needs none — it works from a plain shell command
+        mid-captcha. Only a CHANGED marker (mtime + size) sets the flag, so a
+        human's "hand back" is not overruled by the file still sitting there.
+        NOT gated on a hub with subscribers: the point is that nobody is
+        watching yet. A session whose slot uid cannot be resolved is skipped —
+        the timer reads with root privileges and never reads unbounded (the
+        ``_sfiles_for`` rule).
+        """
+        if self.shutting_down:
+            return []
+        fired: list[str] = []
+        for row in self.cfg.registry.list_sessions(include_released=False):
+            if not row.browser or row.state not in (ALLOCATED, LIVE):
+                continue
+            # the marker's signature decides, not the flag: a row already showing
+            # "captcha" must still update when the agent writes a truer line
+            # while nobody has arrived yet
+            path = f"{self.cfg.state.outbox_for(row.id)}/{browser_pool.HANDOFF_FILE}"
+            got = browser_pool.read_handoff(path, self._slot_uid(row.slot))
+            if got is None:
+                self._handoff_seen.pop(row.id, None)
+                continue
+            sig, note = got
+            if self._handoff_seen.get(row.id) == sig:
+                continue  # the same marker as last pass
+            self._handoff_seen[row.id] = sig
+            self.cfg.registry.set_browser_handoff(row.id, note)
+            self.events.add(row.id, "browser_handoff", note or "cleared")
+            fired.append(row.id)
+        return fired
+
+    def _slot_uid(self, slot_name: str) -> int | None:
+        """The uid the session's files are owned by, or None (skip the read)."""
+        try:
+            return slot_identity(slot_name).uid
+        except Exception:
+            return None
 
     async def files_tick(self) -> list[str]:
         """Sweep the outboxes someone is actually watching; publish deltas.
@@ -1972,6 +2436,17 @@ class Lifecycle:
         hub = self._hubs.pop(session_id, None)
         if hub is not None:
             hub.close()
+        browser_pool.forget(session_id)
+        self._frames_wanted.discard(session_id)
+        cast = self._casts.pop(session_id, None)
+        if cast is not None:
+            # sync request: the task exits when the browser it watched dies
+            # (release kills that uid seconds later), and the frames go with it
+            cast.request_stop()
+            # the same bookkeeping as the watchdog's reap: a stopped cast still
+            # carries its own task, so nothing is GC'd while it exits
+            self._cast_graveyard.add(cast)
+        self._handoff_seen.pop(session_id, None)
         self.files.forget(session_id)
         self.usage.invalidate()
         for which in PROBES:

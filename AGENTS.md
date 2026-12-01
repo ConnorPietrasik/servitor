@@ -83,6 +83,32 @@ changes:
     to stage a restart for a tree that does not import under the guest's
     venv — it restores the previous tree and exits pre-deploy; the service
     is never touched (README §16).
+12. **A browser is a slot resource, and its profile is durable.** One headed
+    chromium per session, started **as the slot uid** — so release step 3's uid
+    kill reaps it and there is no second cleanup path to get wrong (and an app
+    restart, which empties the children list, still reaches it: stop finds the
+    stack by uid plus argv). It belongs to the session's *process*: raised with it
+    (start, every respawn), stopped with it by the idle kill through that same
+    `stop()` — never a second teardown, and never the profile. A restart
+    re-raises only the handoff-pending browser (no timer — and no restart —
+    closes the door a human was called to); every other settled session stays
+    quiet until its first pickup raises the stack with the process, and a
+    "done, hand back" with the process reaped stops the browser through that
+    same `stop()` — nothing else would ever stop it. Display, CDP port,
+    VNC port and profile path are derived from the row's slot name, never supplied
+    by a caller; every endpoint is loopback-only and the guest firewall pins it to
+    that uid (`meta skuid`) — for `slot1`–`slot16`, the only range a browser is
+    planned for, so a wider pool gets a refusal instead of a port every other slot
+    can reach. `browser/<slot>` is a real, long-lived profile — its logins are
+    what make the slot warm for the next session — so `release()` EXCLUDES it from the owner sweep and a human
+    `wipe` is the only deletion; `browser/golden` is an optional seed, owned by
+    the `browser` user at 0700, edited only by a human and never written back
+    to. The human viewer rides the app's own port. Live frames are a second,
+    watching-only CDP client and a two-frame RAM ring — never disk, never the
+    transcript — behind an explicit ask: the preference is the viewer's, the
+    stream the session's (any viewer's off stops it for all, and a viewer that did
+    not ask never pays for another's). A strict session gets no browser and no
+    CDP URL (README §15, §17).
 
 ## Coding contracts (enforced by `make check`: AST + parse lint + pyflakes)
 
@@ -122,7 +148,7 @@ changes:
 
 | path | what |
 |---|---|
-| `app/` | the guest-side app: `api/` (FastAPI, SSE, transcript), `iso/` (mounts, slots, spawn, sweep, release, config swap), `rpc/` (pi driver, framer, launch), `delivery/` (staging→blob store, keep shelf, library save, file watch, byte meters), `lifecycle.py`, `registry.py`, `doctor.py` |
+| `app/` | the guest-side app: `api/` (FastAPI, SSE, transcript, browser viewer WS), `iso/` (mounts, slots, spawn, sweep, release, config swap, per-slot browser pool), `rpc/` (pi driver, framer, launch), `delivery/` (staging→blob store, keep shelf, library save, file watch, byte meters), `lifecycle.py`, `registry.py`, `doctor.py` |
 | `ui/` | chat UI (React 18 / Vite / TS), static, served by the app same-port; `/api`, `/panel`, `/healthz` same-origin |
 | `agent-config/` | system prompt, model config, skills — synced **read-only** to the guest, spawn-time only |
 | `lib/` | durable human-curated library — synced RO to the agent, never agent-writable, never GC'd |
@@ -158,6 +184,17 @@ changes:
   `active` / `.previous-active`): the pin set is release step 6.5's, and a
   mount outlives the process and the app.
 - Parse the transcript JSONL while a session process is alive.
+- Start, restart, or kill a browser as anyone but its slot uid, or take a
+  browser endpoint from a caller instead of deriving it from the row's slot.
+- Sweep or delete a browser profile outside `wipe`: `release()` spares
+  `browser/<slot>` because those logins are the slot's, and nothing else may
+  un-make them.
+- Let the frame watcher send anything but observation: `Target.*`, `Page.enable`,
+  `Page.startScreencast`/`…FrameAck`/`…stopScreencast`, `setWebLifecycleState`,
+  and `Page.getLayoutMetrics`/`Page.captureScreenshot` (the frame it takes itself,
+  because Chrome sends none until a page paints). Never input, navigation, or
+  script evaluation — and never a frame on disk, in the registry, or in a
+  transcript.
 - Chown a shared (nlink > 1) inode to a slot, or read/serve a session file the
   session's uid does not own.
 - Poll from the UI, or re-hash/re-sniff a file version a cache already knows.

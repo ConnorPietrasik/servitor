@@ -251,3 +251,51 @@ def test_double_release_across_both_routes_returns_200_not_500(tmp_path, monkeyp
     assert holder.calls == [("s1", "user close")]
     assert lc.cfg.pool.get(SLOT).state == "free"
     assert lc.cfg.registry.get("s1").state == FREE
+
+
+# ---------------------------------------------------------------------- #
+# step 1 flags the browser stack, before the one-shot uid kill            #
+# ---------------------------------------------------------------------- #
+
+
+def test_release_flags_the_browser_stack_before_the_uid_kill(tmp_path, monkeypatch):
+    """The real release_session, not the fake: the x11vnc supervisor must be
+    made unable to respawn BEFORE step 3's uid-kill scan, which is one-shot
+    (it does not rescan). A replacement spawned after the scan — the VNC dying
+    during the release while CDP still answers — would outlive the release.
+    So the forget is part of step 1, before any kill: the flag it sets is what
+    the supervisor settles every respawn decision against."""
+    import app.iso.browser as browser_mod
+    import app.iso.release as release_mod
+    from app.lifecycle import LifecycleHooks
+
+    lc = _make_lc(tmp_path, monkeypatch)
+    lc.cfg.registry.upsert_session("s1", slot=SLOT, state=LIVE)
+    lc.cfg.pool.allocate("s1")
+    state = lc.cfg.state
+
+    order: list[str] = []
+
+    def fake_forget(session_id):
+        order.append("forget")
+
+    def fake_kill(uid, *, term_grace=2.0):
+        order.append("uid_kill")
+        return []
+
+    def fake_sweep(uid, excludes, keep_dir):
+        order.append("sweep")
+        return SimpleNamespace(ok=True, deleted=[], errors=[])
+
+    monkeypatch.setattr(browser_mod, "forget", fake_forget)
+    monkeypatch.setattr(release_mod, "kill_strays_by_uid", fake_kill)
+    monkeypatch.setattr(release_mod, "sweep_by_owner", fake_sweep)
+    hooks = LifecycleHooks(lc.cfg.registry, lc.cfg.pool, lc.events)
+
+    outcome = _run(release_mod.release_session(
+        session_id="s1", slot=lc.cfg.pool.get(SLOT), state=state,
+        pool=lc.cfg.pool, hooks=hooks, driver=None, mount_ops=None,
+        reason="user close",
+    ))
+    assert outcome.released is True
+    assert order == ["forget", "uid_kill", "sweep"]

@@ -20,7 +20,8 @@ Hard rules encoded here:
 - a strict session is a launch-line boundary: ``--tools`` pinned to the
   read-only allowlist, ``--exclude-tools mcp__*``, the replacement
   ``--system-prompt STRICT_SYSTEM.md`` — all three together, no ``-e``
-  extension, no EXA/web-cache/gen env. The agent cannot rewrite its own argv.
+  extension, no EXA/web-cache/gen/browser env. The agent cannot rewrite its own
+  argv.
 - env is an explicit allowlist, never the app's inherited environment.
 """
 from __future__ import annotations
@@ -56,6 +57,7 @@ STRICT_ENV_DROPS: tuple[str, ...] = (
     "EXA_API_KEY",
     "PI_WEB_ACCESS_CACHE_ROOT",
     "SERVITOR_GEN_BASE_URL",
+    "SERVITOR_BROWSER_CDP_URL",
 )
 
 #: Env keys that may ever appear in a pi subprocess environment, in order.
@@ -69,6 +71,7 @@ ENV_ALLOWLIST: tuple[str, ...] = (
     "EXA_API_KEY",
     "PI_WEB_ACCESS_CACHE_ROOT",
     "SERVITOR_GEN_BASE_URL",
+    "SERVITOR_BROWSER_CDP_URL",  # this session's own browser (loopback CDP); absent = no browser
 )
 
 #: Values that must never appear in argv (audit helpers for the gates).
@@ -97,6 +100,11 @@ class Launch:
         return dict(self.env)
 
 
+#: The default PATH for a session subprocess (the standard system search
+#: path). One constant so the browser children and pi see the same PATH.
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
 def build_launch(
     *,
     node_bin: str,
@@ -112,7 +120,8 @@ def build_launch(
     exa_api_key: str | None,
     web_cache_root: str,
     gen_base_url: str | None = None,
-    path: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    browser_cdp_url: str | None = None,
+    path: str = DEFAULT_PATH,
     lang: str = "C.UTF-8",
     strict: bool = False,
     strict_system_path: str | None = None,
@@ -122,14 +131,18 @@ def build_launch(
     mutually exclusive and exactly one must be given.
 
     ``strict`` pins the session to the read-only tool allowlist with no
-    search extension and no EXA/web-cache/gen env; ``strict_system_path`` is
-    the absolute path of that config version's STRICT_SYSTEM.md (the
+    search extension and no EXA/web-cache/gen/browser env; ``strict_system_path``
+    is the absolute path of that config version's STRICT_SYSTEM.md (the
     replacement system prompt). The coupling is fail-closed: strict
     without the prompt path, the path without strict, a path that does not
     name STRICT_SYSTEM.md, or any extension on a strict line is a
     ValueError — the boundary lives here, in one place. ``gen_base_url``
     (the panel machine gen surface) rides the env for the toolkit's gen
-    CLI: non-strict only, absent when None (media gen disabled)."""
+    CLI: non-strict only, absent when None (media gen disabled).
+    ``browser_cdp_url`` is THIS session's browser endpoint (loopback, per-slot
+    port) — the agent's only way to name a browser, so a session can never
+    reach another session's. Non-strict only; absent when the session has no
+    browser."""
     if (session_id is None) == (session_file is None):
         raise ValueError("exactly one of session_id / session_file is required")
     if strict and strict_system_path is None:
@@ -173,6 +186,8 @@ def build_launch(
         env.append(("PI_WEB_ACCESS_CACHE_ROOT", web_cache_root))
         if gen_base_url is not None:
             env.append(("SERVITOR_GEN_BASE_URL", gen_base_url))
+        if browser_cdp_url is not None:
+            env.append(("SERVITOR_BROWSER_CDP_URL", browser_cdp_url))
 
     # the allowlist is closed: nothing else, ever (a strict launch is the
     # allowlist minus the web-extension keys and the gen surface)

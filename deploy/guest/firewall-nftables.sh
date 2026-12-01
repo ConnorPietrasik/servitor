@@ -10,6 +10,11 @@ set -euo pipefail
 : "${SERVITOR_EDGE_SUBNET:?SERVITOR_EDGE_SUBNET required (env file)}"
 : "${SERVITOR_HOST_BRIDGE_IP:?SERVITOR_HOST_BRIDGE_IP required (env file)}"
 : "${SERVITOR_OPS_SUBNET:?SERVITOR_OPS_SUBNET required (env file)}"
+# The browser pool's port bases (slot i gets base+i). They default to what
+# app/env.py documents, and default rather than fail. A guest that runs no
+# browser simply has no such ports open.
+: "${SERVITOR_BROWSER_CDP_PORT_BASE:=9300}"
+: "${SERVITOR_BROWSER_VNC_PORT_BASE:=5900}"
 
 # fail closed on malformed values before touching the live ruleset
 [[ "$SERVITOR_PORT" =~ ^[0-9]+$ ]] && (( SERVITOR_PORT >= 1 && SERVITOR_PORT <= 65535 )) \
@@ -20,12 +25,41 @@ set -euo pipefail
   || { echo "bad SERVITOR_HOST_BRIDGE_IP: $SERVITOR_HOST_BRIDGE_IP" >&2; exit 1; }
 [[ "$SERVITOR_OPS_SUBNET" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]] \
   || { echo "bad SERVITOR_OPS_SUBNET: $SERVITOR_OPS_SUBNET" >&2; exit 1; }
+for base in "$SERVITOR_BROWSER_CDP_PORT_BASE" "$SERVITOR_BROWSER_VNC_PORT_BASE"; do
+  [[ "$base" =~ ^[0-9]+$ ]] && (( base >= 1 && base + 16 <= 65535 )) \
+    || { echo "bad browser port base: $base" >&2; exit 1; }
+done
+
+# Per-slot loopback pinning, one pair per browser slot, discovered from the
+# passwd database (uids are never hardcoded here either). A browser's CDP port
+# is full control of that profile — the logged-in sessions inside it — and
+# loopback is otherwise shared by every uid on the box, so each pair is
+# reachable by its own slot uid and by root (the app's viewer route) and by no
+# other uid.
+# The range is the browser pool: app/iso/browser.py:SLOT_MAX refuses to plan a
+# browser for a slot outside it, precisely so that no browser is ever handed a
+# port this loop never pins. If the two ever disagree, a slot gets a refusal
+# (loud, in its status) — never an open port.
+BROWSER_RULES=""
+for i in $(seq 1 16); do
+  uid="$(id -u "slot$i" 2>/dev/null)" || continue
+  for port in $((SERVITOR_BROWSER_CDP_PORT_BASE + i)) $((SERVITOR_BROWSER_VNC_PORT_BASE + i)); do
+    # a real newline per rule (a variable expansion, never a command
+    # substitution, carries it into the ruleset below)
+    BROWSER_RULES+="		iifname \"lo\" tcp dport $port meta skuid != $uid meta skuid != 0 drop comment \"slot$i browser endpoint: its own uid + root only\"
+"
+  done
+done
 
 cat <<EOF | nft -f -
 flush ruleset
 table inet servitor {
 	chain input {
 		type filter hook input priority 0; policy drop;
+		# BEFORE the loopback accept: the browser endpoints live on lo and are
+		# pinned to the uid that owns them (rules built above; empty when the
+		# image has no slot users, which is a broken image either way)
+$BROWSER_RULES
 		iif "lo" accept
 		ct state established,related accept
 		ct state invalid drop

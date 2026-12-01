@@ -1,0 +1,11 @@
+# Personal data — never commit.
+# These live in the checkout and reach the guest through `make sync` (lib/ is
+# synced whole), so they are present without ever being in git.
+profile.yaml
+profile.md
+answers.md
+log.md
+cover-letters/
+used-pdfs/
+resume/node_modules/
+resume/out-*.html

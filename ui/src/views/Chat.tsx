@@ -10,6 +10,8 @@ import type {
 } from "../types";
 import Message from "../components/Message";
 import Files, { type FileEvent } from "../components/Files";
+import { BrowserPanel } from "../components/Browser";
+import { FrameThumb, useFrames } from "../components/Frames";
 import Dialogs from "../components/Dialogs";
 import { fmtBytes } from "../format";
 
@@ -137,11 +139,21 @@ export default function Chat() {
   // the flight would be clobbered by the restore, and an Enter during the
   // flight would double-send
   const [sending, setSending] = useState(false);
-  const [subview, setSubview] = useState<"chat" | "files">("chat");
+  const [subview, setSubview] = useState<"chat" | "files" | "browser">("chat");
   // the last file-change from this session's stream, handed to the Files
   // view: a delta to fold in, or null meaning "revalidate" (the phone itself
   // deleted something, or the ring gapped). The Files view never polls.
   const [fileEv, setFileEv] = useState<FileEvent | null>(null);
+  // bumped by the session stream's browser events: the browser panel's only
+  // reason to ask the app for a status
+  const [browserTick, setBrowserTick] = useState(0);
+  // the frames of the agent's tab, for the header thumbnail. Asked for, not
+  // assumed: the hook holds the viewer's own preference; ON is automatic while
+  // this viewer is looking and wants bytes, and OFF is the viewer's act —
+  // unmount, a hidden tab and the real viewer up send nothing (a leaving
+  // viewer is not a refusing one; the stream ends when the last watcher's
+  // stream closes)
+  const frames = useFrames(sid ?? "", !!row?.browser && subview !== "browser");
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const [composerPrefill, setComposerPrefill] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
@@ -441,6 +453,19 @@ export default function Chat() {
         // own (timeout/abort — the settle swept it): re-fetch the
         // pending set
         void refreshDialogs();
+        break;
+      case "browser_up":
+      case "browser_down":
+      case "browser_handoff":
+        // the browser panel refetches its status on this tick; the row
+        // carries the handoff note for the header chip. Nothing polls the
+        // browser: these events are the only reason it is ever fetched.
+        setBrowserTick((c) => c + 1);
+        if (sid) void refreshRow(sid);
+        break;
+      case "browser_frame":
+        // a pointer, not a picture: the bytes are fetched once, by seq
+        frames.offer(d as any);
         break;
       default:
         // started/respawned/idle_killed/...: refresh the row
@@ -1152,11 +1177,32 @@ export default function Chat() {
               🔒
             </span>
           )}
+          {row?.browser && (
+            <button
+              className={`chip browser ${row.browser_handoff ? "handoff" : ""}`}
+              title={
+                row.browser_handoff
+                  ? `the agent asked for a human: ${row.browser_handoff}`
+                  : "this session's own browser"
+              }
+              onClick={() => setSubview("browser")}
+            >
+              🌐{row.browser_handoff ? " ⚠" : ""}
+            </button>
+          )}
           <span className={`chip ${running ? "live" : "idle"}`}>
             {running ? "running" : row?.live_process ? "idle" : "offline"}
           </span>
         </div>
         <div className="actions">
+          {/* a browser session's tab is worth a thumbnail while the header is
+              the view of it — but once this viewer is on the real screen the
+              screen below IS the thumbnail, and a stale frame beside it is
+              only wrong; a strict or plain session has no browser to film, and
+              a placeholder that opens an absent panel is worse than nothing */}
+          {row?.browser && subview !== "browser" ? (
+            <FrameThumb frames={frames} onOpen={() => setSubview("browser")} />
+          ) : null}
           <button
             className={`btn ${row?.stable ? "primary" : "ghost"}`}
             onClick={async () => {
@@ -1188,7 +1234,10 @@ export default function Chat() {
       </header>
 
       <nav className="tabs">
-        {(["chat", "files"] as const).map((t) => (
+        {(row?.browser
+          ? (["chat", "files", "browser"] as const)
+          : (["chat", "files"] as const)
+        ).map((t) => (
           <button
             key={t}
             className={`tab ${subview === t ? "on" : ""}`}
@@ -1476,6 +1525,28 @@ export default function Chat() {
                 : `${cur}\n\nI also put ${name} in inbox/.`,
             );
             setSubview("chat");
+          }}
+        />
+      )}
+
+      {subview === "browser" && (
+        // mounted only while this tab is showing: leaving it unmounts the
+        // panel, and the panel's cleanup closes the viewer websocket. A
+        // browser nobody is looking at must not hold a pipe open.
+        <BrowserPanel
+          key={sid}
+          sid={sid}
+          tick={browserTick}
+          handoff={row?.browser_handoff ?? null}
+          frames={frames}
+          onClose={() => setSubview("chat")}
+          onClearHandoff={async () => {
+            try {
+              await api.browserHandoff(sid, null);
+              await refreshRow(sid);
+            } catch (e) {
+              setBanner(String(e));
+            }
           }}
         />
       )}

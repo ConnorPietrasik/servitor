@@ -1,0 +1,50 @@
+# Shape of a per-job file: resume/jobs/<slug>.yaml, where <slug> is
+# <company>-<role> and names the dossier, this file, and every PDF.
+#
+# Ids only — never bullet text. This file chooses and orders; profile.yaml owns
+# every word that prints. Copy the real `default.yaml`/`base.yaml` for the
+# selection strategy a targeted resume actually uses; this one exists so a fresh
+# checkout builds against `profile.example.yaml` end to end:
+#
+#   cp profile.example.yaml profile.yaml
+#   cd resume && node build.mjs example /tmp/example.pdf && node verify.mjs example /tmp/example.pdf
+#
+# Build rules that fail loudly (all of them are protecting a claim you made in a
+# bullet, so read the message rather than deleting the selection):
+#   - every `always: true` bullet in profile.yaml must be selected here
+#   - an education entry with coursework requires an explicit list, `[]` for none
+#   - `skills` must include every always_skill and nothing outside the two pools
+#   - job files reclassify and reorder; they never invent a name
+
+education:
+  - examplestate-bs
+  - community-aa
+
+# per education entry, in print order; [] prints no coursework line at all
+coursework:
+  examplestate-bs:
+    - os
+    - net
+  community-aa: []
+
+# the main degree for a `degrees` entry; the others print in awards. Use the map
+# form when more than one education entry has a degree pool:
+#   degree: {community-aa: network-programming}
+degree: network-programming
+
+work:
+  acme:
+    - acme-firmware            # the strongest match to this posting's systems work
+    - acme-ci                  # always: true, required here
+  badge:
+    - badge-routing
+
+projects:
+  - tinydb:
+      - tinydb-scan
+
+languages:
+  preferred: [English]
+  knowledgeable: [Spanish]     # omit a key to fall back to profile.yaml's order
+
+skills: [C, Python, Linux, Git, Go, Docker, TCP/IP]

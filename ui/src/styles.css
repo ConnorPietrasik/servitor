@@ -907,3 +907,178 @@ a {
   background: var(--panel, #14181f);
   font-size: 13px;
 }
+
+/* ---- browser panel (a session's own chromium: viewer + handoff) ---- */
+.chip.browser {
+  background: none;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chip.browser.handoff {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.browser-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  flex: 1;
+}
+
+.browser-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.browser-bar .spacer {
+  flex: 1;
+}
+
+.browser-meta {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.browser-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.browser-stage {
+  flex: 1;
+  min-height: 320px;
+  overflow: auto;
+  background: #000;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.browser-stage[hidden] {
+  display: none;
+}
+
+.browser-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 18px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  color: var(--muted);
+}
+
+.browser-detail {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.browser-detail > div {
+  padding: 2px 0 2px 12px;
+  word-break: break-all;
+}
+
+/* the durable profile's escape hatch: destructive, so quiet and confirm-gated,
+   never a button someone hits while looking for "stop" */
+.browser-wipe {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+}
+
+.browser-wipe .btn {
+  color: var(--warn);
+  border-color: rgba(224, 176, 95, 0.4);
+  font-size: 11px;
+}
+
+.browser-wipe-hint {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.banner.warn {
+  background: rgba(224, 176, 95, 0.12);
+  border: 1px solid var(--warn);
+  color: #f0d9b9;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.banner.info {
+  background: rgba(120, 150, 200, 0.1);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+
+/* the header thumbnail: what the agent is looking at, one tap from the viewer.
+   Fixed box so a frame never reflows the topbar, and it is simply absent when
+   this viewer turned frames off. */
+.btn.frame-thumb {
+  width: 60px;
+  height: 38px;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+  border-color: var(--line);
+}
+
+.btn.frame-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.frame-wait {
+  color: var(--muted);
+  font-size: 15px;
+}
+
+.frames-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.frames-subject {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.frames-subject img {
+  width: 128px;
+  height: 80px;
+  object-fit: cover;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #000;
+}
+
+.frames-subject .muted {
+  word-break: break-all;
+}

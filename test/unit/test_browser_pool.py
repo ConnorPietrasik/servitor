@@ -1,0 +1,979 @@
+"""Unit: the per-slot browser pool (the parts that need no root and no chromium).
+
+Under test is the *derivation and the gates*, not the processes: the
+ports/display/paths a slot gets (a session must never name another session's
+browser), what a golden clone carries and what is not a seed at all, how a
+browser that outlived its starter is still found and stopped, the once-per-slot
+start, what counts as an X server being up, the handoff marker's ownership
+rules, and the registry columns that make a browser a create-time property.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import socket
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import app.iso.browser as browser_mod
+from app.env import ConfigError, deployment_ints
+from app.iso.browser import (CLONE_EXCLUDE, GOLDEN_USER, BrowserError,
+                             BrowserPorts, _browser_stack, _x_listening,
+                             _x_socket, absent_status, cdp_url_for, ensure_area,
+                             ensure_golden, handoff_marker, plan, read_handoff,
+                             slot_index, stop, wipe_area)
+from app.iso.layout import state_paths
+from app.iso.spawn import SlotIdentity
+from app.registry import ALLOCATED, Registry
+
+PORTS = BrowserPorts(cdp_base=9300, vnc_base=5900)
+
+
+@pytest.fixture(autouse=True)
+async def _supervisors_do_not_outlive_their_test():
+    """An ensure_started in a test leaves an x11vnc supervisor task behind (its
+    fake VNC never dies); the loop is function-scoped, so the flag is set, the
+    task cancelled and drained before it can outlive the test it belongs to.
+    (Production never cancels these — the flag is the stop — but a test's fake
+    world has no release to set it, so the teardown takes the fast path.)"""
+    yield
+    for state in list(browser_mod._STATE.values()):
+        state.stopping = True
+    tasks = [s.task for s in browser_mod._STATE.values() if s.task is not None]
+    for t in tasks:
+        t.cancel()
+    for t in tasks:
+        with contextlib.suppress(BaseException):
+            await t
+    browser_mod._STATE.clear()
+
+
+def _slot(name: str = "slot1", uid: int = 9001) -> SlotIdentity:
+    return SlotIdentity(name=name, uid=uid, gid=uid, home=f"/home/{name}")
+
+
+@pytest.fixture()
+def state(tmp_path):
+    return state_paths(str(tmp_path / "state"))
+
+
+def test_plan_derives_everything_from_the_slot_name(state):
+    p = plan(session_id="s1", slot=_slot("slot3", 9003), state=state, ports=PORTS)
+    assert (p.display, p.cdp_port, p.vnc_port) == (3, 9303, 5903)
+    assert p.uid == 9003
+    # the profile and the area it lives in are the SLOT's, under the browser area
+    assert p.profile == f"{state.browser}/slot3/profile"
+    assert p.area == f"{state.browser}/slot3"
+    assert p.cdp_url.endswith(":9303")
+    assert p.display_arg == ":3"
+    # the launch env's URL is the same derivation, from the name alone
+    assert cdp_url_for("slot3", PORTS) == p.cdp_url
+
+
+def test_port_bases_are_validated_like_every_other_env_parse():
+    """A typo'd base is a ConfigError, not a bare ValueError out of App.__init__
+    (the app dies with the env file's fault, same as every other bad int)."""
+    for bad in ("abc", "9 300", "9.3", "0x249c"):
+        for name in ("SERVITOR_BROWSER_CDP_PORT_BASE", "SERVITOR_BROWSER_VNC_PORT_BASE"):
+            with pytest.raises(ConfigError, match="must be an integer"):
+                deployment_ints({name: bad})
+    for bad in ("0", "65535", "65536"):
+        with pytest.raises(ConfigError, match="slot pool"):
+            deployment_ints({"SERVITOR_BROWSER_CDP_PORT_BASE": bad})
+
+
+def test_the_two_port_bases_may_not_overlap():
+    """A port shared between the CDP and VNC pools is a bind failure at the
+    first browser start (uvicorn/x11vnc/chromium all bind at boot time): the
+    config is the thing to refuse, not the symptom."""
+    with pytest.raises(ConfigError, match="overlap"):
+        deployment_ints({"SERVITOR_BROWSER_CDP_PORT_BASE": "5900"})  # same range twice
+    with pytest.raises(ConfigError, match="overlap"):
+        deployment_ints({"SERVITOR_BROWSER_CDP_PORT_BASE": "5910"})  # 5911..5916 shared
+    # adjacent ranges are fine
+    out = deployment_ints({"SERVITOR_BROWSER_CDP_PORT_BASE": "5883",
+                           "SERVITOR_BROWSER_VNC_PORT_BASE": "5900"})
+    assert out["SERVITOR_BROWSER_CDP_PORT_BASE"] == 5883
+
+
+def test_slot0_and_non_slots_get_no_browser(state):
+    # slot0 is the doctor's probe slot: outside the app's pool, and the
+    # firewall pins no port for it — a browser on it would answer on a port
+    # every other slot can drive
+    with pytest.raises(BrowserError):
+        plan(session_id="s", slot=_slot("slot0", 9000), state=state, ports=PORTS)
+    for bad in ("browser", "slot", "slotx", "root"):
+        with pytest.raises(BrowserError):
+            slot_index(bad)
+    # past the pinned range is a different refusal, and the reason is the
+    # firewall: deploy/guest/firewall-nftables.sh pins slot1..slot16's ports to
+    # their own uid, so a slot17 browser would answer on a port every other slot
+    # can drive. A wider --slots pool is fine; those slots just get no browser.
+    with pytest.raises(BrowserError, match="firewall"):
+        slot_index("slot17")
+    with pytest.raises(BrowserError, match="firewall"):
+        plan(session_id="s", slot=_slot("slot17", 9017), state=state, ports=PORTS)
+
+
+def test_clone_keeps_logins_and_drops_caches(state, monkeypatch):
+    """The clone is what makes a logged-in template usable in parallel: cookies
+    and storage ride along, the volatile caches do not (they are the megabytes,
+    and Chrome rebuilds them). Excluded-by-name, so a Chrome that moves a file
+    between directories still carries the logins — the cost, if a NEW cache dir
+    appears, is that it is silently copied too (the doctor's golden-size check
+    is the meter for that)."""
+    golden = Path(state.browser_golden)
+    (golden / "Default" / "Network").mkdir(parents=True)
+    (golden / "Default" / "Cache").mkdir()
+    (golden / "Default" / "Cache" / "f0").write_text("x")
+    (golden / "Default" / "Code Cache" / "x").parent.mkdir()
+    (golden / "Default" / "Code Cache" / "x").write_text("x")
+    (golden / "Default" / "Service Worker").mkdir()
+    (golden / "Default" / "Service Worker" / "x").write_text("x")
+    (golden / "Crashpad").mkdir()
+    (golden / "Crashpad" / "x").write_text("x")
+    (golden / "Default" / "Network" / "Cookies").write_text("cookies")
+    (golden / "Default" / "Local Storage").mkdir()
+    (golden / "Local State").write_text("{}")
+    assert "Cache" in CLONE_EXCLUDE and "Service Worker" in CLONE_EXCLUDE
+
+    # chown/chmod are root's business; here we only judge what landed where
+    monkeypatch.setattr(os, "chown", lambda *a, **k: None)
+    monkeypatch.setattr(os, "chmod", lambda *a, **k: None)
+
+    p = plan(session_id="s", slot=_slot("slot2", 9002), state=state, ports=PORTS)
+    note = ensure_area(p)
+    assert note and "seeded from" in note and "no profile yet" in note
+    prof = p.profile
+    assert os.path.isfile(f"{prof}/Default/Network/Cookies")
+    assert os.path.isdir(f"{prof}/Default/Local Storage")
+    assert os.path.isfile(f"{prof}/Local State")
+    for gone in ("Cache", "Code Cache", "Service Worker"):
+        assert not os.path.exists(f"{prof}/Default/{gone}")
+    assert not os.path.exists(f"{prof}/Crashpad")
+
+    # an existing clone is never re-copied over (a live session's logins win)
+    assert ensure_area(p) is None
+    assert os.path.isfile(f"{prof}/Default/Network/Cookies")
+
+
+def test_the_xauth_cookie_is_written_before_the_server_reads_it(state, monkeypatch):
+    """The display's gate is the cookie file: an Xvfb that loads no cookie
+    accepts every local connection, so the app writes it on every cold start —
+    one record in the layout the image's X stack reads (big-endian Xau: family
+    Local, this host, the slot's display number, the protocol name without its
+    NUL, 16 random bytes), 0600 and slot-owned, and replaced whole (Xvfb must
+    never see a half-written file)."""
+    import shutil as which_shutil
+
+    chowns: list[tuple[str, int, int]] = []
+    monkeypatch.setattr(os, "chown", lambda path, uid, gid: chowns.append((path, uid, gid)))
+    p = plan(session_id="s", slot=_slot("slot3", 9003), state=state, ports=PORTS)
+    os.makedirs(p.area, exist_ok=True)
+    browser_mod._write_xauth(p)
+
+    raw = open(p.xauth, "rb").read()
+    pos = 0
+
+    def take(n: int) -> bytes:
+        nonlocal pos
+        out = raw[pos:pos + n]
+        assert len(out) == n
+        pos += n
+        return out
+
+    family = int.from_bytes(take(2), "big")
+    fields: list[bytes] = []
+    while pos < len(raw):
+        n = int.from_bytes(take(2), "big")
+        fields.append(take(n))
+    assert family == 256  # FamilyLocal (the numbering the image's libXau uses)
+    assert fields[0] == socket.gethostname().encode()
+    assert fields[1] == b"3"  # slot3's display number
+    assert fields[2] == b"MIT-MAGIC-COOKIE-1"  # no trailing NUL
+    assert len(fields[3]) == 16  # the cookie
+
+    assert os.stat(p.xauth).st_mode & 0o777 == 0o600
+    assert chowns == [(f"{p.xauth}.tmp", 9003, 9003)]
+    assert not os.path.exists(f"{p.xauth}.tmp")
+
+    # a cold start rotates the cookie: nothing live holds the old one
+    first = open(p.xauth, "rb").read()
+    browser_mod._write_xauth(p)
+    assert open(p.xauth, "rb").read() != first
+
+    # the record the app wrote is the record the real xauth reads back
+    if which_shutil.which("xauth") is not None:
+        import subprocess
+
+        out = subprocess.run(
+            ["xauth", "-f", p.xauth, "list"], capture_output=True, text=True,
+        ).stdout
+        assert "MIT-MAGIC-COOKIE-1" in out and p.display_arg.strip(":") in out
+
+
+def test_a_stale_xauth_tmp_from_a_hard_kill_cannot_wedge_cold_starts(state, monkeypatch):
+    """A hard kill between tmp creation and replace leaves `xauth.tmp` behind:
+    nothing but the app ever writes that name, so the next cold start clears
+    it and writes a fresh cookie — without the clear, one SIGKILL would block
+    the slot's browser forever (and with an unhelpful 500)."""
+    monkeypatch.setattr(os, "chown", lambda path, uid, gid: None)
+    p = plan(session_id="s", slot=_slot("slot3", 9003), state=state, ports=PORTS)
+    os.makedirs(p.area, exist_ok=True)
+
+    tmp = f"{p.xauth}.tmp"
+    with open(tmp, "wb") as f:
+        f.write(b"half of a dead attempt")
+
+    browser_mod._write_xauth(p)
+
+    assert not os.path.exists(tmp)
+    assert os.stat(p.xauth).st_mode & 0o777 == 0o600
+    assert b"half of a dead attempt" not in open(p.xauth, "rb").read()
+
+
+def test_clone_without_a_golden_says_so(state, monkeypatch):
+    monkeypatch.setattr(os, "chown", lambda *a, **k: None)
+    monkeypatch.setattr(os, "chmod", lambda *a, **k: None)
+    p = plan(session_id="s", slot=_slot("slot1"), state=state, ports=PORTS)
+    note = ensure_area(p)
+    assert note and state.browser_golden in note
+
+
+def test_an_empty_golden_is_no_seed(state, monkeypatch):
+    """A golden directory that holds nothing is not a seed: copying it would
+    report a seed that never existed and leave the slot starting empty with no
+    hint that the seed is what is missing."""
+    (Path(state.browser_golden)).mkdir(parents=True)
+    monkeypatch.setattr(os, "chown", lambda *a, **k: None)
+    monkeypatch.setattr(os, "chmod", lambda *a, **k: None)
+    p = plan(session_id="s", slot=_slot("slot1"), state=state, ports=PORTS)
+    note = ensure_area(p)
+    assert note and "no seed profile" in note
+    assert os.path.isdir(p.profile)
+
+
+def test_no_browser_user_means_no_golden_area_at_all(state, monkeypatch):
+    """A host with no unprivileged owner for the seed (a dev checkout) gets NO
+    golden directory: a root-owned seed would fail the doctor the moment the
+    user exists, and there is nothing to seed anyway."""
+    import pwd
+
+    def missing(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr(pwd, "getpwnam", missing)
+    note = ensure_golden(state)
+    assert note and GOLDEN_USER in note
+    assert not os.path.exists(state.browser_golden)
+
+
+def test_the_stack_match_is_uid_program_and_argv(state, monkeypatch):
+    """The kill that stops an adopted browser reaches this slot's browser stack
+    and nothing else: same uid is not enough (that is the session's own pi), the
+    program must be one of the three stack binaries (a slot-uid shell that merely
+    names the profile in its argv is the agent's own tooling, and it is not to
+    be killed for reading the slot's browser), and the markers are this slot's
+    own paths, so another slot's chromium is not it either."""
+    p = plan(session_id="s1", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    rows = {
+        "10": (9001, ["/usr/bin/chromium", f"--user-data-dir={p.profile}"]),
+        "11": (9001, ["/usr/bin/chromium", "--type=renderer", f"--user-data-dir={p.profile}"]),
+        "12": (9001, ["/usr/bin/Xvfb", ":1", "-auth", p.xauth]),
+        "13": (9001, ["/usr/bin/x11vnc", "-display", ":1", "-auth", p.xauth, "-rfbport", "5901"]),
+        "14": (9001, ["/usr/bin/python3", "/usr/bin/pi", "--session-dir", "/srv/sessions/s1"]),
+        "15": (9002, ["/usr/bin/chromium", f"--user-data-dir={p.profile.replace('slot1', 'slot2')}"]),
+        # the agent's own tooling: slot uid, the profile named in argv, not the stack
+        "16": (9001, ["/bin/bash", "-c", f"grep -r HANDOFF {p.profile}"]),
+        "17": (9001, ["/usr/bin/grep", "-l", "xauth", p.xauth]),
+    }
+    monkeypatch.setattr(os.path, "isdir", lambda path: path == "/proc")
+    monkeypatch.setattr(os, "listdir", lambda path: list(rows) + ["self"])
+    monkeypatch.setattr("app.iso.browser._uid_of", lambda pid: rows[str(pid)][0])
+    monkeypatch.setattr("app.iso.browser._cmdline_args", lambda pid: list(rows[str(pid)][1]))
+    assert _browser_stack(p) == [10, 11, 12, 13]
+
+
+async def test_stop_reaches_a_browser_this_process_never_started(state, monkeypatch):
+    """An app restart empties the children list while the browser — whose
+    profile is durable, so it is worth re-raising — is still up. The stack is
+    found by uid plus argv and killed the way release kills: TERM, then KILL."""
+    import signal as sig
+
+    p = plan(session_id="s1", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE", {})  # the restart emptied it
+    stack = [111, 222]
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr("app.iso.browser._browser_stack", lambda plan: list(stack))
+    monkeypatch.setattr(os, "kill", lambda pid, s: killed.append((pid, s)))
+
+    assert await stop(p, grace=0.3) == 2
+    assert killed == [
+        (111, sig.SIGTERM), (222, sig.SIGTERM),
+        (111, sig.SIGKILL), (222, sig.SIGKILL),  # still listed when grace ran out
+    ]
+
+    # nothing of this slot's running: a truthful 0, and no kill issued at all
+    killed.clear()
+    stack.clear()
+    assert await stop(p, grace=0.2) == 0
+    assert killed == []
+
+
+async def test_a_dead_x11vnc_comes_back_but_never_into_a_down_stack(state, monkeypatch):
+    """x11vnc is the one stack member whose death is recoverable in place — no
+    display, no profile, no lock, only its port — so a crash respawns it while
+    Xvfb and chromium keep running. It must NOT respawn into a stack that is
+    going down: our own stop sets the stack's stopping flag before the kill
+    lands, and a release's uid kill takes chromium with it (the CDP probe sees
+    that)."""
+    p = plan(session_id="vnc1", slot=_slot("slot2", os.getuid()), state=state,
+             ports=PORTS)
+    procs_by_name: dict[str, list] = {}
+    up = {"chrome": False}
+
+    class Proc:
+        def __init__(self):
+            self.returncode = None
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return self.returncode
+
+    async def fake_spawn(plan, argv, log_file):
+        name = Path(argv[0]).name
+        proc = Proc()
+        procs_by_name.setdefault(name, []).append(proc)
+        if name == "chromium":
+            up["chrome"] = True
+        return proc
+
+    async def fake_cdp(plan, timeout=1.0):
+        return {"Browser": "Chrome/fake"} if up["chrome"] else None
+
+    async def yes(*a, **kw):
+        return True
+
+    monkeypatch.setattr(browser_mod, "_cdp_version", fake_cdp)
+    monkeypatch.setattr(browser_mod, "_spawn", fake_spawn)
+    monkeypatch.setattr(browser_mod, "_which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(browser_mod, "_wait_x_socket", yes)
+    monkeypatch.setattr(browser_mod, "_tcp_open", yes)
+    monkeypatch.delitem(browser_mod._STATE, "vnc1", raising=False)
+    monkeypatch.delitem(browser_mod._STARTS, "slot2", raising=False)
+
+    assert (await browser_mod.ensure_started(p))["started"] is True
+    assert list(procs_by_name) == ["Xvfb", "chromium", "x11vnc"]
+
+    # a crash: the VNC dies on its own while the stack is still up — it comes
+    # back, and the replacement joins the supervised stack (a stop reaches it)
+    vnc = procs_by_name["x11vnc"][0]
+    vnc.kill()
+    deadline = asyncio.get_running_loop().time() + 5
+    while len(procs_by_name["x11vnc"]) < 2:
+        assert asyncio.get_running_loop().time() < deadline, "no respawn of a crashed VNC"
+        await asyncio.sleep(0.02)
+    assert browser_mod._STATE["vnc1"].procs[-1] is procs_by_name["x11vnc"][1]
+
+    # our own teardown is not a crash: stop sets the flag before the kill
+    # lands, so a VNC death inside it does not respawn
+    assert await browser_mod.stop(p, grace=0.2) >= 1
+    procs_by_name["x11vnc"][-1].kill()
+    await asyncio.sleep(0.2)
+    assert len(procs_by_name["x11vnc"]) == 2, \
+        "a stop is not a crash: nothing respawns into a stack that is going down"
+
+
+async def test_instant_death_streak_is_three_in_a_row(state, monkeypatch):
+    """The respawn guard counts IMMEDIATE deaths in a row, not total respawns:
+    the two-second window runs from each replacement's start to its death, and
+    a replacement that outlives it breaks the streak. A VNC that dies once a
+    day is never given up on; three fast deaths in a row still are (a wedged
+    VNC must not become a respawn loop)."""
+    p = plan(session_id="vnc-streak", slot=_slot("slot3", os.getuid()), state=state,
+             ports=PORTS)
+    vncs: list = []
+    up = {"chrome": False}
+
+    class Proc:
+        def __init__(self):
+            self.returncode = None
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return self.returncode
+
+    async def fake_spawn(plan, argv, log_file):
+        name = Path(argv[0]).name
+        proc = Proc()
+        if name == "x11vnc":
+            vncs.append(proc)
+        if name == "chromium":
+            up["chrome"] = True
+        return proc
+
+    async def fake_cdp(plan, timeout=1.0):
+        return {"Browser": "Chrome/fake"} if up["chrome"] else None
+
+    async def yes(*a, **kw):
+        return True
+
+    monkeypatch.setattr(browser_mod, "_cdp_version", fake_cdp)
+    monkeypatch.setattr(browser_mod, "_spawn", fake_spawn)
+    monkeypatch.setattr(browser_mod, "_which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(browser_mod, "_wait_x_socket", yes)
+    monkeypatch.setattr(browser_mod, "_tcp_open", yes)
+    monkeypatch.delitem(browser_mod._STATE, "vnc-streak", raising=False)
+    monkeypatch.delitem(browser_mod._STARTS, "slot3", raising=False)
+
+    async def wait_vncs(n: int):
+        deadline = asyncio.get_running_loop().time() + 5
+        while len(vncs) < n:
+            assert asyncio.get_running_loop().time() < deadline, \
+                f"expected a {n}th x11vnc (the streak bookkeeping stopped respawning)"
+            await asyncio.sleep(0.02)
+
+    try:
+        assert (await browser_mod.ensure_started(p))["started"] is True
+
+        # the original dies, and its replacement OUTLIVES the two-second window:
+        # its death breaks any streak, so the count starts over from here
+        vncs[0].kill()
+        await wait_vncs(2)
+        await asyncio.sleep(2.3)
+        vncs[1].kill()
+        # and three immediate deaths from here give up (the streak: 1, 2, 3)
+        await wait_vncs(3)
+        vncs[2].kill()
+        await wait_vncs(4)
+        vncs[3].kill()
+        await wait_vncs(5)
+        vncs[4].kill()
+        await asyncio.sleep(0.5)
+        assert len(vncs) == 5, \
+            "three instant deaths in a row must end the supervision (and no earlier: " \
+            "a replacement that ran longer resets the streak)"
+    finally:
+        await browser_mod.stop(p, grace=0.2)
+
+
+async def test_a_stack_that_outlived_its_starter_is_adopted_and_watched(state, monkeypatch):
+    """An app restart empties the bookkeeping while the browser — whose
+    profile is durable, so it is worth re-raising — stays up. The next
+    ensure_started must ADOPT it: a supervisor exists again, watching the VNC
+    port (no handles survived the restart) instead of a child's returncode, so
+    a dead x11vnc is still recoverable in place. Without the adoption, a
+    restart would leave the viewer watched by nobody: a dead x11vnc then means
+    a full stop+start cycle for the session, and for a handoff-pending browser
+    the door a human was called to goes dark."""
+    p = plan(session_id="ado1", slot=_slot("slot5", os.getuid()), state=state,
+             ports=PORTS)
+    vncs: list = []
+    vnc_port = {"open": True}
+    up = {"chrome": True}  # the stack survived the restart
+
+    class Proc:
+        def __init__(self):
+            self.returncode = None
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return self.returncode
+
+    async def fake_spawn(plan, argv, log_file):
+        proc = Proc()
+        if Path(argv[0]).name == "x11vnc":
+            vncs.append(proc)
+            vnc_port["open"] = True
+        return proc
+
+    async def fake_cdp(plan, timeout=1.0):
+        return {"Browser": "Chrome/fake"} if up["chrome"] else None
+
+    async def fake_tcp(port, timeout=1.5):
+        return vnc_port["open"]
+
+    monkeypatch.setattr(browser_mod, "_cdp_version", fake_cdp)
+    monkeypatch.setattr(browser_mod, "_spawn", fake_spawn)
+    monkeypatch.setattr(browser_mod, "_tcp_open", fake_tcp)
+    monkeypatch.setattr(browser_mod, "_which", lambda name: f"/usr/bin/{name}")
+    os.makedirs(p.area, exist_ok=True)  # the durable area: it outlived the restart too
+    monkeypatch.delitem(browser_mod._STATE, "ado1", raising=False)
+    monkeypatch.delitem(browser_mod._STARTS, "slot5", raising=False)
+
+    out = await browser_mod.ensure_started(p)
+    assert out["started"] is False and out["already"] is True
+    st = browser_mod._STATE["ado1"]
+    assert st.adopted and st.procs == [], "no handles: it is nobody's child"
+    assert st.task is not None
+
+    # the survivor's x11vnc dies (its port closes): the supervisor — port-based
+    # liveness, since it holds no child — respawns it, and the replacement
+    # joins the adopted stack as an owned child
+    vnc_port["open"] = False
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while not vncs:
+        assert loop.time() < deadline, "no respawn of the adopted stack's dead VNC"
+        await asyncio.sleep(0.02)
+    assert browser_mod._STATE["ado1"].procs[-1] is vncs[0]
+
+    # and a stop of the adopted stack cannot stop at the children it holds:
+    # the survivors the scan finds go down with it (the profile stays)
+    import signal as sig
+
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr("app.iso.browser._browser_stack", lambda plan: [999])
+    monkeypatch.setattr(os, "kill", lambda pid, s: killed.append((pid, s)))
+    assert await browser_mod.stop(p, grace=0.2) == 2  # the child, plus the scan's survivor
+    assert (999, sig.SIGTERM) in killed and (999, sig.SIGKILL) in killed
+
+
+async def test_forget_is_a_release_in_flight_and_never_a_respawn_trigger(state, monkeypatch):
+    """The release's uid kill is one-shot: it scans once and does not rescan.
+    So a replacement spawned AFTER that scan — the x11vnc dying during the
+    release while CDP still answers — would outlive the release. forget() is
+    called from release's step 1, before anything is killed, and the flag it
+    sets is what the supervisor settles every decision against: no respawn
+    into a release in flight."""
+    p = plan(session_id="rel1", slot=_slot("slot6", os.getuid()), state=state,
+             ports=PORTS)
+    vncs: list = []
+    up = {"chrome": False}
+
+    class Proc:
+        def __init__(self):
+            self.returncode = None
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return self.returncode
+
+    async def fake_spawn(plan, argv, log_file):
+        proc = Proc()
+        if Path(argv[0]).name == "x11vnc":
+            vncs.append(proc)
+        if Path(argv[0]).name == "chromium":
+            up["chrome"] = True
+        return proc
+
+    async def fake_cdp(plan, timeout=1.0):
+        return {"Browser": "Chrome/fake"} if up["chrome"] else None
+
+    async def yes(*a, **kw):
+        return True
+
+    monkeypatch.setattr(browser_mod, "_cdp_version", fake_cdp)
+    monkeypatch.setattr(browser_mod, "_spawn", fake_spawn)
+    monkeypatch.setattr(browser_mod, "_which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(browser_mod, "_wait_x_socket", yes)
+    monkeypatch.setattr(browser_mod, "_tcp_open", yes)
+    monkeypatch.delitem(browser_mod._STATE, "rel1", raising=False)
+    monkeypatch.delitem(browser_mod._STARTS, "slot6", raising=False)
+
+    assert (await browser_mod.ensure_started(p))["started"] is True
+
+    # the VNC dies on its own, and the release lands: step 1 forgets the
+    # session before the uid kill (which takes chromium with it)
+    vncs[0].kill()
+    browser_mod.forget("rel1")
+    # long past the supervisor's next decision point — if the flag failed,
+    # the CDP probe (chromium still up) would have let a replacement in
+    await asyncio.sleep(1.0)
+    assert len(vncs) == 1, "no respawn into a release in flight"
+
+
+async def test_a_stop_that_lands_mid_spawn_kills_the_losing_child(state, monkeypatch):
+    """The last window of the respawn race: the supervisor is mid-spawn when
+    the stop lands. Cancellation used to be the guard here — and a cancel
+    mid-spawn is the one way to leave a child nobody names. Now the spawn runs
+    to completion, and the post-spawn check kills the child the stop's kill
+    already missed: no orphan x11vnc holding the slot's VNC port."""
+    p = plan(session_id="race1", slot=_slot("slot7", os.getuid()), state=state,
+             ports=PORTS)
+    vncs: list = []
+    up = {"chrome": False}
+    began = asyncio.Event()
+    hold = asyncio.Event()
+
+    class Proc:
+        def __init__(self):
+            self.returncode = None
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return self.returncode
+
+    async def fake_spawn(plan, argv, log_file):
+        name = Path(argv[0]).name
+        proc = Proc()
+        if name == "x11vnc":
+            vncs.append(proc)
+            if len(vncs) > 1:  # a replacement, not the original: hold it open
+                began.set()
+                await hold.wait()  # the stop lands in the gap
+        if name == "chromium":
+            up["chrome"] = True
+        return proc
+
+    async def fake_cdp(plan, timeout=1.0):
+        return {"Browser": "Chrome/fake"} if up["chrome"] else None
+
+    async def yes(*a, **kw):
+        return True
+
+    monkeypatch.setattr(browser_mod, "_cdp_version", fake_cdp)
+    monkeypatch.setattr(browser_mod, "_spawn", fake_spawn)
+    monkeypatch.setattr(browser_mod, "_which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(browser_mod, "_wait_x_socket", yes)
+    monkeypatch.setattr(browser_mod, "_tcp_open", yes)
+    monkeypatch.setattr("app.iso.browser._browser_stack", lambda plan: [])
+    monkeypatch.delitem(browser_mod._STATE, "race1", raising=False)
+    monkeypatch.delitem(browser_mod._STARTS, "slot7", raising=False)
+
+    assert (await browser_mod.ensure_started(p))["started"] is True
+
+    vncs[0].kill()
+    await asyncio.wait_for(began.wait(), timeout=5)  # the supervisor is mid-spawn
+    # the stop lands: flag set, state popped, the living children signalled —
+    # the child being spawned is not born yet, so the stop never signals it
+    assert await browser_mod.stop(p, grace=0.2) == 2  # Xvfb + chromium
+    hold.set()  # the spawn completes now
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while vncs[1].returncode is None:
+        assert loop.time() < deadline, "the post-spawn check never ran"
+        await asyncio.sleep(0.02)
+    assert vncs[1].returncode == -9, "the losing child is killed by the supervisor"
+    await asyncio.sleep(0.1)
+    assert len(vncs) == 2, "and nothing respawns after a stop"
+
+
+def test_handoff_marker_is_owned_or_nothing(tmp_path):
+    path = str(tmp_path / "HANDOFF.md")
+    (tmp_path / "HANDOFF.md").write_text("# captcha\nsolve it at the 2FA step\n")
+    uid = os.getuid()
+    sig = handoff_marker(path, uid)
+    assert sig is not None and len(sig) == 3
+    # the read is gated exactly like the stat, and from the same open: the
+    # signature recorded and the bytes published cannot come from different files
+    got = read_handoff(path, uid)
+    assert got is not None and got[0] == sig[:2]
+    assert got[1].startswith("captcha")
+    # another uid's file is not this session's marker (the timer reads as root)
+    assert handoff_marker(path, uid + 1) is None
+    assert read_handoff(path, uid + 1) is None
+    # no slot uid resolved (dev / unknown slot): skip, never read
+    assert handoff_marker(path, None) is None
+    assert read_handoff(path, None) is None
+    assert handoff_marker(str(tmp_path / "nope.md"), uid) is None
+    assert read_handoff(str(tmp_path / "gone.md"), uid) is None
+    # a directory is not a marker
+    (tmp_path / "dir.md").mkdir()
+    assert handoff_marker(str(tmp_path / "dir.md"), uid) is None
+    # a symlink is not the file it names: the marker has to be the session's own
+    # file, and a link into someone else's tree would be read as root
+    (tmp_path / "sym.md").symlink_to(tmp_path / "HANDOFF.md")
+    assert handoff_marker(str(tmp_path / "sym.md"), uid) is None
+    assert read_handoff(str(tmp_path / "sym.md"), uid) is None
+    # a hardlink is not ownership: the same inode behind a second name
+    (tmp_path / "link.md").hardlink_to(tmp_path / "HANDOFF.md")
+    assert handoff_marker(str(tmp_path / "link.md"), uid) is None
+    assert read_handoff(path, uid) is None, "the gate is on the read too"
+
+
+def test_handoff_note_is_one_capped_line(tmp_path):
+    uid = os.getuid()
+    p = tmp_path / "HANDOFF.md"
+
+    def note(text: str) -> str:
+        p.write_text(text)
+        got = read_handoff(str(p), uid)
+        assert got is not None, "the test's own file is owned by the test's uid"
+        return got[1]
+
+    assert note("\n\n# take over please\n" + "y" * 500 + "\nsecond line\n") == "take over please"
+    assert note("x" * 600) == "x" * 200
+    assert note("\n   \n")  # never empty: a marker with no words still summons
+
+
+async def test_a_stale_x_socket_is_not_an_x_server(tmp_path, monkeypatch):
+    """The release path escalates to SIGKILL, and a killed Xvfb leaves
+    ``/tmp/.X11-unix/X9`` standing. Existence is then a lie: chromium started
+    against a socket nobody is listening on exits, and the human is told
+    "chromium exited". So the wait asks whether anything answers."""
+    monkeypatch.setattr(browser_mod, "X11_SOCKET_DIR", str(tmp_path))
+    plan = SimpleNamespace(display=9)
+    sock = _x_socket(plan)
+    open(sock, "w").close()  # the stale socket file a dead Xvfb leaves behind
+    assert not _x_listening(sock)
+    assert not await browser_mod._wait_x_socket(plan, timeout=0.3), (
+        "the start must not proceed against a socket nothing answers on")
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    os.unlink(sock)  # what Xvfb itself does with a socket it cannot connect to
+    srv.bind(sock)
+    srv.listen(1)
+    try:
+        assert _x_listening(sock)
+        assert await browser_mod._wait_x_socket(plan, timeout=0.5)
+    finally:
+        srv.close()
+
+
+async def test_two_callers_start_one_browser(state, monkeypatch):
+    """An idempotent start is one that cannot be raced. "Is it up?" is a port
+    probe and a start takes seconds, so without a lock two callers both see a
+    dead port and both spawn: a second Xvfb on a live display, a second
+    chromium refused by the profile's SingletonLock, and a supervision list
+    pointing at the stack that is on its way out."""
+    p = plan(session_id="dual", slot=_slot("slot3", os.getuid()), state=state,
+             ports=PORTS)
+    spawned: list[str] = []
+    up = {"chrome": False}
+
+    async def fake_cdp(plan, timeout=1.0):
+        return {"Browser": "Chrome/fake"} if up["chrome"] else None
+
+    class Proc:
+        def __init__(self):
+            self.returncode = None
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return self.returncode
+
+    async def fake_spawn(plan, argv, log_file):
+        name = Path(argv[0]).name
+        spawned.append(name)
+        if name == "chromium":
+            up["chrome"] = True  # answers on its port as soon as it is up
+        return Proc()
+
+    async def yes(*a, **kw):
+        return True
+
+    monkeypatch.setattr(browser_mod, "_cdp_version", fake_cdp)
+    monkeypatch.setattr(browser_mod, "_spawn", fake_spawn)
+    monkeypatch.setattr(browser_mod, "_which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(browser_mod, "_wait_x_socket", yes)
+    monkeypatch.setattr(browser_mod, "_tcp_open", yes)
+    monkeypatch.delitem(browser_mod._STATE, "dual", raising=False)
+    monkeypatch.delitem(browser_mod._STARTS, "slot3", raising=False)
+
+    first, second = await asyncio.gather(
+        browser_mod.ensure_started(p), browser_mod.ensure_started(p)
+    )
+    assert spawned.count("chromium") == 1, f"two browsers on one slot: {spawned}"
+    assert spawned.count("Xvfb") == 1, "a second Xvfb would answer 'already active'"
+    assert first["started"] is True
+    assert second["started"] is False and second["already"] is True, (
+        "the waiter must find the browser, not stack on it")
+
+
+# ---- registry: a browser is create-time, the handoff note is transient ---- #
+
+def test_registry_browser_flag_is_create_time(tmp_path):
+    reg = Registry(tmp_path / "r.db")
+    reg.upsert_session("aaaa1111", slot="slot1", state=ALLOCATED, browser=True)
+    row = reg.get("aaaa1111")
+    assert row.browser is True and row.browser_handoff is None
+
+    reg.set_browser_handoff("aaaa1111", "login expired on the ATS")
+    assert reg.get("aaaa1111").browser_handoff == "login expired on the ATS"
+    reg.set_browser_handoff("aaaa1111", None)
+    assert reg.get("aaaa1111").browser_handoff is None
+
+    # a respawn (the upsert's update branch) cannot add or remove a browser
+    reg.upsert_session("aaaa1111", slot="slot1", state=ALLOCATED)
+    assert reg.get("aaaa1111").browser is True
+    # and a session created without one never grows it
+    reg.upsert_session("bbbb2222", slot="slot2", state=ALLOCATED)
+    assert reg.get("bbbb2222").browser is False
+
+
+def test_registry_grows_the_browser_columns(tmp_path):
+    """A pre-browser state volume: ALTER TABLE adds both columns and the
+    backfill says no session ever had one (the flag is create-time)."""
+    path = tmp_path / "old.db"
+    db = sqlite3.connect(path)
+    db.execute(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, display_name TEXT NOT NULL,"
+        " slot TEXT NOT NULL, state TEXT NOT NULL, stable INTEGER NOT NULL DEFAULT 0,"
+        " interrupted INTEGER NOT NULL DEFAULT 0, session_file TEXT,"
+        " config_version TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,"
+        " last_activity REAL NOT NULL, update_waiting INTEGER NOT NULL DEFAULT 0,"
+        " loaded_extensions TEXT NOT NULL DEFAULT '[]', new_extensions TEXT NOT NULL"
+        " DEFAULT '[]', strict INTEGER NOT NULL DEFAULT 0)"
+    )
+    db.execute(
+        "INSERT INTO sessions VALUES ('old1','x','slot1','live',0,0,NULL,'v1',1,1,1,0,'[]','[]',0)"
+    )
+    db.commit()
+    db.close()
+
+    reg = Registry(path)
+    row = reg.get("old1")
+    assert row.browser is False and row.browser_handoff is None
+
+
+def test_absent_status_answers_200_for_a_session_with_no_browser():
+    st = absent_status("s1", "slot1", "this session has no browser", wanted=False)
+    assert st["wanted"] is False and st["up"] is False
+    assert st["problems"] == ["this session has no browser"]
+    # the UI reads these unconditionally
+    assert st["profile"]["exists"] is False and st["golden"]["exists"] is False
+
+
+async def test_wipe_is_the_only_deletion_and_waits_for_the_browser(state, monkeypatch):
+    """A durable profile needs exactly one way out, and it must not pull the
+    floor out from under a chromium that is still writing: the endpoint goes
+    quiet first, or the wipe refuses."""
+    p = plan(session_id="s1", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    (Path(p.area) / "profile" / "Default").mkdir(parents=True)
+    (Path(p.area) / "profile" / "Default" / "Cookies").write_text("slot logins")
+    (Path(p.area) / "browser.log").write_text("chromium said hi")
+
+    async def answering(plan, timeout=1.0):
+        return {"Browser": "Chrome/fake"}
+
+    monkeypatch.setattr("app.iso.browser._cdp_version", answering)
+    with pytest.raises(BrowserError, match="stop the browser"):
+        await wipe_area(p)
+    assert Path(p.area).is_dir(), "a live browser's profile stays put"
+
+    async def quiet(plan, timeout=1.0):
+        return None
+
+    monkeypatch.setattr("app.iso.browser._cdp_version", quiet)
+    out = await wipe_area(p)
+    assert out["wiped"] is True and out["files"] == 2
+    assert not Path(p.area).exists()
+    assert (await wipe_area(p))["wiped"] is False  # nothing left: not an error
+
+
+
+async def test_the_seed_is_measured_by_what_it_holds(state, monkeypatch):
+    """`ensure_golden` creates the golden directory on any guest that has the
+    `browser` user, so "the seed exists" is true everywhere and tells a human
+    nothing. What the panel shows, and what `ensure_area` copies on, is whether
+    it holds anything."""
+    p = plan(session_id="sh1", slot=_slot("slot4", os.getuid()), state=state,
+             ports=PORTS)
+
+    async def down(plan, timeout=1.0):
+        return None
+
+    async def closed(port, timeout=1.5):
+        return False
+
+    monkeypatch.setattr(browser_mod, "_cdp_version", down)
+    monkeypatch.setattr(browser_mod, "_tcp_open", closed)
+    monkeypatch.setattr(browser_mod, "_browser_stack", lambda plan: [])
+
+    os.makedirs(state.browser_golden, exist_ok=True)  # what ensure_golden does on a guest
+    os.chmod(state.browser_golden, 0o700)
+    st = await browser_mod.status(p, wanted=True)
+    assert st["golden"]["exists"] is True and st["golden"]["entries"] == 0
+    assert not [q for q in st["problems"] if "golden" in q], "an empty seed is empty, not wrong"
+
+    (Path(state.browser_golden) / "Cookies").write_text("x")
+    (Path(state.browser_golden) / "Local State").write_text("{}")
+    again = await browser_mod.status(p, wanted=True)
+    assert again["golden"]["entries"] == 2, "a seed that holds files is a seed"
+
+
+async def test_the_profile_footprint_is_walked_once_per_window(state, monkeypatch):
+    """The profile's files/bytes meter is O(profile) — a warm Chrome profile is
+    tens of thousands of files — so a run of status calls pays the walk once
+    and reads the rest from the cache. A missing profile is NEVER cached: a
+    slot that seeds its profile between two calls must show it on the second,
+    not sit out the window as an empty one."""
+    p = plan(session_id="s1", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+
+    async def down(plan, timeout=1.0):
+        return None
+
+    async def closed(port, timeout=1.5):
+        return False
+
+    monkeypatch.setattr(browser_mod, "_cdp_version", down)
+    monkeypatch.setattr(browser_mod, "_tcp_open", closed)
+    monkeypatch.setattr(browser_mod, "_browser_stack", lambda p: [])
+    monkeypatch.setattr(browser_mod, "_footprint_cache", {})  # a cold cache
+
+    walks: list[str] = []
+    real = browser_mod._tree_footprint
+
+    def counting(root: str) -> tuple[int, int]:
+        walks.append(root)
+        return real(root)
+
+    monkeypatch.setattr(browser_mod, "_tree_footprint", counting)
+
+    # a missing profile: every call walks (there is nothing to cache)
+    st = await browser_mod.status(p, wanted=True)
+    assert st["profile"]["exists"] is False and len(walks) == 1
+    await browser_mod.status(p, wanted=True)
+    assert len(walks) == 2, "a missing profile must not sit out the window as empty"
+
+    # a real profile: the first call walks, the next one within the window does not
+    (Path(p.profile) / "Default").mkdir(parents=True)
+    (Path(p.profile) / "Default" / "Cookies").write_text("x" * 100)
+    walks.clear()
+    st = await browser_mod.status(p, wanted=True)
+    assert st["profile"]["files"] == 1 and st["profile"]["bytes"] == 100
+    assert len(walks) == 1
+    await browser_mod.status(p, wanted=True)
+    assert len(walks) == 1, "within the window the meter is read from the cache"
+
+    # an explicit wipe recomputes exactly (it is the deletion's report, not the meter)
+    out = await browser_mod.wipe_area(p)
+    assert out["wiped"] is True and out["files"] == 1
+    # and the cache does not hand a wiped profile back as if it stood
+    monkeypatch.setattr(browser_mod, "_footprint_cache", {})
+    st = await browser_mod.status(p, wanted=True)
+    assert st["profile"]["exists"] is False

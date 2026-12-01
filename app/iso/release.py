@@ -4,7 +4,9 @@ Every release trigger (UI close, GC timer, slot pressure, disk pressure)
 goes through this one function. Steps, in order:
 
 1. Mark ``draining`` in the registry BEFORE side effects (a crash
-   mid-release must not hand out an unswept slot).
+   mid-release must not hand out an unswept slot); the browser pool gets the
+   same signal — its x11vnc supervisor must not respawn into a release in
+   flight (step 3's uid kill is one-shot and does not rescan).
 2. Kill the subprocess (the ladder) if alive. Pressure/GC never releases
    a session with a live run (the caller skips and reports).
 3. Kill strays by uid (crash-orphans).
@@ -15,6 +17,10 @@ goes through this one function. Steps, in order:
    blob inode (a keep links the app's copy of the bytes, never the
    session's file), which a sweep walking by slot uid cannot see, and the
    area is root-owned, so a slot could not have put anything else there.
+   ``browser/<slot>`` is excluded because it is durable: a real Chrome
+   profile that keeps its logins between sessions, so a slot logged into
+   once stays warm. Step 3 already killed the uid's browser; a human wipe
+   is the only path that deletes a profile.
 6. Delete inbox/<s>/, outbox/<s>/, staging/<s>/, scratch/<s>/,
    sessions/<s>/ wholesale, by path. A released session's in-flight staged
    uploads have no API left to resume them — waiting for their TTL would
@@ -47,6 +53,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from app.iso import browser as browser_pool
 from app.iso import configswap
 from app.iso import mounts as M
 from app.iso.layout import StatePaths
@@ -162,6 +169,11 @@ async def release_session(
     # 1: draining BEFORE side effects
     pool.mark_cleaning(session_id)
     hooks.mark_draining(session_id, reason)
+    # the session's browser, if any, is a corpse from this moment: step 3's
+    # uid kill reaps it, and the flag keeps its x11vnc supervisor from
+    # respawning into the release — a spawn that landed after step 3's scan
+    # would otherwise outlive the release
+    browser_pool.forget(session_id)
 
     # 2: kill the subprocess (ladder) if alive
     if driver is not None:
@@ -199,7 +211,8 @@ async def release_session(
     # 5: sweep by owner (home contents, /tmp, everything outside the
     # areas below; the home dir itself is kept — the passwd entry). keep/
     # is excluded: its contents are the store's root-owned blob inodes,
-    # which a sweep walking by slot uid cannot see anyway.
+    # which a sweep walking by slot uid cannot see anyway. The slot's
+    # browser area is excluded too — a durable profile; see the docstring.
     excludes = (
         state.inbox_for(session_id),
         state.outbox_for(session_id),
@@ -207,6 +220,7 @@ async def release_session(
         state.scratch_for(session_id),
         state.sessions_for(session_id),
         state.keep,
+        state.browser_for(slot.name),
     )
     sweep = await asyncio.to_thread(sweep_by_owner, slot.uid, excludes, keep_dir=slot.home_path)
     outcome.swept = sweep.deleted

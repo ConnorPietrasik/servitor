@@ -122,10 +122,10 @@ export default function Sessions() {
     };
   }, [load, refetchSoon]);
 
-  async function create(strict: boolean) {
+  async function create(strict: boolean, browser = false) {
     setCreating(true);
     try {
-      const r = await api.createSession(undefined, strict);
+      const r = await api.createSession(undefined, strict, browser);
       nav(`/s/${r.session_id}`);
     } catch (e) {
       setErr(String(e));
@@ -190,6 +190,14 @@ export default function Sessions() {
           >
             🔒 strict
           </button>
+          <button
+            className="btn ghost"
+            onClick={() => create(false, true)}
+            disabled={creating}
+            title="its own browser: a real chromium on this slot, with its own profile you can log into and take over"
+          >
+            🌐 browser
+          </button>
           <button className="btn primary" onClick={() => create(false)} disabled={creating}>
             + New session
           </button>
@@ -221,6 +229,18 @@ export default function Sessions() {
                     </span>
                   )}
                   {s.stable && <span className="chip stable" title="stable pin">📌</span>}
+                  {s.browser && (
+                    <span
+                      className={`chip browser ${s.browser_handoff ? "handoff" : ""}`}
+                      title={
+                        s.browser_handoff
+                          ? `the agent needs a human in the browser: ${s.browser_handoff}`
+                          : "this session has its own browser"
+                      }
+                    >
+                      🌐{s.browser_handoff ? " ⚠" : ""}
+                    </span>
+                  )}
                 </div>
                 <div className="card-meters">
                   <span title="slot">slot {s.slot}</span>

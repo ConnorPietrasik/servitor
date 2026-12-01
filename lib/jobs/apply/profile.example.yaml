@@ -1,0 +1,160 @@
+# Shape of profile.yaml — the one file every resume and every application form
+# is answered from. Copy this to `profile.yaml` (git-ignored, like answers.md and
+# log.md) and replace every value. `build.mjs` reads identity/work/projects/
+# education/awards/languages/always_skills/optional_skills; the rest is what the
+# job-apply skill answers form questions and cover letters with.
+#
+# The rules that make targeting work:
+#   - Everything the resume can print lives here, once, with an `id`. A per-job
+#     file in resume/jobs/ selects ids; it never carries text.
+#   - Facts only. No adjectives you would not say out loud, no numbers you cannot
+#     defend in an interview.
+#   - `always: true` on a bullet puts it on EVERY resume; a per-job file that
+#     omits one is a build error, not a choice.
+
+identity:
+  full_name: Ada Exampleton
+  email: ada.exampleton@example.com
+  phone: "216-555-0142"          # dashed; build.mjs prints xxx-xxx-xxxx when the
+                                 # profile holds ten digits, and as written otherwise
+  phone_type: mobile
+  location: Example City, CA
+  address_line1: 1 Example Way, Example City, CA 90210
+  linkedin: linkedin.com/in/exampleton   # no protocol; some boards reject one
+  github: github.com/exampleton
+  resume_pdf: resume.pdf          # the filename an ATS sees, if it asks
+
+# One entry per employer. `id` is what job files select — keep it short and stable.
+work:
+  - id: acme
+    company: Acme Robotics
+    title: Software Engineer II
+    location: Remote
+    start: 2024-06
+    end: Present
+    bullets:
+      - id: acme-firmware
+        text: Shipped the firmware update path for 4,000 deployed units, cutting
+          failed-update recovery from 20 minutes to under 2.
+      - id: acme-ci
+        text: Replaced the manual release checklist with a CI pipeline that runs
+          the hardware-in-the-loop suite on every merge.
+        always: true              # appears on every resume; job files must select it
+  - id: badge
+    company: Badge Logistics
+    title: Software Engineering Intern
+    location: San Jose, CA
+    start: 2023-06
+    end: 2023-09
+    bullets:
+      - id: badge-routing
+        text: Built the driver-facing route ETA service used by 3 dispatch regions;
+          p95 response time 410 ms.
+
+# Projects carry more structure than jobs: a stack, a one-liner for the tight
+# variant, and details for the long one.
+projects:
+  - id: tinydb
+    name: tinydb
+    subtitle: an embeddable columnar store
+    link: github.com/exampleton/tinydb
+    stack: [C, Python]
+    one_liner: Columnar store in 4k lines of C, no dependencies.
+    details: >-
+      Column-oriented storage engine with vectorized scans; benchmarks 6x over
+      row-scan SQLite on the TPC-H subset in the README. Written to learn where
+      query planners actually spend time.
+    bullets:
+      - id: tinydb-scan
+        text: Vectorized scan beats SQLite row-scan 6x on the bundled TPC-H subset.
+
+education:
+  - id: examplestate-bs
+    school: Example State University
+    location: Example City, CA
+    degree: B.S. Computer Science
+    dates: 2021-08 - 2024-05
+    gpa: "3.7"
+    note: TA for Operating Systems (two semesters).
+    coursework:                   # a job file that selects this entry MUST give a
+      - { id: os, text: Operating Systems }              # list here ([] means no line)
+      - { id: db, text: Database Systems }
+      - { id: net, text: Computer Networks }
+  - id: community-aa
+    school: Community College of Example
+    location: Example City, CA
+    dates: 2018-09 - 2021-05
+    # A `degrees` map = one entry, several degrees, one main degree per resume.
+    # The job file picks the main one with `degree: <id>` (or `degree:
+    # {<edu id>: <degree id>}` when more than one entry has a map); the rest
+    # render in the awards block via a `degree_pool` marker, so a degree appears
+    # exactly once per resume.
+    degrees:
+      network-programming: A.S. Network Programming
+      general: A.S. General Studies
+    default_degree: network-programming
+
+# Not printed by build.mjs — a pool for the agent to answer "list your
+# certifications / other education" style questions from.
+additional_credentials:
+  - AWS Certified Solutions Architect - Associate (2025)
+
+certifications:                   # rendered as its own section
+  - name: AWS Certified Solutions Architect - Associate
+    year: 2025
+    credential_id: ACC-12345
+    expires: 2028
+
+awards:                           # label becomes "From <label>:"
+  - label: Example State University
+    items:
+      - text: Dean's List, 4 semesters
+        bold: false
+      - text: Outstanding TA, Operating Systems   # a bare string is accepted too
+  - label: Community College of Example
+    items:
+      - degree_pool: community-aa # the degrees this entry did NOT print with
+        # renders as one item per unchosen degree, in degrees-map order
+
+languages:                        # the "Skills / Languages" line; job files may
+  preferred: [English]            # reorder or trim, but only among these names
+  knowledgeable: [Spanish]
+
+# Two pools: `always_skills` must appear on every resume, `optional_skills` is
+# the pool a job file draws from. A job file's `skills:` line must contain every
+# always_skill and nothing outside the two pools.
+always_skills: [C, Python, Linux, Git]
+optional_skills: [Go, Rust, Docker, PostgreSQL, TCP/IP, Wireshark]
+
+# Answers to the questions every application asks. The agent fills these verbatim
+# and flags nothing it did not find here — an absent answer becomes a question
+# for you, not a guess.
+form_defaults:
+  notice_period: 2 weeks
+  work_authorization: "Yes — I am authorized to work in the United States without sponsorship"
+  currently_employed: "Yes"
+  references: "Available on request"
+  preferred_start: 1 month
+  preferred_start_sentence: I can start about a month after an offer.
+  work_location: Example City, CA (or remote)
+  willing_to_relocate: "Yes for the right role"
+  linux_experience: Daily since 2018 — development, debugging and system administration.
+  salary:
+    posted_range_text: "I'd be comfortable anywhere in the posted range ($RANGE)."
+    posted_range_number: "60"     # percent-ish anchor only if the form forces a number
+    no_range: "I'd like to learn more about the role before discussing numbers."
+
+# Standing instructions for the agent, read every application. Keep them short
+# and operational — this is where you write the things it got wrong once.
+agent_notes:
+  - Never state a remote-work preference I have not written here.
+  - If a form wants a number I have not given, leave it blank and list it under gaps.
+
+cover_letter:
+  length: 250-350 words
+  tone: direct, no flattery, no "thrilled"
+  opening: Start from the thing in the posting that matches something I have shipped.
+  always_mention: the firmware update path and the columnar store
+  forbidden:
+    - "References to my citizenship, age or health"
+    - "Any claim about teams I did not lead"

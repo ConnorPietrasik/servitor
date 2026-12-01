@@ -37,7 +37,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from app.env import deployment_env, optional_env
+from app.env import ConfigError, deployment_env, deployment_ints, optional_env
 from app.iso import mounts as M
 from app.iso.layout import (
     CONTEXT_FILE_NAMES,
@@ -48,7 +48,7 @@ from app.iso.layout import (
     StatePaths,
     state_paths,
 )
-from app.registry import LIVE
+from app.registry import ALLOCATED, LIVE
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -498,6 +498,308 @@ def check_firewall_rules(rep: Report) -> None:
             rep.add("firewall.port", PASS, f"port {port} admitted from {edge} only, policy drop")
         else:
             rep.add("firewall.port", FAIL, f"ruleset lacks port {port}/{edge}/policy-drop")
+
+
+def _proc_cmdlines() -> list[tuple[int, list[str]]]:
+    """(pid, argv) of every running process (a /proc scan, like the sweep's
+    kills). A separate function so a test can stand in for /proc."""
+    out: list[tuple[int, list[str]]] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return out
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        args = [a for a in raw.decode("utf-8", "replace").split("\0") if a]
+        if args:
+            out.append((int(entry), args))
+    return out
+
+
+def _session_process_pid(session_id: str, session_file: str | None) -> int | None:
+    """The pid of this session's pi process, or None (not running).
+
+    The launch line carries the session (app/rpc/launch.py): ``--session-id``
+    on the first spawn, ``--session <file>`` on every respawn. A browser row
+    whose process is NOT running is not "the browser died": it is the settled
+    state the idle kill leaves — the browser went down with the process, and
+    the next pickup raises both. That is quiet, not a failure.
+    """
+    want_file = session_file or ""
+    for pid, args in _proc_cmdlines():
+        if os.path.basename(args[0]) != "node":
+            continue
+        for i, a in enumerate(args):
+            if a == "--session-id" and i + 1 < len(args) and args[i + 1] == session_id:
+                return pid
+            if want_file and a == want_file and i > 0 and args[i - 1] == "--session":
+                return pid
+    return None
+
+
+def _process_age(pid: int) -> float | None:
+    """How long the process has been up, in seconds (None: unreadable).
+
+    The browser raise is a background task off the process's own spawn, so
+    the start grace measures the PROCESS's age — never last_activity, which
+    every prompt bumps: a raise that failed on a busy session is a failure
+    the doctor must say, no matter how fresh the session's activity is.
+    """
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            raw = f.read().decode("utf-8", "replace")
+        # comm (field 2) may carry spaces or parens: count from after it —
+        # starttime is field 22, index 19 of the fields after the state
+        starttime = int(raw.rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat") as f:
+            btime = next(float(l.split()[1]) for l in f if l.startswith("btime "))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    return time.time() - (btime + starttime / os.sysconf("SC_CLK_TCK"))
+
+
+#: A process that (re)started within this window may still be bringing its
+#: browser up: the raise is a background task, and a first profile start takes
+#: up to ~20 s. Past it, a dead CDP port is a raise failure the session has
+#: already noticed.
+BROWSER_START_GRACE_SEC = 120.0
+
+
+def check_browser_pool(rep: Report, args: argparse.Namespace, registry) -> None:
+    """The browser pool, certified only as far as it is used. A guest never
+    asked for a browser is not broken for lacking chromium — but the moment a
+    live row owns one, the whole chain must be there: binaries, the seed's
+    ownership, the slot's durable profile, its endpoints answering, the
+    firewall pinning those endpoints to its uid. Red exactly when a session
+    would notice: a settled, idle session (process reaped, browser down with
+    it) is not red — the next pickup raises both.
+    """
+    from app.iso.browser import (CLONE_EXCLUDE, GOLDEN_USER, LOOPBACK,
+                                 BrowserPorts, plan, slot_index)
+    from app.iso.spawn import slot_identity
+    import pwd
+
+    state = state_paths(args.state)
+    rows = [r for r in (registry.list_sessions(include_released=False) if registry else [])
+            if getattr(r, "browser", False)]
+    wanted = [r for r in rows if r.state in (ALLOCATED, LIVE)]
+    pkg = Path("/opt/playwright-cli/node_modules/@playwright/cli/package.json")
+    in_use = bool(rows) or pkg.is_file()
+
+    missing = [b for b in ("chromium", "Xvfb", "x11vnc") if shutil.which(b) is None]
+    if missing:
+        rep.add("browser.binaries", FAIL if in_use else SKIP,
+                f"not installed: {', '.join(missing)}"
+                + ("" if in_use else " — browser pool unused (an image predating it)"))
+    else:
+        rep.add("browser.binaries", PASS, "chromium, Xvfb, x11vnc")
+
+    env_cli = optional_env("SERVITOR_PLAYWRIGHT_CLI_VERSION") or ""
+    stamp = registry.get_version("playwright_cli") if registry else None
+    ver = None
+    if pkg.is_file():
+        try:
+            ver = json.loads(pkg.read_text()).get("version")
+        except (OSError, ValueError):
+            ver = None
+    if ver is None:
+        rep.add("browser.cli", FAIL if rows else SKIP,
+                "no installed @playwright/cli (make sync installs it)"
+                + ("" if rows else " — browser pool unused"))
+    # the stamp is a registry fact: with no registry (a dev run) it cannot be
+    # checked, and "cannot check" is not a mismatch
+    elif registry is not None and stamp != ver:
+        rep.add("browser.cli", FAIL, f"registry stamp {stamp!r} != installed {ver}")
+    elif env_cli and env_cli != ver:
+        rep.add("browser.cli", FAIL, f"installed {ver} != .env selection {env_cli}")
+    else:
+        rep.add("browser.cli", PASS, f"installed @playwright/cli {ver} (on PATH)"
+                + (f" == .env {env_cli}" if env_cli else "")
+                + ("" if registry is not None else " — stamp unchecked (no registry)"))
+
+    golden = Path(state.browser_golden)
+    if not golden.is_dir():
+        rep.add("browser.golden", SKIP,
+                f"{golden} absent: an optional seed only — every slot keeps its "
+                "own durable profile, so a slot logged in through the viewer "
+                "stays warm whether or not a seed exists")
+    else:
+        st = golden.stat()
+        mode, owner = st.st_mode & 0o777, st.st_uid
+        try:
+            owner_name = pwd.getpwuid(owner).pw_name
+        except KeyError:
+            owner_name = str(owner)
+        try:
+            want_uid: int | None = pwd.getpwnam(GOLDEN_USER).pw_uid
+        except KeyError:
+            want_uid = None
+        if want_uid is None and (mode != 0o700 or owner != 0):
+            # a host with no unprivileged owner for the seed: the ownership rule
+            # is unenforceable here (the image that creates the user is the fix).
+            # A guest always has the user, so a guest never lands here.
+            rep.add("browser.golden", WARN,
+                    f"{golden} is {oct(mode)} owned by {owner_name} and this host has "
+                    f"no {GOLDEN_USER!r} user — a dev box only: no agent may read "
+                    "the template (chown it once the user exists)")
+        elif mode != 0o700:
+            rep.add("browser.golden", FAIL,
+                    f"{golden} mode {oct(mode)}, must be 0700 — it holds live logins")
+        elif want_uid is not None and owner != want_uid:
+            rep.add("browser.golden", FAIL,
+                    f"{golden} is owned by {owner_name}, must be {GOLDEN_USER!r} "
+                    "(no agent uid may read the template)")
+        else:
+            rep.add("browser.golden", PASS, f"{golden} {oct(mode)} {owner_name}")
+
+    try:
+        ints = deployment_ints()
+    except (ConfigError, ValueError) as exc:
+        rep.add("browser.ports", FAIL, f"bad port base: {exc}")
+        return
+    # the same validated pair the app builds (one parser): a base that
+    # overflows the 16-bit range is refused here exactly as the app refuses it
+    ports = BrowserPorts(
+        cdp_base=ints["SERVITOR_BROWSER_CDP_PORT_BASE"],
+        vnc_base=ints["SERVITOR_BROWSER_VNC_PORT_BASE"],
+    )
+
+    def answering(port: int) -> bool:
+        try:
+            with socket.create_connection((LOOPBACK, port), timeout=0.5):
+                return True
+        except OSError:
+            return False
+
+    for row in wanted:
+        try:
+            p = plan(session_id=row.id, slot=slot_identity(row.slot), state=state, ports=ports)
+        except Exception as exc:
+            rep.add(f"browser.{row.slot}", FAIL, str(exc))
+            continue
+        cdp_up = answering(p.cdp_port)
+        if not cdp_up:
+            pid = _session_process_pid(row.id, row.session_file)
+            if pid is None:
+                # the idle state: the process was reaped and its browser went
+                # down with it; the next pickup raises both. Not a fault.
+                rep.add(f"browser.{row.slot}", PASS,
+                        f"{row.id[:8]} is settled (no process, no browser) — the "
+                        "next pickup raises both")
+            else:
+                age = _process_age(pid)
+                if age is not None and age < BROWSER_START_GRACE_SEC:
+                    # the process just (re)came up and the raise is running in
+                    # the background: a first profile start takes up to ~20 s,
+                    # so a dead port this young is not yet a failure. The
+                    # measure is the process's age: a prompt bumps
+                    # last_activity, not the raise, so activity must never
+                    # extend the grace
+                    rep.add(f"browser.{row.slot}", PASS,
+                            f"{row.id[:8]}'s browser is coming up (its process "
+                            f"has been up {age:.0f} s, grace {BROWSER_START_GRACE_SEC:.0f} s)")
+                elif age is None and time.time() - row.last_activity < BROWSER_START_GRACE_SEC:
+                    # the process's age is unreadable (no /proc stat to trust):
+                    # the activity window is the fallback, so an exotic host
+                    # does not red a healthy young session forever
+                    rep.add(f"browser.{row.slot}", PASS,
+                            f"{row.id[:8]}'s browser is coming up (process active "
+                            f"< {BROWSER_START_GRACE_SEC:.0f} s ago)")
+                else:
+                    rep.add(f"browser.{row.slot}", FAIL,
+                            f"{row.id[:8]} is running with no browser: nothing "
+                            f"answers on {p.cdp_url} (POST "
+                            f"/api/v1/sessions/{row.id}/browser starts it)")
+            continue
+        prof = Path(p.profile)
+        if not prof.is_dir():
+            rep.add(f"browser.{row.slot}", FAIL, f"chromium is up with no profile dir: {prof}")
+        elif answering(p.vnc_port):
+            age = f"{(time.time() - prof.stat().st_mtime) / 86400:.0f} d"
+            rep.add(f"browser.{row.slot}", PASS,
+                    f"display :{p.display}, cdp {p.cdp_port}, viewer {p.vnc_port}, "
+                    f"durable profile {prof} ({age} old)")
+        else:
+            rep.add(f"browser.{row.slot}", FAIL,
+                    f"chromium is up but no viewer on {p.vnc_port} — a human cannot "
+                    f"take over (see {p.log_path})")
+
+    # an endpoint answering for a slot no session owns is a browser that
+    # outlived its session: release's uid kill should make that impossible, so
+    # it is a failed kill that must be heard about. "No session owns it" means
+    # NO row at all, not "no live row": a row mid-release (DRAINING/CLEANING)
+    # drops out of `wanted` the moment mark_cleaning runs, but its browser only
+    # dies at step 3 — a doctor in that window must not call an in-flight
+    # release a stray
+    held = {r.slot for r in rows}
+    stray = []
+    for name in (args.slots or []):
+        if name in held:
+            continue
+        try:
+            i = slot_index(name)
+        except Exception:
+            continue
+        if answering(ports.cdp_base + i) or answering(ports.vnc_base + i):
+            stray.append(name)
+    if stray:
+        rep.add("browser.strays", FAIL,
+                f"browser endpoints answering for idle slots {', '.join(stray)} — "
+                "a release left a browser running (the uid kill / owner sweep failed)")
+    else:
+        rep.add("browser.strays", PASS, "no browser answering on an idle slot")
+
+    code, out = _sh(["nft", "list", "ruleset"])
+    if code != 0:
+        rep.add("browser.firewall", WARN, "nft list ruleset failed — loopback pinning unchecked")
+    else:
+        missing_rules = []
+        for row in wanted:
+            try:
+                index = slot_index(row.slot)
+                uid = slot_identity(row.slot).uid
+            except Exception:
+                continue  # no index, no port: plan() already reported the slot
+            for port in (ports.cdp_base + index, ports.vnc_base + index):
+                if f"tcp dport {port} meta skuid != {uid}" not in out:
+                    missing_rules.append(f"{row.slot}:{port}")
+        if missing_rules:
+            rep.add("browser.firewall", FAIL,
+                    "loopback not pinned for " + ", ".join(missing_rules)
+                    + " — another slot could drive this browser (rerun the firewall unit)")
+        elif "meta skuid" not in out:
+            rep.add("browser.firewall", WARN if in_use else SKIP,
+                    "no loopback uid rules at all — every slot can reach every "
+                    "browser's CDP (the firewall script predates them)")
+        else:
+            rep.add("browser.firewall", PASS,
+                    "browser endpoints pinned to their slot uid on loopback")
+
+    # the clone excludes are the profile's size contract: if Chrome moves a
+    # cache somewhere new, the seed grows and a slot that has never had one pays
+    if in_use and golden.is_dir():
+        clone = _dir_size(golden)
+        rep.add("browser.clone", PASS if clone < 400 * 1024 * 1024 else WARN,
+                f"golden seed {clone // (1024 * 1024)} MB copied into a slot that "
+                f"has never had a profile "
+                f"(caches excluded: {len(CLONE_EXCLUDE)} names)")
+
+
+def _dir_size(root: Path) -> int:
+    total = 0
+    for base, _dirs, names in os.walk(root, followlinks=False):
+        for n in names:
+            try:
+                total += os.lstat(os.path.join(base, n)).st_size
+            except OSError:
+                continue
+    return total
 
 
 def check_ui(rep: Report) -> None:
@@ -1366,6 +1668,7 @@ async def main(argv: list[str]) -> int:
     check_quarantined_slots(rep, args, registry)
     check_off_pool_rows(rep, args, registry)
     check_firewall_rules(rep)
+    check_browser_pool(rep, args, registry)
     check_ui(rep)
     check_disk(rep, args.state)
     check_delivery(rep, args.state)

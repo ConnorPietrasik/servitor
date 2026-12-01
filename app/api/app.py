@@ -23,6 +23,14 @@ Routes:
     POST   /api/v1/sessions/{id}/dialogs/{dialog_id}/answer
     POST   /api/v1/sessions/{id}/stable
     POST   /api/v1/sessions/{id}/release
+    GET    /api/v1/sessions/{id}/browser            (pool status: endpoints, profile, problems)
+    POST   /api/v1/sessions/{id}/browser            (raise it — the explicit start)
+    POST   /api/v1/sessions/{id}/browser/stop
+    POST   /api/v1/sessions/{id}/browser/wipe      (human-only: delete the slot's durable profile)
+    POST   /api/v1/sessions/{id}/browser/handoff    (a human is needed: row flag + event)
+    POST   /api/v1/sessions/{id}/browser/watch      (this viewer wants frames: on/off)
+    GET    /api/v1/sessions/{id}/browser/frame/{seq} (one in-RAM frame; 404 once rolled)
+    WS     /api/v1/sessions/{id}/browser/ws         (human viewer: RFB bytes to the slot's x11vnc)
     GET    /api/v1/sessions/{id}/events            (SSE; Last-Event-ID resume)
     GET    /api/v1/events                          (app-wide SSE: session list, no poll;
                                                      ?kinds=a,b is a per-subscription
@@ -102,10 +110,10 @@ import logging
 import os
 import secrets
 import signal
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
@@ -123,6 +131,7 @@ from app.delivery.store import (
     sniff_mime,
 )
 from app.delivery.upload import OffsetMismatch, StagedError
+from app.iso import browser
 from app.iso.spawn import slot_identity
 from app.lifecycle import GLOBAL_EVENTS, PROBES, Lifecycle, SessionNotResumable
 from app.iso.slots import SlotOutsidePool
@@ -222,6 +231,20 @@ class StableBody(BaseModel):
 class StartBody(BaseModel):
     display_name: str | None = None
     strict: bool = False  # read-only tools, no web (create-time, immutable)
+    browser: bool = False  # this session gets its own chromium (create-time too)
+
+
+class BrowserHandoffBody(BaseModel):
+    #: what the human needs to know ("captcha at 2FA", "login expired").
+    #: Empty/absent clears the marker.
+    note: str | None = None
+
+
+class BrowserWatchBody(BaseModel):
+    #: a viewer asking for (or refusing) live frames of the agent's tab. This is
+    #: intent; the stream's subscriber count is the fact. Off means no CDP
+    #: connection at all, not a slower stream.
+    on: bool = True
 
 
 class ReleaseBody(BaseModel):
@@ -294,6 +317,8 @@ def _row_dict(r: SessionRow, lc: Lifecycle) -> dict:
         "busy": busy,
         "stable": r.stable,
         "strict": r.strict,
+        "browser": r.browser,
+        "browser_handoff": r.browser_handoff,
         "interrupted": r.interrupted,
         "session_file": r.session_file,
         "config_version": r.config_version,
@@ -409,6 +434,20 @@ def _ui_dist() -> Path:
     return Path(__file__).resolve().parents[2] / "ui" / "dist"
 
 
+async def _restore_browsers(app_state) -> None:
+    """Re-raise the browsers of the sessions that own one, off the startup
+    path. Failures are logged per session inside ``restore_browsers``; this
+    only keeps a raise from becoming an unhandled task exception."""
+    try:
+        restored = await app_state.lc.restore_browsers()
+        if restored:
+            log.info("browser restore: %s", restored)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("browser restore failed (a session can still start its own)")
+
+
 def build_app(app_state, cfg) -> FastAPI:
     """Build the FastAPI app over the App core (registry + lifecycle +
     delivery). ``cfg`` is the validated env Config."""
@@ -425,8 +464,21 @@ def build_app(app_state, cfg) -> FastAPI:
         # respawns). The eviction filters are correct with or without
         # it; this is what returns idle processes to the host.
         app_state.lc.start_idle_kill()
+        # the browsers of the sessions that own one are re-raised after the
+        # restart, as a task, never an await: uvicorn binds the port only
+        # after startup returns, and a slow Chrome would hold it through the
+        # deploy's readiness window.
+        app_state.browser_restore = asyncio.create_task(_restore_browsers(app_state))
         _install_http_stop_handler(app_state)
         yield
+        restore = getattr(app_state, "browser_restore", None)
+        if restore is not None:
+            # the cancel is awaited (suppressed): an un-awaited one leaves the
+            # task to be destroyed mid-ensure, and a destroy is a log line the
+            # restart's operator cannot act on
+            restore.cancel()
+            with suppress(Exception):
+                await restore
         await app_state.lc.shutdown(cause="app stop")
 
     app = FastAPI(title="servitor", version="0.1.0", lifespan=lifespan)
@@ -504,10 +556,19 @@ def build_app(app_state, cfg) -> FastAPI:
 
     @app.post(f"/api/{API_VERSION}/sessions")
     async def create_session(body: StartBody):
+        if body.strict and body.browser:
+            raise HTTPException(
+                status_code=400,
+                detail="a strict session gets no browser (read-only by design)",
+            )
         try:
-            res = await app_state.lc.start_session(body.display_name, strict=body.strict)
+            res = await app_state.lc.start_session(
+                body.display_name, strict=body.strict, browser=body.browser
+            )
         except RuntimeError as e:
             raise HTTPException(status_code=503, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         return res
 
     # ------------------------------------------------------------------ #
@@ -635,6 +696,163 @@ def build_app(app_state, cfg) -> FastAPI:
             "errors": out.errors,
             "config_pruned": out.config_pruned,
         }
+
+    # ------------------------------------------------------------------ #
+    # browser (this session's own chromium: status, handoff, viewer pipe)
+    # ------------------------------------------------------------------ #
+
+    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/browser")
+    async def browser_status(sid: str):
+        row = _get_row(app_state, sid)
+        try:
+            return await app_state.lc.browser_status(row.id)
+        except browser.BrowserError as e:
+            raise HTTPException(status_code=503, detail=str(e))
+
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/browser")
+    async def browser_ensure(sid: str):
+        """Bring the session's browser up (idempotent: a browser already
+        answering on the slot's port is the browser, never re-spawned)."""
+        row = _get_row(app_state, sid)
+        try:
+            return await app_state.lc.browser_ensure(row.id)
+        except browser.BrowserError as e:
+            raise HTTPException(status_code=503, detail=str(e))
+
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/browser/stop")
+    async def browser_stop(sid: str):
+        row = _get_row(app_state, sid)
+        try:
+            return await app_state.lc.browser_stop(row.id)
+        except browser.BrowserError as e:
+            raise HTTPException(status_code=503, detail=str(e))
+
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/browser/wipe")
+    async def browser_wipe(sid: str):
+        """Stop the browser and delete this slot's durable profile — its saved
+        logins and credentials. The only path that removes a profile; a human
+        act, for the day one of them rots."""
+        row = _get_row(app_state, sid)
+        try:
+            return await app_state.lc.browser_wipe(row.id)
+        except browser.BrowserError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/browser/handoff")
+    async def browser_handoff(sid: str, body: BrowserHandoffBody):
+        """The agent (or the UI) marks the browser as needing a human. It is a
+        row flag plus one app-wide event: a badge, not a queue — nothing here
+        pauses the run, and only a human clears it."""
+        row = _get_row(app_state, sid)
+        try:
+            return await app_state.lc.browser_handoff(row.id, body.note)
+        except browser.BrowserError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/browser/watch")
+    async def browser_watch(sid: str, body: BrowserWatchBody):
+        """Start or stop the frames of the agent's tab. The ask is a viewer's
+        preference; the stream is the session's — and there is no viewer
+        identity, so an off (which the UI sends only for the viewer's own
+        toggle) stops it for all, and off tears the DevTools connection down.
+        Mounting, hiding and unmounting send no off: a viewer that leaves is
+        not a viewer that refused, and the stream ends when its last
+        subscriber's stream closes."""
+        row = _get_row(app_state, sid)
+        try:
+            return await app_state.lc.browser_watch(row.id, body.on)
+        except browser.BrowserError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/browser/frame/{{seq}}")
+    async def browser_frame(sid: str, seq: int):
+        """One frame, by the sequence a ``browser_frame`` event named. Two
+        frames in RAM, never disk — a rolled-over seq is a 404 and the next
+        pointer is under a second away."""
+        row = _get_row(app_state, sid)
+        jpeg = app_state.lc.browser_frame(row.id, seq)
+        if jpeg is None:
+            raise HTTPException(status_code=404, detail="frame gone")
+        return Response(
+            content=jpeg,
+            media_type="image/jpeg",
+            # in RAM, two deep, and the subject changes as fast as the page:
+            # caching would show a stale tab and buy nothing
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    @app.websocket(f"/api/{API_VERSION}/sessions/{{sid}}/browser/ws")
+    async def browser_viewer(ws: WebSocket, sid: str):
+        """The human's pipe to the slot's x11vnc: raw RFB bytes both ways, to
+        the loopback port this slot owns. Nothing new is published — the upgrade
+        carries the edge credential (the middleware checks upgrades too,
+        fail-closed); x11vnc is loopback-only, and the firewall pins that port
+        to the slot uid besides. A dropped viewer never touches the run, as a
+        dropped SSE doesn't."""
+        # the same gate the HTTP routes use: a released row is a 404 there,
+        # and its slot may already belong to another session — whose screen
+        # this pipe must not become
+        try:
+            row = _get_row(app_state, sid)
+        except HTTPException:
+            await ws.close(code=4404)
+            return
+        if not row.browser:
+            await ws.close(code=4404)
+            return
+        try:
+            plan = app_state.lc.browser_plan(row)
+        except browser.BrowserError:
+            await ws.close(code=4409)
+            return
+        offered = ws.scope.get("subprotocols") or []
+        await ws.accept(subprotocol=offered[0] if offered else None)
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(browser.LOOPBACK, plan.vnc_port), 5.0
+            )
+        except (OSError, asyncio.TimeoutError):
+            await ws.close(code=4503, reason="browser viewer is not answering")
+            return
+
+        async def to_viewer() -> None:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    return
+                await ws.send_bytes(data)
+
+        async def to_screen() -> None:
+            while True:
+                msg = await ws.receive()
+                if msg["type"] == "websocket.disconnect":
+                    return
+                data = msg.get("bytes") or (msg.get("text") or "").encode()
+                if data:
+                    writer.write(data)
+                    await writer.drain()
+
+        tasks = [asyncio.create_task(to_viewer()), asyncio.create_task(to_screen())]
+        try:
+            done, _pending = await asyncio.wait(
+                tasks, return_when=asyncio.FIRST_COMPLETED
+            )
+            # one side ending is the normal end; retrieve what it raised so a
+            # viewer the human simply closed is not logged as an unretrieved
+            # exception
+            for t in done:
+                if not t.cancelled():
+                    t.exception()
+        except WebSocketDisconnect:
+            pass
+        finally:
+            for t in tasks:
+                t.cancel()
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ #
     # SSE events

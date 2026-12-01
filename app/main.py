@@ -35,7 +35,8 @@ import sys
 from pathlib import Path
 
 from app.delivery.service import Delivery
-from app.env import deployment_env, drain_grace_secs
+from app.env import ConfigError, deployment_env, deployment_ints, drain_grace_secs
+from app.iso.browser import BrowserPorts, ensure_golden
 from app.iso.configswap import active_version, next_version, stage_and_swap
 from app.iso.layout import state_paths
 from app.iso.slots import SlotPool
@@ -64,6 +65,16 @@ def _stage_config(config_root: str, config_src: str, router_url: str | None) -> 
         return stage_and_swap(config_root, str(stage))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
+
+
+def _browser_ports() -> BrowserPorts:
+    """The per-slot port bases (env-only; validated to leave room for the
+    pool). The pool is inert until a session asks for a browser."""
+    ints = deployment_ints()
+    return BrowserPorts(
+        cdp_base=ints["SERVITOR_BROWSER_CDP_PORT_BASE"],
+        vnc_base=ints["SERVITOR_BROWSER_VNC_PORT_BASE"],
+    )
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -118,7 +129,11 @@ class App:
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.http_server = None  # the uvicorn Server (HTTP mode; the stop path needs it)
+        self.browser_restore = None  # the off-startup browser re-raise (HTTP door)
         self.state = state_paths(args.state)
+        golden_note = ensure_golden(self.state)
+        if golden_note:
+            log.info("golden browser profile: %s", golden_note)
         self.registry = Registry(args.registry or f"{args.state}/registry.db")
         staged = _stage_config(self.state.config, args.config_src, args.router_url)
         if staged:
@@ -134,6 +149,7 @@ class App:
                 api_key=os.environ.get(args.api_key_env, ""),
                 exa_key=os.environ.get(args.exa_key_env) or None,
                 gen_base_url=args.gen_base_url or None,
+                browser_ports=_browser_ports(),
                 toolkit_dir=args.toolkit,
                 baseline_extensions=tuple(args.baseline_ext),
                 idle_kill_sec=args.idle_kill_sec,
@@ -152,7 +168,9 @@ class App:
         lc = self.lc
         if cmd == "start_session":
             return await lc.start_session(
-                args.get("display_name"), strict=bool(args.get("strict"))
+                args.get("display_name"),
+                strict=bool(args.get("strict")),
+                browser=bool(args.get("browser")),
             )
         if cmd == "prompt":
             return {"disposition": await lc.prompt(args["session_id"], args["text"])}
@@ -286,6 +304,18 @@ class App:
 
         env = dict(os.environ)
         cfg = load_http_config(env, root=self.args.state)
+        # the published port and the browser pool's loopback pairs must not
+        # share a port: uvicorn binds first and the first x11vnc then dies on
+        # a port the app owns (a viewer failure the human cannot fix from
+        # inside the session)
+        ports = self.lc.cfg.browser_ports
+        if ports is not None:
+            for base, name in ((ports.cdp_base, "CDP"), (ports.vnc_base, "VNC")):
+                if base + 1 <= cfg.port <= base + 16:
+                    raise ConfigError(
+                        f"SERVITOR_PORT {cfg.port} falls in the browser pool's "
+                        f"{name} range {base + 1}..{base + 16}"
+                    )
         # per-hub memory policy (default 50 MB); hubs are lazy, so wiring
         # it now is before any of them exists
         self.lc.cfg.sse_ring_bytes = cfg.sse_ring_bytes

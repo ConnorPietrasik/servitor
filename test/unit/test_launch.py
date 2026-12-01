@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.rpc.launch import ENV_ALLOWLIST, FORBIDDEN_ARGV, build_launch
+from app.rpc.launch import ENV_ALLOWLIST, FORBIDDEN_ARGV, STRICT_ENV_DROPS, build_launch
 
 
 def _launch(**kw):
@@ -69,9 +69,11 @@ def test_forbidden_flags_never_appear():
 
 def test_env_is_the_closed_allowlist():
     l = _launch(session_id="abc")
-    # the allowlist minus the optional gen surface (absent when not given):
+    # the allowlist minus the two optional surfaces — the gen URL and this
+    # session's own browser CDP URL (each absent when not given):
     # exact set AND order
-    assert list(l.env_dict.keys()) == [k for k in ENV_ALLOWLIST if k != "SERVITOR_GEN_BASE_URL"]
+    optional = {"SERVITOR_GEN_BASE_URL", "SERVITOR_BROWSER_CDP_URL"}
+    assert list(l.env_dict.keys()) == [k for k in ENV_ALLOWLIST if k not in optional]
     # the key is in the env — and nowhere in the argv
     assert l.env_dict["OMNISSIAH_API_KEY"] == "key-value"
     assert "key-value" not in " ".join(l.argv)
@@ -96,6 +98,38 @@ def test_gen_url_absent_when_not_given():
     l = _launch(session_id="abc")
     assert "SERVITOR_GEN_BASE_URL" not in l.env_dict
     assert all(k in ENV_ALLOWLIST for k in l.env_dict)
+
+
+def test_browser_cdp_url_rides_env_nonstrict_only():
+    """A browser session gets the URL of ITS OWN slot's endpoint, in the env
+    and nowhere on the argv; a strict session never gets one (it is in
+    STRICT_ENV_DROPS, so the launch builder refuses to carry it)."""
+    url = "http://127.0.0.1:9301"
+    l = _launch(session_id="abc", browser_cdp_url=url)
+    assert l.env_dict.get("SERVITOR_BROWSER_CDP_URL") == url
+    assert url not in " ".join(l.argv)
+    assert "SERVITOR_BROWSER_CDP_URL" not in " ".join(l.argv)
+
+
+def test_browser_cdp_url_absent_when_no_browser():
+    l = _launch(session_id="abc")
+    assert "SERVITOR_BROWSER_CDP_URL" not in l.env_dict
+
+
+def test_strict_launch_drops_a_browser_url():
+    """Asking a strict launch for a browser URL changes nothing: the strict
+    branch never adds the optional keys, so the drop cannot be bypassed by a
+    caller that passes them anyway."""
+    l = _launch(
+        session_id="abc",
+        strict=True,
+        strict_system_path="/cfg/v1/STRICT_SYSTEM.md",
+        extension_paths=(),
+        browser_cdp_url="http://127.0.0.1:9301",
+        gen_base_url="http://127.0.0.1:8010/machine/gen",
+    )
+    assert not set(l.env_dict) & set(STRICT_ENV_DROPS)
+    assert "SERVITOR_BROWSER_CDP_URL" not in l.env_dict
 
 
 def test_strict_drops_the_gen_url():

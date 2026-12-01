@@ -14,6 +14,7 @@ import asyncio
 import os
 import pwd
 from dataclasses import dataclass
+from typing import IO
 
 
 class SpawnError(RuntimeError):
@@ -56,6 +57,9 @@ async def spawn_setuid(
     slot: SlotIdentity,
     cwd: str,
     env: dict[str, str],
+    stdin: int | IO[bytes] | None = None,
+    stdout: int | IO[bytes] | None = None,
+    stderr: int | IO[bytes] | None = None,
 ) -> asyncio.subprocess.Process:
     """Spawn ``argv`` setuid to ``slot``; assert the child's uid.
 
@@ -63,6 +67,10 @@ async def spawn_setuid(
     match. A child that exits before the uid can be read is still reported
     (the caller sees the exit via the process — classified as spawn failure
     upstream, never retried silently).
+
+    stdio defaults to pipes (the RPC driver). A long-lived helper that must
+    never block on an unread pipe passes DEVNULL or an opened file (root opens
+    it, the child inherits and closes it on exit).
     """
     if os.geteuid() != 0:
         raise SpawnError("setuid spawn requires root (the app is privileged; the agent never is)")
@@ -71,13 +79,14 @@ async def spawn_setuid(
         os.setgid(slot.gid)
         os.setuid(slot.uid)
 
+    pipe = asyncio.subprocess.PIPE
     proc = await asyncio.create_subprocess_exec(
         *argv,
         cwd=cwd,
         env=env,  # explicit allowlist — never the app's environment
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stdin=pipe if stdin is None else stdin,
+        stdout=pipe if stdout is None else stdout,
+        stderr=pipe if stderr is None else stderr,
         preexec_fn=preexec,
     )
     assert proc.pid is not None

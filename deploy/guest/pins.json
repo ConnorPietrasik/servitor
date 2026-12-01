@@ -6,6 +6,7 @@
   },
   "packages": [
     "ca-certificates",
+    "chromium",
     "ffmpeg",
     "file",
     "git",
@@ -20,7 +21,10 @@
     "python-pip",
     "ripgrep",
     "rsync",
+    "ttf-dejavu",
     "uv",
+    "x11vnc",
+    "xorg-server-xvfb",
     "yt-dlp",
     "zram-generator"
   ]
