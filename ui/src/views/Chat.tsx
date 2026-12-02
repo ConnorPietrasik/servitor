@@ -5,14 +5,19 @@ import type {
   ExtensionDialog,
   FilesChanged,
   Msg,
+  ModelCatalog,
+  ModelEntry,
+  ModelSel,
   SessionRow,
   ToolCall,
 } from "../types";
+import { modelKey } from "../types";
 import Message from "../components/Message";
 import Files, { type FileEvent } from "../components/Files";
 import { BrowserPanel } from "../components/Browser";
 import { FrameThumb, useFrames } from "../components/Frames";
 import Dialogs from "../components/Dialogs";
+import ModelPicker from "../components/ModelPicker";
 import { fmtBytes } from "../format";
 
 // ---- client settings (persisted locally; rendering-only) -------------
@@ -196,6 +201,13 @@ export default function Chat() {
   const jobFiles = useRef<Record<string, File>>({});
   const jobTasks = useRef<Record<string, api.UploadTask>>({});
   const [pending, setPending] = useState<api.StagedRecord[]>([]);
+  // the session's model: catalog (cached by version, never polled) + what
+  // it runs now
+  const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
+  const [msgModel, setMsgModel] = useState<ModelSel | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [modelBusy, setModelBusy] = useState(false);
+  const [modelErr, setModelErr] = useState<string | null>(null);
 
   const msgsRef = useRef<Msg[]>([]);
   msgsRef.current = msgs;
@@ -330,6 +342,23 @@ export default function Chat() {
       case "agent_settled":
         setRunning(false);
         break;
+      case "model_changed": {
+        // the switch is transcript state; the event carries provider/id.
+        // The row refresh keeps the chip right while the process is live;
+        // the snapshot value below keeps it right once the process dies
+        // (offline, the chip falls back to the last snapshot's model)
+        const detail = typeof d.detail === "string" ? d.detail : "";
+        const slash = detail.indexOf("/");
+        if (slash > 0) {
+          setMsgModel({
+            provider: detail.slice(0, slash),
+            modelId: detail.slice(slash + 1),
+            name: null,
+          });
+        }
+        if (sid) void refreshRow(sid);
+        break;
+      }
       case "message_start": {
         const m = d.message ?? {};
         if (m.role === "assistant") {
@@ -510,6 +539,46 @@ export default function Chat() {
     }
   }, []);
 
+  // the live row's value wins while the process runs; with it dead, the
+  // snapshot's model (the transcript's last switch). The catalog supplies
+  // the label — a replica names its host.
+  const model: ModelSel | null = row?.live_process
+    ? row.model ?? msgModel
+    : msgModel;
+  const modelLabel = (m: ModelSel | null): string => {
+    const named =
+      m && catalog ? catalog.models.find((x) => modelKey(x) === modelKey(m)) : null;
+    return (
+      named?.name ?? m?.name ?? m?.modelId ?? catalog?.default?.name ?? "model…"
+    );
+  };
+
+  async function pickModel(m: ModelEntry) {
+    const s = idRef.current;
+    const gen = attachGen.current;
+    if (!s || modelBusy) return;
+    setModelBusy(true);
+    setModelErr(null);
+    try {
+      const r = await api.setModel(s, m.provider, m.id);
+      // the switch's answer is the chip's value (on a never-prompted session
+      // it also creates the transcript); a navigation during the POST
+      // supersedes it — the newer attach owns the new session's model state
+      if (idRef.current === s && attachGen.current === gen) {
+        setMsgModel(r.model);
+        await refreshRow(s);
+        setPicking(false);
+      }
+    } catch (e) {
+      // the sheet stays open with the reason: the human picks another;
+      // only stamp it while the sheet still belongs to this session
+      if (idRef.current === s && attachGen.current === gen)
+        setModelErr(String(e));
+    } finally {
+      setModelBusy(false);
+    }
+  }
+
   // the pending extension dialogs (the run blocks on these until a human
   // answers). The SSE event is only the notification — the full record
   // (options/prefill) comes from the API. 409 (no live process) means
@@ -557,6 +626,8 @@ export default function Chat() {
       if (gen !== attachGen.current) return; // superseded by a newer attach
       if (idRef.current !== s) return; // navigated away
       setMsgs(m.messages);
+      // the branch's model; null = never switched (the config default runs)
+      setMsgModel(m.model ?? null);
       // the snapshot renders completed tool results as rows: a live entry
       // whose result is already in it would re-render the call inside the
       // assistant row. The rest stays — a running tool's end event arrives
@@ -577,6 +648,14 @@ export default function Chat() {
       // agent_settled for a run already in flight fired before our cursor
       // and will not be redelivered
       setRunning(r.busy);
+      // the catalog of the version this session runs — once per version,
+      // never polled; on failure the chip keeps its default label
+      void api
+        .catalogFor(s, r.config_version)
+        .then((c) => {
+          if (idRef.current === s && attachGen.current === gen) setCatalog(c);
+        })
+        .catch(() => {});
       // a returning client is re-offered any still-pending dialog
       void refreshDialogs();
       unsubRef.current = api.subscribeEvents(
@@ -831,6 +910,15 @@ export default function Chat() {
     // an upload belongs to the session it was started in; the rows go with it
     setJobs([]);
     setPending([]);
+    // the model state is session-scoped too: a leftover catalog would label
+    // — and then switch — the wrong session. busy is session-scoped as well:
+    // an in-flight switch belongs to the session we left, and a hung one must
+    // not lock the next session's picker for the tab's life
+    setCatalog(null);
+    setMsgModel(null);
+    setPicking(false);
+    setModelErr(null);
+    setModelBusy(false);
     // the refs key job state by id and would otherwise pin the last
     // session's File handles (and their tasks) for the tab's life: an
     // in-flight pump keeps its own file closure, and a half-finished
@@ -1234,6 +1322,27 @@ export default function Chat() {
           <span className={`chip ${running ? "live" : "idle"}`}>
             {running ? "running" : row?.live_process ? "idle" : "offline"}
           </span>
+          {catalog && catalog.models.length > 1 ? (
+            <button
+              className="chip model"
+              title="this session's model — tap to switch"
+              onClick={() => {
+                setModelErr(null);
+                setPicking(true);
+              }}
+            >
+              {modelLabel(model)}
+            </button>
+          ) : (
+            // one model declared (or the catalog not loaded yet): nothing
+            // to choose, so this labels rather than opens
+            <span
+              className="chip model"
+              title={catalog ? "this config declares one model" : "this session's model"}
+            >
+              {modelLabel(model)}
+            </span>
+          )}
         </div>
         <div className="actions">
           <button
@@ -1594,6 +1703,19 @@ export default function Chat() {
             } catch (e) {
               setBanner(String(e));
             }
+          }}
+        />
+      )}
+      {picking && catalog && (
+        <ModelPicker
+          catalog={catalog}
+          current={model}
+          busy={modelBusy}
+          error={modelErr}
+          onPick={(m) => void pickModel(m)}
+          onClose={() => {
+            setPicking(false);
+            setModelErr(null);
           }}
         />
       )}

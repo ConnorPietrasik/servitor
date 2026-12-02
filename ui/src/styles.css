@@ -1109,3 +1109,56 @@ a {
 .frames-subject .muted {
   word-break: break-all;
 }
+
+/* ---- model: the session's chip, and the picker sheet ---- */
+/* names are long and the topbar is phone-narrow: ellipsis, never a wrap
+   that pushes the run chip off screen */
+.chip.model {
+  max-width: 38vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: none;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.model-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: none;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.model-row.on {
+  border-color: var(--accent);
+}
+
+.model-row:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.model-name {
+  font-size: 14px;
+}
+
+.model-cap {
+  font-size: 11px;
+  color: var(--muted);
+}

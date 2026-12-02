@@ -19,6 +19,9 @@ Routes:
     GET    /api/v1/sessions/{id}/probe
     GET    /api/v1/sessions/{id}/messages
     POST   /api/v1/sessions/{id}/fork
+    GET    /api/v1/models                          (catalog of the ACTIVE config version; ETag/304)
+    GET    /api/v1/sessions/{id}/models            (catalog of THIS session's own config version; ETag/304)
+    POST   /api/v1/sessions/{id}/model             (switch model; mid-run allowed)
     GET    /api/v1/sessions/{id}/dialogs
     POST   /api/v1/sessions/{id}/dialogs/{dialog_id}/answer
     POST   /api/v1/sessions/{id}/stable
@@ -133,11 +136,19 @@ from app.delivery.store import (
 )
 from app.delivery.upload import OffsetMismatch, StagedError
 from app.iso import browser
+from app.iso.configswap import ConfigSwapError
+from app.iso.models import CatalogError
 from app.iso.spawn import slot_identity
-from app.lifecycle import GLOBAL_EVENTS, PROBES, Lifecycle, SessionNotResumable
+from app.lifecycle import (
+    GLOBAL_EVENTS,
+    PROBES,
+    Lifecycle,
+    NoTranscript,
+    SessionNotResumable,
+)
 from app.iso.slots import SlotOutsidePool
 from app.registry import ALLOCATED, LIVE, SessionRow
-from app.rpc.session import PromptRejected, SpawnFailure
+from app.rpc.session import ModelSwitchFailed, PromptRejected, SpawnFailure
 
 log = logging.getLogger("servitor.api")
 
@@ -274,6 +285,12 @@ class ForkBody(BaseModel):
     entry_id: str
 
 
+class ModelBody(BaseModel):
+    # mirrors pi's set_model fields: the provider + modelId pair.
+    provider: str
+    modelId: str
+
+
 class RenameBody(BaseModel):
     # The target name. A bare name or path (no area prefix, no leading slash)
     # stays in the source's own area — the request URL already says which.
@@ -311,17 +328,11 @@ class PanelActionBody(BaseModel):
 
 def _row_dict(r: SessionRow, lc: Lifecycle) -> dict:
     live = lc.live.get(r.id)
-    busy = (
-        live is not None
-        and live.driver is not None
-        and not live.driver.exited
-        and live.driver.run_active
+    live_process = (
+        live is not None and live.driver is not None and not live.driver.exited
     )
-    dialogs_pending = (
-        len(live.driver.pending_dialogs)
-        if live is not None and live.driver is not None and not live.driver.exited
-        else 0
-    )
+    busy = bool(live_process and live.driver.run_active)
+    dialogs_pending = len(live.driver.pending_dialogs) if live_process else 0
     return {
         "id": r.id,
         "display_name": r.display_name,
@@ -335,12 +346,32 @@ def _row_dict(r: SessionRow, lc: Lifecycle) -> dict:
         "interrupted": r.interrupted,
         "session_file": r.session_file,
         "config_version": r.config_version,
+        # the live process's model (held on the Live, so free here); offline
+        # rows are null — naming one would cost a spawn or transcript read
+        # per row
+        "model": live.model if live_process else None,
         "update_waiting": r.update_waiting,
         "new_extensions": list(r.new_extensions),
         "last_activity": r.last_activity,
-        "live_process": live is not None and live.driver is not None and not live.driver.exited,
+        "live_process": live_process,
         "dialogs_pending": dialogs_pending,
     }
+
+
+def _json_etag_response(payload: dict, request: Request) -> Response:
+    """Serialize + ETag/304 a payload whose body is immutable for the thing it
+    describes, so the etag never needs invalidating."""
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    etag = '"' + hashlib.blake2b(body, digest_size=16).hexdigest() + '"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers={"ETag": etag})
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers={"ETag": etag, "Cache-Control": "no-cache"},
+    )
 
 
 def _get_row(app_state, sid: str) -> SessionRow:
@@ -511,6 +542,13 @@ def build_app(app_state, cfg) -> FastAPI:
         # terminal row: a conflict with the session's state — the client
         # stops, it does not retry into a session that is gone
         log.info("respawn refused for %s (state %s)", exc.session_id, exc.state)
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.exception_handler(NoTranscript)
+    async def _no_transcript(_request: Request, exc: NoTranscript):
+        # no transcript yet: the choice has nowhere to ride — 409,
+        # retryable once a prompt has written one
+        log.info("model switch refused for %s: no transcript", exc.session_id)
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(SlotOutsidePool)
@@ -692,6 +730,74 @@ def build_app(app_state, cfg) -> FastAPI:
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"fork: {e}")
         return {"forked": not out.get("cancelled", False), **out}
+
+    # ------------------------------------------------------------------ #
+    # model (a catalog per config version; the mid-session switch)
+    # ------------------------------------------------------------------ #
+
+    @app.get(f"/api/{API_VERSION}/models")
+    async def models_active(request: Request):
+        """The active config version's catalog — what new sessions boot
+        among."""
+        try:
+            catalog = await asyncio.to_thread(app_state.lc.active_catalog)
+        except (CatalogError, ConfigSwapError) as e:
+            # a broken version or a missing active pointer: same refusal
+            # class — 503, never the untyped 500
+            raise HTTPException(status_code=503, detail=str(e))
+        return _json_etag_response(catalog.as_dict(), request)
+
+    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/models")
+    async def models_for(sid: str, request: Request):
+        """The catalog this session may be switched to — the config version
+        it runs, never ``active`` (config reaches a session only at spawn)."""
+        _get_row(app_state, sid)
+        try:
+            catalog = await asyncio.to_thread(app_state.lc.catalog_for, sid)
+        except (CatalogError, ConfigSwapError) as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        except KeyError:
+            raise HTTPException(status_code=404, detail="no such session")
+        return _json_etag_response(catalog.as_dict(), request)
+
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/model")
+    async def set_model(sid: str, body: ModelBody):
+        """Switch this session's model: the pair is checked against the
+        session's own catalog before the process is touched; a run in flight
+        is not interrupted — pi applies the switch from the next request."""
+        row = _get_row(app_state, sid)
+        if row.state not in (ALLOCATED, LIVE):
+            # terminal BEFORE the catalog read: the typed 409, never the
+            # 503 a pruned version dir would give after release pruned it
+            raise SessionNotResumable(sid, row.state)
+        try:
+            catalog = await asyncio.to_thread(app_state.lc.catalog_for, sid)
+        except (CatalogError, ConfigSwapError) as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        except KeyError:
+            # the row was released between the two reads
+            raise HTTPException(status_code=404, detail="no such session")
+        ref = catalog.find(body.provider, body.modelId)
+        if ref is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{body.provider}/{body.modelId} is not in this session's "
+                f"catalog (config {catalog.version})",
+            )
+        try:
+            model = await app_state.lc.set_model(sid, ref)
+        except (SessionNotResumable, NoTranscript):
+            raise  # the app-level handlers map these to 409, not the 503 below
+        except KeyError:
+            # the row was released between the catalog read and the switch
+            raise HTTPException(status_code=404, detail="no such session")
+        except ModelSwitchFailed as e:
+            raise HTTPException(status_code=502, detail=e.reason)
+        except SpawnFailure as e:
+            _spawn_fault(app_state, sid, e, "model switch")
+        except RuntimeError as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        return {"model": model}
 
     @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/stable")
     async def set_stable(sid: str, body: StableBody):

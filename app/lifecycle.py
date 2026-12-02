@@ -19,6 +19,7 @@ from app.iso.configswap import active_dir as config_active_dir
 from app.iso.configswap import prune as prune_config_versions
 from app.iso.configswap import require_active_dir
 from app.iso.layout import SessionMountPaths, StatePaths
+from app.iso.models import Catalog, ModelRef, read_catalog
 from app.iso.slots import NoFreeSlot, SlotOutsidePool, SlotPool
 from app.iso.screencast import Screencast
 from app.iso.spawn import SpawnError, slot_identity
@@ -121,6 +122,10 @@ class Live:
     config_version: str
     last_settled: Optional[float] = None
     config_lower: Optional[str] = None  # the version this session booted from
+    #: the model this process is on, {provider, modelId, name}: from the
+    #: get_state spawn and respawn already make, refreshed by a switch or
+    #: a snapshot fetch
+    model: Optional[dict[str, Any]] = None
 
 
 class SessionNotResumable(RuntimeError):
@@ -133,6 +138,19 @@ class SessionNotResumable(RuntimeError):
         self.state = state
         super().__init__(
             f"{session_id}: state {state} is terminal — no route re-opens it"
+        )
+
+
+class NoTranscript(RuntimeError):
+    """No transcript and no live process: the choice rides the transcript
+    and the app never writes the JSONL — nothing to switch on. Mapped to
+    409."""
+
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+        super().__init__(
+            f"{session_id}: no transcript yet — send a prompt first (the model "
+            "choice rides the transcript)"
         )
 
 
@@ -798,16 +816,14 @@ class Lifecycle:
             raise KeyError(session_id)
         return row
 
-    def _strict_system_path(
+    def _config_lower(
         self, row: SessionRow, live: "Live | None", sp: SessionMountPaths
     ) -> str:
-        """The strict prompt, resolved from the SAME config version the
-        session runs (config reaches a session only at spawn): the live
-        mount's lowerdir when mounted (the mount is the truth — it
-        outlives the process and the app), else this process's recorded
-        lower, else the respawn fallback (the row's version, else active).
-        A missing file is a spawn failure, loud: the active config must
-        carry STRICT_SYSTEM.md (doctor certifies it)."""
+        """The config version this session RUNS — shared by the strict prompt
+        and the model catalog, which may never resolve different versions:
+        the mounted lowerdir (the mount is the truth and outlives the
+        process and the app), else the recorded lower, else the row's
+        version, else active."""
         lower = M.overlay_lower_dir(sp.agent_dir)
         if lower is None and live is not None:
             lower = live.config_lower or None
@@ -817,7 +833,14 @@ class Lifecycle:
                  and _lower_for_version(str(self.cfg.state.config), row.config_version))
                 or require_active_dir(str(self.cfg.state.config))
             )
-        path = f"{lower}/{STRICT_SYSTEM_NAME}"
+        return lower
+
+    def _strict_system_path(
+        self, row: SessionRow, live: "Live | None", sp: SessionMountPaths
+    ) -> str:
+        """The strict prompt, from the session's own config version; a missing
+        file is a spawn failure (doctor certifies the config carries it)."""
+        path = f"{self._config_lower(row, live, sp)}/{STRICT_SYSTEM_NAME}"
         if not os.path.isfile(path):
             raise RuntimeError(
                 f"strict session {row.id}: {path} missing — the config carries no "
@@ -981,6 +1004,7 @@ class Lifecycle:
             live.driver = driver
             st = await driver.get_state()
             session_file = st.get("sessionFile")
+            live.model = self._model_ref(st.get("model"))
             self.cfg.registry.set_session_file(session_id, session_file)
             self.cfg.registry.set_state(session_id, LIVE, cause="spawn ok")
             self.cfg.registry.touch(session_id)
@@ -1251,6 +1275,7 @@ class Lifecycle:
             raise SessionNotResumable(
                 session_id, row2.state if row2 else "GONE")
         live.driver = driver
+        live.model = self._model_ref(st.get("model"))
         # the fresh process settles nothing yet: the predecessor's
         # settle time must not make it idle-kill eligible on the next
         # tick (the tick exempts a process with no settled history)
@@ -1339,6 +1364,87 @@ class Lifecycle:
             exc = task.exception()
             if exc is not None and not isinstance(exc, SessionNotResumable):
                 log.warning("spawn work for %s failed: %r", session_id, exc)
+
+    # ------------------------------------------------------------------ #
+    # model catalog / switch                                              #
+    # ------------------------------------------------------------------ #
+
+    def active_catalog(self) -> Catalog:
+        """The catalog a new session boots from: the active config version."""
+        lower = require_active_dir(str(self.cfg.state.config))
+        return read_catalog(lower, Path(lower).name)
+
+    def catalog_for(self, session_id: str) -> Catalog:
+        """The catalog this session may be switched to: its own config
+        version, never ``active`` (pi resolves the pair against the
+        models.json it mounted)."""
+        row = self._row_or_raise(session_id)
+        live = self.live.get(session_id)
+        sp = (
+            live.sp
+            if live is not None
+            else SessionMountPaths.for_session(session_id, str(self.cfg.state.scratch))
+        )
+        lower = self._config_lower(row, live, sp)
+        return read_catalog(lower, Path(lower).name)
+
+    async def set_model(self, session_id: str, ref: ModelRef) -> dict[str, Any]:
+        """Switch a session's model: no restart, no config rewrite — pi
+        persists the choice in the transcript (restored on respawn), so a new
+        session still boots the config's default. A dead process is respawned
+        first; a run in flight is not interrupted."""
+        if self.shutting_down:
+            raise RuntimeError("app is shutting down; model switches refused")
+        row = self._row_or_raise(session_id)
+        live = self.live.get(session_id)
+        if live is not None and live.driver is not None and not live.driver.exited:
+            driver = live.driver
+        elif not row.session_file:
+            raise NoTranscript(session_id)
+        else:
+            driver = await self._respawn_until_live(session_id)
+        model = self._model_ref(await driver.set_model(ref.provider, ref.id)) or {
+            "provider": ref.provider, "modelId": ref.id, "name": ref.name or None,
+        }
+        live = self.live.get(session_id)
+        if live is not None and live.driver is driver:
+            live.model = model
+        if not row.session_file:
+            # first write on a never-prompted session: pi names the
+            # transcript, never guess it
+            await self.retire_after_write(session_id, driver)
+        self.cfg.registry.touch(session_id)
+        self.events.add(session_id, "model_changed", f"{ref.provider}/{ref.id}")
+        return model
+
+    @staticmethod
+    def _model_ref(model: Any) -> Optional[dict[str, Any]]:
+        """One shape for both sources (get_state's Model object, a transcript
+        model_change) — {provider, modelId, name|None}. ``modelId`` wins: a
+        transcript entry's ``id`` is the entry's id, not the model's."""
+        if not isinstance(model, dict):
+            return None
+        provider = model.get("provider")
+        mid = model.get("modelId") or model.get("id")
+        if not provider or not mid:
+            return None
+        return {
+            "provider": str(provider),
+            "modelId": str(mid),
+            "name": str(model["name"]) if model.get("name") else None,
+        }
+
+    @classmethod
+    def _branch_model(
+        cls, branch: list[dict[str, Any]]
+    ) -> Optional[dict[str, Any]]:
+        """The last model_change on the branch — for a dead process the file
+        is the answer (invariant 11 allows the read precisely because it is
+        dead)."""
+        for entry in reversed(branch):
+            if entry.get("type") == "model_change":
+                return cls._model_ref(entry)
+        return None
 
     # ------------------------------------------------------------------ #
     # probe                                                               #
@@ -2190,7 +2296,9 @@ class Lifecycle:
     async def fetch_messages(self, session_id: str) -> dict[str, Any]:
         """Authoritative active-branch messages (the UI's reattach base):
         pi RPC get_entries with a live process, the session file on disk
-        otherwise. Returns {leaf_id, cursor, messages}."""
+        otherwise. Returns {leaf_id, cursor, messages, model} — the model is
+        the live process's own, else the branch's last model_change; it rides
+        the snapshot, so nothing polls it."""
         row = self.cfg.registry.get(session_id)
         if row is None:
             raise KeyError(session_id)
@@ -2201,12 +2309,20 @@ class Lifecycle:
         # spawned, or released) → 0.
         hub = self.hub(session_id)
         cursor = hub.latest_id if hub is not None else 0
+        state_model: Optional[dict[str, Any]] = None
         if driver is not None:
             try:
-                await self._live_sync_file(session_id, driver)
+                # one state read serves both the fork's file sync and the
+                # model: the live process is the transcript's authority
+                # (README invariant 11) — its get_state wins over the
+                # branch's last switch, a resume pi could not honor having
+                # fallen back
+                st = await driver.get_state()
+                await self._live_sync_file(session_id, driver, st)
                 data = await driver.get_entries()
                 entries = list(data.get("entries", []))
                 leaf_id = data.get("leafId")
+                state_model = self._model_ref(st.get("model"))
             except Exception:
                 driver = None  # died mid-fetch: disk fallback
         if driver is not None:
@@ -2219,16 +2335,26 @@ class Lifecycle:
                 chain.append(cur)
                 pid = cur.get("parentId")
                 cur = by_id.get(pid) if pid else None
+            branch = list(reversed(chain))
+            model = state_model or self._branch_model(branch)
+            live = self.live.get(session_id)
+            # refresh only on an answer: a degenerate read (no model in
+            # state, none on the branch) must not clobber the row's
+            # known model
+            if live is not None and live.driver is driver and model is not None:
+                live.model = model
             return {
                 "leaf_id": leaf_id,
                 "cursor": cursor,
-                "messages": self._branch_messages(list(reversed(chain))),
+                "messages": self._branch_messages(branch),
+                "model": model,
             }
         branch = await self._disk_branch_for(session_id)
         return {
             "leaf_id": branch[-1]["id"] if branch else None,
             "cursor": cursor,
             "messages": self._branch_messages(branch),
+            "model": self._branch_model(branch),
         }
 
     async def retire_after_write(self, session_id: str, driver) -> None:
@@ -2345,11 +2471,15 @@ class Lifecycle:
         except Exception:
             log.warning("could not sync sessionFile after fork", exc_info=True)
 
-    async def _live_sync_file(self, session_id: str, driver):
+    async def _live_sync_file(
+        self, session_id: str, driver, state: dict[str, Any] | None = None
+    ):
         """Fetch-time sessionFile sync: pick up the fork's new file on
-        any live fetch (and after any accepted write)."""
+        any live fetch (and after any accepted write). A caller that
+        already holds the process's state passes it in — one get_state,
+        not two."""
         try:
-            st = await driver.get_state()
+            st = state if state is not None else await driver.get_state()
             new_file = st.get("sessionFile")
             if new_file and os.path.exists(new_file):
                 row = self.cfg.registry.get(session_id)

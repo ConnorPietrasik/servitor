@@ -8,6 +8,102 @@
       "models": [
         {
           "id": "default",
+          "name": "Default (router)",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 250000,
+          "maxTokens": 200000
+        }
+      ]
+    },
+    "omnissiah-27b": {
+      "baseUrl": "https://27b.pietrasik.top/v1",
+      "api": "openai-completions",
+      "apiKey": "$OMNISSIAH_API_KEY",
+      "models": [
+        {
+          "id": "Qwen3.8-27B",
+          "name": "Qwen3.8-27B @ 27b",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 250000,
+          "maxTokens": 200000
+        }
+      ]
+    },
+    "omnissiah-27b-1": {
+      "baseUrl": "https://27b-1.pietrasik.top/v1",
+      "api": "openai-completions",
+      "apiKey": "$OMNISSIAH_API_KEY",
+      "models": [
+        {
+          "id": "Qwen3.8-27B",
+          "name": "Qwen3.8-27B @ 27b-1",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 250000,
+          "maxTokens": 200000
+        }
+      ]
+    },
+    "omnissiah-27b-2": {
+      "baseUrl": "https://27b-2.pietrasik.top/v1",
+      "api": "openai-completions",
+      "apiKey": "$OMNISSIAH_API_KEY",
+      "models": [
+        {
+          "id": "Qwen3.8-27B",
+          "name": "Qwen3.8-27B @ 27b-2",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 250000,
+          "maxTokens": 200000
+        }
+      ]
+    },
+    "omnissiah-writer": {
+      "baseUrl": "https://writer.pietrasik.top/v1",
+      "api": "openai-completions",
+      "apiKey": "$OMNISSIAH_API_KEY",
+      "models": [
+        {
+          "id": "Writer",
+          "name": "Writer",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 200000,
+          "maxTokens": 200000
+        },
+        {
+          "id": "Uncensored",
+          "name": "Uncensored",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 100000,
+          "maxTokens": 100000
+        }
+      ]
+    },
+    "omnissiah-qfn": {
+      "baseUrl": "https://flashnext.pietrasik.top/v1",
+      "api": "openai-completions",
+      "apiKey": "$OMNISSIAH_API_KEY",
+      "models": [
+        {
+          "id": "Qwen3.8-Flash-Next",
+          "name": "Qwen3.8-Flash-Next",
           "input": [
             "text",
             "image"

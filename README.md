@@ -207,6 +207,22 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
     one is acknowledged, on the page it came from), so the watcher captures one
     itself when it takes a subject — a viewer sees the tab, not an empty box. A strict session gets no browser and no CDP URL (invariant 15's
     launch-line boundary).
+18. **A model is a session's choice, not the config's.** The default is a
+    **pin** in `settings.json` (`omnissiah/default`): unpinned, pi starts the
+    first available model and the default moves with the file's order. A
+    session's catalog is the config version it **runs**, never `active` — a
+    session that predates a swap is offered only what its own process can
+    resolve. The switch is pi RPC `set_model`: it appends a `model_change` to
+    the transcript, so it survives respawn and a reboot with no app-side state
+    and never moves a new session's default; it is not a restart or an
+    interrupt — a run in flight is untouched, the next request uses the new
+    model. The launch line carries no `--model` (it would re-assert the boot
+    model on every respawn). A pair pi refuses is an answer (502), never a
+    spawn fault. The live model comes from `get_state`; the transcript's last
+    switch only when the process is dead (a resume pi could not honor fell back
+    silently). An offline row reports `model: null` — finding one out would
+    cost a spawn or a file read per row. `model_changed` rides the session's
+    stream, never the app-wide one.
 
 ## Repo layout
 

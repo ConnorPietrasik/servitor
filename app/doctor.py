@@ -49,6 +49,7 @@ from app.iso.layout import (
     state_paths,
 )
 from app.registry import ALLOCATED, LIVE
+from app.iso.models import CatalogError, PINNED_DEFAULT, read_catalog
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -327,13 +328,38 @@ def check_config_version(rep: Report, config_root: str) -> None:
     rep.add("config.files", PASS, "SYSTEM.md + STRICT_SYSTEM.md + models.json + settings.json present")
     # JSON validity: a truncated artifact must fail HERE with a named
     # check, not inside the spawn check's models parse
+    bad_json: list[str] = []
     for name in ("models.json", "settings.json"):
         try:
             json.loads((Path(d) / name).read_text())
         except (ValueError, OSError) as e:
+            bad_json.append(name)
             rep.add(f"config.json.{name}", FAIL, f"{d}/{name} is not valid JSON: {e}")
-    else:
+    if not bad_json:
         rep.add("config.json", PASS, "models.json + settings.json parse")
+        # the app's own reader: check_contract gates the repo copy, this
+        # certifies the copy that shipped
+        try:
+            catalog = read_catalog(d, v)
+        except CatalogError as e:
+            rep.add("config.model", FAIL, str(e))
+        else:
+            want = "%s/%s" % PINNED_DEFAULT
+            got = catalog.default.key if catalog.default else None
+            if catalog.default is None:
+                rep.add(
+                    "config.model", FAIL,
+                    "settings.json pins no default — pi starts the first "
+                    "available model (pin defaultProvider/defaultModel)",
+                )
+            elif got != want:
+                rep.add("config.model", FAIL, f"default is {got}, not {want}")
+            else:
+                rep.add(
+                    "config.model", PASS,
+                    f"default {want}; {len(catalog.models)} model(s) declared "
+                    f"in {v}",
+                )
 
 
 def check_slots(rep: Report, slot_names: list[str]) -> None:
@@ -1412,30 +1438,47 @@ async def check_no_prompt_spawn(rep: Report, args: argparse.Namespace) -> None:
             rep.add("spawn.models", FAIL, f"get_available_models failed: {e}")
             return
         blob = json.dumps(models)
-        # the active models.json's provider + baseUrl must be listed
+        # every provider + baseUrl of the active models.json must be
+        # listed: with several providers, this is the only proof the full
+        # catalog reached the guest
         mj = json.loads(Path(args.config_src, "models.json").read_text())
         providers = mj.get("providers", {})
-        prov = next(iter(providers.values()), {})
-        pname = providers and next(iter(providers.keys()), "?")
-        pbase = prov.get("baseUrl", "")
-        if pname in blob and pbase in blob:
-            rep.add("spawn.models", PASS, f"provider {pname} + baseUrl {pbase} listed")
+        missing = [
+            f"{pname} ({prov.get('baseUrl', '')})"
+            for pname, prov in providers.items()
+            if pname not in blob or str(prov.get("baseUrl", "")) not in blob
+        ]
+        if not missing:
+            rep.add(
+                "spawn.models",
+                PASS,
+                f"all {len(providers)} provider(s) + baseUrls listed",
+            )
         else:
-            rep.add("spawn.models", FAIL, f"provider/baseUrl not listed: {blob[:300]}")
-        # the no-prompt spawn must resolve a USABLE model (the app's own
-        # fail-closed signal: model.id == "unknown"). No id or context
-        # window pin: the live prompt below proves the router serves it.
+            rep.add("spawn.models", FAIL, f"not listed: {missing}; {blob[:300]}")
+        # a fresh session must boot the pinned default — certified against a
+        # real spawn. No context-window pin: the live prompt below proves the
+        # router serves it.
         try:
             model = await driver.assert_model_usable()
         except Exception as e:
             rep.add("spawn.model_usable", FAIL, f"no usable model: {e}")
         else:
-            rep.add(
-                "spawn.model_usable",
-                PASS,
-                f"model {model.get('id')} resolved, ctx={model.get('contextWindow', '?')}"
-                " (usability only — no id/context pin)",
-            )
+            got = f"{model.get('provider')}/{model.get('id')}"
+            want = "%s/%s" % PINNED_DEFAULT
+            if got != want:
+                rep.add(
+                    "spawn.model_usable", FAIL,
+                    f"a fresh session boots {got}, not {want} — the config "
+                    "pins the wrong model (or nothing)",
+                )
+            else:
+                rep.add(
+                    "spawn.model_usable",
+                    PASS,
+                    f"fresh session boots {want}, ctx={model.get('contextWindow', '?')} "
+                    "(usability + the pinned default; no context pin)",
+                )
         # spawn timing (informational: ~1.5 s expected; slow = WARN)
         if spawn_sec <= 5.0:
             rep.add("spawn.timing", PASS, f"no-prompt spawn in {spawn_sec:.2f}s (no model call)")

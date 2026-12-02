@@ -1,7 +1,6 @@
 Improve the job apply learning thing; should be doable via just the UI
 A custom skill library with certain skills selected per session
 A way to have the thinking + tool calls expanded without having to click
-Adding model selection
 Adding the @cpzombie/pi-write-prose extension
 Add SearXNG integration
 Maybe a more general memory system?

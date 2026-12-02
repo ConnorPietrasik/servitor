@@ -1,4 +1,6 @@
 {
+  "defaultProvider": "omnissiah",
+  "defaultModel": "default",
   "defaultTools": [
     "read",
     "bash",

@@ -7,9 +7,11 @@ protocol-only, stderr is captured but never parsed. ``disposition``:
 ``started`` | ``queued`` | ``handled`` — ``handled`` means consumed, no run
 started: do NOT wait for ``agent_settled``. A failed prompt response
 (``success: false``) is terminal — no retry. ``model.id == "unknown"`` is
-the single no-usable-model signal. Orderly shutdown on stdin EOF waits for
-pending work (ladder rung 1); a second signal exits at once. Extension
-dialogs block the child until answered; fire-and-forget records are
+the single no-usable-model signal. ``set_model`` refuses a pair outside the
+process's available set: an answer to read, never a spawn fault. Orderly
+shutdown on stdin EOF waits for pending work (ladder rung 1); a second signal
+exits at once.
+Extension dialogs block the child until answered; fire-and-forget records are
 forwarded as events and never answered (a stray reply desynchronizes the
 sub-protocol).
 """
@@ -60,6 +62,16 @@ class SpawnFailure(RuntimeError):
 class ModelUnavailable(RuntimeError):
     """get_state.model.id == "unknown" — no usable model. Config error:
     fail closed before any prompt."""
+
+
+class ModelSwitchFailed(RuntimeError):
+    """set_model refused the pair (outside this process's available set):
+    an answer to read, not a dead child — not a SpawnFailure."""
+
+    def __init__(self, model: str, reason: str):
+        super().__init__(f"set_model {model} rejected: {reason}")
+        self.model = model
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -426,6 +438,20 @@ class PiSession:
         if not res.success:
             raise SpawnFailure(f"get_available_models failed: {res.error}")
         return list(res.data.get("models", []))
+
+    async def set_model(self, provider: str, model_id: str) -> dict[str, Any]:
+        """Switch this session's model; pi refuses a pair outside its
+        available set. The choice lands in the transcript (restored on
+        resume); the config default is untouched, so a new session still
+        boots it."""
+        res = await self.request(
+            {"type": "set_model", "provider": provider, "modelId": model_id}
+        )
+        if not res.success:
+            raise ModelSwitchFailed(
+                f"{provider}/{model_id}", res.error or "unknown error"
+            )
+        return dict(res.data)
 
     async def get_messages(self) -> list[dict[str, Any]]:
         res = await self.request({"type": "get_messages"})

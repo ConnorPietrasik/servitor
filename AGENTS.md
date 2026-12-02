@@ -123,7 +123,10 @@ changes:
   come from env, full stop. (The UI vite dev-proxy is exempt — `ui/` is not
   linted.)
 - **`agent-config/` sanity**: `models.json` has a literal `baseUrl` (no `$VAR`
-  interpolation), `apiKey: "$OMNISSIAH_API_KEY"` (env-only), no
+  interpolation), `apiKey: "$OMNISSIAH_API_KEY"` (env-only), every model declares
+  `contextWindow` + `maxTokens`, and `settings.json` pins the default to
+  `omnissiah:default` (an undeclared pair is a config error — pi falls back to
+  another model silently); no
   `auth.json`/`models-store.json` (a stale stored credential silently beats the
   env var), no context-file names, and `SYSTEM.md` carries the config-gate
   marker.
@@ -148,7 +151,7 @@ changes:
 
 | path | what |
 |---|---|
-| `app/` | the guest-side app: `api/` (FastAPI, SSE, transcript, browser viewer WS), `iso/` (mounts, slots, spawn, sweep, release, config swap, per-slot browser pool), `rpc/` (pi driver, framer, launch), `delivery/` (staging→blob store, keep shelf, library save, file watch, byte meters), `lifecycle.py`, `registry.py`, `doctor.py` |
+| `app/` | the guest-side app: `api/` (FastAPI, SSE, transcript, browser viewer WS), `iso/` (mounts, slots, spawn, sweep, release, config swap, model catalog, per-slot browser pool), `rpc/` (pi driver, framer, launch), `delivery/` (staging→blob store, keep shelf, library save, file watch, byte meters), `lifecycle.py`, `registry.py`, `doctor.py` |
 | `ui/` | chat UI (React 18 / Vite / TS), static, served by the app same-port; `/api`, `/panel`, `/healthz` same-origin |
 | `agent-config/` | system prompt, model config, skills — synced **read-only** to the guest, spawn-time only |
 | `lib/` | durable human-curated library — synced RO to the agent, never agent-writable, never GC'd |
@@ -184,6 +187,9 @@ changes:
   `active` / `.previous-active`): the pin set is release step 6.5's, and a
   mount outlives the process and the app.
 - Parse the transcript JSONL while a session process is alive.
+- Switch a model by writing a transcript entry, resolve a session's catalog
+  against `active` instead of the version it booted, or put `--model` on the
+  launch line (it re-asserts the boot model on every respawn).
 - Start, restart, or kill a browser as anyone but its slot uid, or take a
   browser endpoint from a caller instead of deriving it from the row's slot.
 - Sweep or delete a browser profile outside `wipe`: `release()` spares

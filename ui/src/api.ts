@@ -7,6 +7,8 @@ import type {
   KeptResp,
   LibResp,
   MessagesResp,
+  ModelCatalog,
+  ModelSel,
   OutboxFile,
   SessionRow,
   SseHandler,
@@ -109,6 +111,28 @@ export const releaseSession = (sid: string, reason = "user close") =>
   );
 export const setStable = (sid: string, stable: boolean) =>
   jpost<{ ok: boolean }>(`/api/v1/sessions/${sid}/stable`, { stable });
+
+// ---- models: a catalog per config version; one selection per session ----
+// A session's catalog is the version it runs; a version is immutable once
+// staged — cache by version, never poll (the route still answers ETag/304
+// for a cold cache).
+const catalogCache = new Map<string, ModelCatalog>();
+
+export async function catalogFor(
+  sid: string,
+  version?: string | null,
+): Promise<ModelCatalog> {
+  const hit = version ? catalogCache.get(version) : undefined;
+  if (hit) return hit;
+  const r = await fetch(`/api/v1/sessions/${sid}/models`);
+  if (!r.ok) throw new Error(`/models -> ${r.status}`);
+  const data = (await r.json()) as ModelCatalog;
+  if (data.version) catalogCache.set(data.version, data);
+  return data;
+}
+
+export const setModel = (sid: string, provider: string, modelId: string) =>
+  jpost<{ model: ModelSel }>(`/api/v1/sessions/${sid}/model`, { provider, modelId });
 
 // ---- runs ----
 export const prompt = (sid: string, text: string) =>
@@ -785,6 +809,7 @@ export function subscribeEvents(
     "interrupted",
     "released",
     "new_extension",
+    "model_changed",
     "extension_dialog",
     "extension_dialog_answered",
     "extension_dialog_resolved",

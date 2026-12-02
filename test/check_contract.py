@@ -29,7 +29,9 @@ Asserts the interface contract before any runtime code exists:
    setting, and the absence of the dead readTimeout key).
 5. **Agent-config sanity** — models.json: literal baseUrl (``$VAR`` is
    NOT interpolated), ``apiKey: "$OMNISSIAH_API_KEY"`` (env-only key),
-   image-capable model declared; no ``auth.json``/``models-store.json``
+   image-capable model declared, every model declares its token limits,
+   and settings.json pins the default model to ``omnissiah:default`` (an
+   unpinned default would move with the file's order); no ``auth.json``/``models-store.json``
    (a stale stored credential would silently beat the env var); no
    context-file names; SYSTEM.md carries the config-gate marker.
 6. **Global event contract** — the app-wide stream carries exactly
@@ -451,6 +453,41 @@ def main() -> int:
     check(
         settings.get("compaction", {}).get("enabled") is True,
         "settings.json: compaction on",
+    )
+
+    dprov, did = settings.get("defaultProvider"), settings.get("defaultModel")
+    check(
+        dprov == "omnissiah" and did == "default",
+        "settings.json pins the default model to omnissiah:default",
+        f"defaultProvider={dprov!r} defaultModel={did!r}",
+    )
+    # pi needs both keys, and a pin naming nothing declared makes it fall
+    # back to another model silently — this catches it
+    pinned = [
+        m.get("id")
+        for m in providers.get(dprov, {}).get("models", [])
+        if isinstance(m, dict)
+    ]
+    check(
+        bool(dprov) and bool(did) and did in pinned,
+        "the pinned default exists in models.json",
+        f"{dprov}/{did} not declared (models: {pinned})",
+    )
+    # compaction reads each model's contextWindow; an omitted one gets pi's
+    # 128k default and mis-compacts on a 250k endpoint. type() is int, not
+    # isinstance: bool is an int subclass, and true would read as 1 token
+    no_ctx = [
+        f"{pid}/{m.get('id')}"
+        for pid, prov in providers.items()
+        for m in prov.get("models", [])
+        if isinstance(m, dict)
+        and (type(m.get("contextWindow")) is not int
+             or type(m.get("maxTokens")) is not int)
+    ]
+    check(
+        not no_ctx,
+        "every model declares contextWindow + maxTokens (compaction math)",
+        str(no_ctx),
     )
 
     # --- 5. global event contract (python <-> ui) ---------------------------

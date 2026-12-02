@@ -245,6 +245,12 @@ export default function Sessions() {
                 <div className="card-meters">
                   <span title="slot">slot {s.slot}</span>
                   <span title="config version">cfg {s.config_version ?? "—"}</span>
+                  {/* the live row's model; an offline row shows nothing */}
+                  {s.model && (
+                    <span title="model this session's process runs">
+                      {s.model.name ?? s.model.modelId}
+                    </span>
+                  )}
                   <span title="last activity">{fmtAgo(s.last_activity)}</span>
                 </div>
                 {held && (

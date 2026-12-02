@@ -13,6 +13,8 @@ export interface SessionRow {
   interrupted: boolean;
   session_file: string | null;
   config_version: string | null;
+  // the model the live process is on; null for an offline row
+  model: ModelSel | null;
   update_waiting: boolean;
   new_extensions: string[];
   last_activity: number | null;
@@ -102,7 +104,38 @@ export interface MessagesResp {
   leaf_id: string | null;
   cursor: number; // hub event id at snapshot time (SSE ?after=cursor)
   messages: Msg[];
+  // the model in effect: the live process's own, or the branch's last
+  // model_change when it is dead; null = the config default runs
+  model: ModelSel | null;
 }
+
+// --- models: a catalog per config version; one selection per session ---
+// Entries mirror models.json (id); a selection mirrors pi (modelId) and is
+// what a switch posts back. Named by provider+id — the same id sits under
+// several providers.
+export interface ModelEntry {
+  provider: string;
+  id: string;
+  name: string;
+  input: string[];
+  contextWindow: number | null;
+  maxTokens: number | null;
+}
+
+export interface ModelSel {
+  provider: string;
+  modelId: string;
+  name: string | null;
+}
+
+export interface ModelCatalog {
+  version: string; // the config version this catalog belongs to
+  default: ModelEntry | null;
+  models: ModelEntry[];
+}
+
+export const modelKey = (m: ModelEntry | ModelSel): string =>
+  "id" in m ? `${m.provider}/${m.id}` : `${m.provider}/${m.modelId}`;
 
 export interface OutboxFile {
   path: string;
