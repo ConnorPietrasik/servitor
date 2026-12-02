@@ -512,6 +512,20 @@ mkdir -p "$WORK/disk/etc/tmpfiles.d"
 cat > "$WORK/disk/etc/tmpfiles.d/servitor-x11.conf" <<'EOF'
 d /tmp/.X11-unix 1777 root root -
 EOF
+# chromium managed policy: the launcher passes
+# --disable-blink-features=AutomationControlled (app/iso/browser.py — keeps
+# navigator.webdriver false under CDP), and current chromium lists that switch
+# in its own "bad flags" table, answering every cold start with a yellow
+# "unsupported command-line flag" bar. The bar is a warning about a switch the
+# launcher deliberately chose, and this policy is the exact silencer for it
+# (in a headed browser --disable-infobars is inert, and --test-type would
+# reclassify the whole process as a test). It is read by every chromium the
+# guest runs — the slot browsers are all there is.
+mkdir -p "$WORK/disk/etc/chromium/policies/managed"
+cat > "$WORK/disk/etc/chromium/policies/managed/servitor-browser.json" <<'EOF'
+{"CommandLineFlagSecurityWarningsEnabled": false}
+EOF
+chmod 0644 "$WORK/disk/etc/chromium/policies/managed/servitor-browser.json"
 cat > "$WORK/disk/etc/fstab" <<EOF
 # / etc/fstab
 UUID=$ROOT_UUID  /  ext4  defaults  0 1
@@ -685,6 +699,9 @@ want_file /opt/servitor/agent-config/SYSTEM.md "first-boot config staging has no
 want_file /usr/bin/chromium "a browser session starts nothing: chromium is not installed"
 want_file /usr/bin/Xvfb "no virtual display: the browser cannot start headed"
 want_file /usr/bin/x11vnc "no viewer: a human can never take the browser over"
+want_grep /etc/chromium/policies/managed/servitor-browser.json \
+  '"CommandLineFlagSecurityWarningsEnabled": false' \
+  "the bad-flags bar returns on every cold start (the launcher's automation flag is deliberate)"
 want_file /usr/share/fonts/TTF/DejaVuSans.ttf \
   "no font file: every page renders as blank boxes (fontconfig alone resolves)"
 grep -q '^browser:x:9020:' "$CHK/etc/passwd" 2>/dev/null \

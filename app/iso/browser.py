@@ -262,9 +262,13 @@ def _chromium_argv(p: BrowserPlan) -> list[str]:
         "--disable-session-crashed-bubble",
         "--disable-dev-shm-usage",
         "--start-maximized",
-        # the two that matter for a real account: no automation blink feature,
-        # and a working (software) WebGL so the fingerprint is complete rather
-        # than conspicuously absent
+        # the two that matter for a real account: no automation blink feature
+        # (without it, the CDP attach sets navigator.webdriver), and a working
+        # (software) WebGL so the fingerprint is complete rather than
+        # conspicuously absent. --disable-blink-features sits on chromium's
+        # bad-flag list, so the image ships the managed policy
+        # CommandLineFlagSecurityWarningsEnabled=false (build.sh) that silences
+        # its bar — a visible bar means a policy-less image, not a dead flag.
         "--disable-blink-features=AutomationControlled",
         "--use-gl=angle",
         "--use-angle=swiftshader",
