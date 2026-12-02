@@ -632,13 +632,20 @@ class Lifecycle:
         return {"handoff": text}
 
     async def browser_watch(self, session_id: str, on: bool) -> dict:
-        """Frames of the agent's tab, for the chat header — on a viewer's ask.
+        """Frames of the agent's tab, for the chat's frame strip — on a
+        viewer's ask.
 
         Two gates that mean different things: this call is the *intent* ("I am
         looking, and I want the bytes"), the hub's consumer count in
         ``frames_watchdog`` is the *fact* (someone is really connected). Both
         must hold — that is what makes "off" mean zero bytes: with the watch off
         there is no CDP connection, no screencast, no frames in RAM.
+
+        An off also tells the connected watchers the ask is gone
+        (``browser_frame_off``): a viewer that wanted frames but did not refuse
+        re-tells only on a stream edge or when it next resumes — a pause alone
+        sends nothing — so it must be told the server's memory of the ask is
+        gone.
         """
         row = self._row_or_raise(session_id)
         if not row.browser:
@@ -648,6 +655,10 @@ class Lifecycle:
             cast = self._casts.pop(session_id, None)
             if cast is not None:
                 await cast.stop()
+            # the watchdog's stop (the last watcher left) has no one to tell;
+            # this one is owed to the connected viewers — cast or no cast, the
+            # session-wide ask is gone and their tell-marks are stale
+            self.events.add(session_id, "browser_frame_off", "a viewer's off")
             return {"watching": False}
         p = self.browser_plan(row)
         self._frames_wanted.add(session_id)

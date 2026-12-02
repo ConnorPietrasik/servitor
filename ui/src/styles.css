@@ -53,8 +53,17 @@ a {
 }
 
 .page.chat {
-  padding-bottom: 0;
+  /* the bottom safe-area inset lives on the page, not on the composer: the
+     last row is the frame strip when it is present, the composer when it is
+     not, and both must clear the home indicator without extra gaps between
+     them. When the viewport shrinks below what the fixed rows plus the
+     transcript floor need (small phone, keyboard up), the page scrolls
+     rather than squeezing a row: the strip stays in flow at the chat's
+     bottom, never pinned — only .chat-body compresses, and only down to
+     that floor, so the transcript is never a sliver behind the rows */
+  padding-bottom: env(safe-area-inset-bottom);
   height: 100dvh;
+  overflow-y: auto;
 }
 
 /* ---- top bar ---- */
@@ -67,6 +76,7 @@ a {
   top: 0;
   background: var(--bg);
   z-index: 5;
+  flex-shrink: 0;
 }
 
 .topbar h1 {
@@ -274,6 +284,7 @@ a {
   gap: 4px;
   border-bottom: 1px solid var(--line);
   margin-top: 4px;
+  flex-shrink: 0;
 }
 
 .tab {
@@ -300,10 +311,13 @@ a {
 
 /* ---- messages ---- */
 /* the list plus the "back to the latest" pill, which floats over it so
-   showing/hiding never moves the composer */
+   showing/hiding never moves the composer. The floor is the transcript's
+   share of a shrinking viewport: below it the PAGE scrolls instead (see
+   .page.chat) — a list squeezed to its padding is a sliver nobody can read
+   or touch */
 .chat-body {
   flex: 1;
-  min-height: 0;
+  min-height: 160px;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -488,10 +502,11 @@ a {
 .composer {
   border-top: 1px solid var(--line);
   background: var(--bg);
-  padding: 8px 4px calc(10px + env(safe-area-inset-bottom));
+  padding: 8px 4px 10px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .row {
@@ -654,6 +669,7 @@ a {
   flex-direction: column;
   gap: 8px;
   padding: 0 12px;
+  flex-shrink: 0;
 }
 
 .dialog-card {
@@ -1026,12 +1042,23 @@ a {
   color: var(--muted);
 }
 
-/* the header thumbnail: what the agent is looking at, one tap from the viewer.
-   Fixed box so a frame never reflows the topbar, and it is simply absent when
-   this viewer turned frames off. */
+/* the chat footer's thumbnail: what the agent is looking at, one tap from the
+   viewer. Below the message bar so it stays in view while the run streams and
+   the human types (with the keyboard up, the shrinking viewport keeps it above
+   the keys). A frame never reflows the strip (fixed box), and it is simply
+   absent when this viewer turned frames off. */
+.frame-strip {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 2px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  flex-shrink: 0; /* the page scrolls before it squeezes — see .page.chat */
+}
+
 .btn.frame-thumb {
-  width: 60px;
-  height: 38px;
+  width: min(208px, 58vw);
+  aspect-ratio: 16 / 9;
   padding: 0;
   overflow: hidden;
   display: flex;
@@ -1050,7 +1077,7 @@ a {
 
 .frame-wait {
   color: var(--muted);
-  font-size: 15px;
+  font-size: 22px;
 }
 
 .frames-row {

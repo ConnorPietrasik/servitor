@@ -27,10 +27,11 @@ export function BrowserPanel({
   sid: string;
   tick: number; // bumped by the session stream on browser_up/down/handoff
   handoff: string | null;
-  frames: Frames; // the viewer's own frame preference, shared with the header
+  frames: Frames; // the viewer's own frame preference, shared with the
+  // chat's footer strip
   onLinked: (linked: boolean) => void; // the live screen is up (or not) for
-  // this viewer: while it is, the header stops paying for frames it would
-  // only show stale
+  // this viewer: while it is, this viewer's ask pauses — a frame would be
+  // a picture of what already fills the tab
   onClose: () => void;
   onClearHandoff: () => void;
 }) {
@@ -311,9 +312,9 @@ export function BrowserPanel({
         <span className="muted">
           {frames.enabled
             ? "a thumbnail of the agent's tab — here while you are not on the live "
-              + "screen, in the chat header otherwise, hidden while you are on the real "
-              + "screen; the stream keeps running for the other viewers of this session, "
-              + "and it stops when the last watcher leaves"
+              + "screen, below the chat's message bar otherwise, hidden while you are "
+              + "on the real screen; the stream keeps running for the other viewers of "
+              + "this session, and it stops when the last watcher leaves"
             : "off: no thumbnail, and no bytes fetched for you — the session's "
               + "stream only runs while a viewer is watching and has asked"}
         </span>

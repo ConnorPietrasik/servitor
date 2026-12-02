@@ -151,7 +151,13 @@ export default function Chat() {
   // while it is, the frame thumbnail would be a stale frame of what is
   // already filling the tab, so the ask pauses with it
   const [screenLinked, setScreenLinked] = useState(false);
-  // the frames of the agent's tab, for the header thumbnail. Asked for, not
+  // bumped when this session's stream is back from uncertain server state:
+  // a gap resync, or a transport reconnect — a restart can hide behind the
+  // drop and resume with no gap at all (a fresh hub passes the stale cursor
+  // before we are back), and in both cases the app's memory of the frames
+  // ask is gone, so the frames hook re-tells it on this edge
+  const [streamGen, setStreamGen] = useState(0);
+  // the frames of the agent's tab, for the footer strip. Asked for, not
   // assumed: the hook holds the viewer's own preference; ON is automatic while
   // this viewer is looking and wants bytes, and OFF is the viewer's act —
   // unmount, a hidden tab and the real viewer up send nothing (a leaving
@@ -160,10 +166,13 @@ export default function Chat() {
   const frames = useFrames(
     sid ?? "",
     // frames are asked for while this viewer is looking AND not staring at the
-    // live screen: on the chat view the thumbnail is the view of the tab; on
-    // the browser tab it is until the viewer links — after that the screen
-    // below IS the thumbnail, and a stale frame beside it is only wrong
-    !!row?.browser && !screenLinked,
+    // live screen: on the chat view the strip below the message bar is the
+    // view of the tab; on the browser tab it is until the viewer links —
+    // after that the screen below IS the thumbnail, and a stale frame beside
+    // it is only wrong. The files tab shows no frame, so the ask pauses there
+    // (silently — a pause is not an "off")
+    !!row?.browser && subview !== "files" && !screenLinked,
+    streamGen,
   );
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const [composerPrefill, setComposerPrefill] = useState<string | null>(null);
@@ -478,6 +487,13 @@ export default function Chat() {
         // a pointer, not a picture: the bytes are fetched once, by seq
         frames.offer(d as any);
         break;
+      case "browser_frame_off":
+        // a viewer's off cleared the ask for everyone: the frames hook drops
+        // its tell-mark (the next resume or stream edge re-tells) and the
+        // panel re-fetches so the "filming …" line goes with the stream
+        frames.askCleared();
+        setBrowserTick((c) => c + 1);
+        break;
       default:
         // started/respawned/idle_killed/...: refresh the row
         if (sid) void refreshRow(sid);
@@ -573,10 +589,24 @@ export default function Chat() {
         () => {
           // the ring evicted past our position: re-fetch + re-attach
           // (never partial data) — and revalidate the file listing: its
-          // deltas were in the evicted window and will not be re-published
+          // deltas were in the evicted window and will not be re-published.
+          // A restart may show itself here (a hub that never issued our
+          // cursor) or as a gapless reconnect (a fresh hub passes the stale
+          // cursor before we are back): the frames ask re-tells on both
+          // edges
           flushPersist();
           void attach();
           setFileEv((c) => ({ seq: (c?.seq ?? 0) + 1, delta: null }));
+          setStreamGen((c) => c + 1);
+        },
+        () => {
+          // the stream dropped and came back (a hidden tab instead closes
+          // its stream and re-attaches, so this is a visible tab only): a
+          // restart can hide behind the drop and resume with no gap, and
+          // the resume is continuous over the hole — only this edge knows
+          // the server's memory of the frames ask may be gone: re-tell on
+          // it
+          setStreamGen((c) => c + 1);
         },
       );
     } catch (e) {
@@ -1206,14 +1236,6 @@ export default function Chat() {
           </span>
         </div>
         <div className="actions">
-          {/* a browser session's tab is worth a thumbnail while the header is
-              the view of it — but once this viewer is on the real screen the
-              screen below IS the thumbnail, and a stale frame beside it is
-              only wrong; a strict or plain session has no browser to film, and
-              a placeholder that opens an absent panel is worse than nothing */}
-          {row?.browser && subview !== "browser" ? (
-            <FrameThumb frames={frames} onOpen={() => setSubview("browser")} />
-          ) : null}
           <button
             className={`btn ${row?.stable ? "primary" : "ghost"}`}
             onClick={async () => {
@@ -1517,6 +1539,19 @@ export default function Chat() {
               </button>
             )}
           </div>
+
+          {/* the agent's tab, below the message bar: big enough to watch while
+              the run streams and the human types — one tap for the real
+              screen. It renders nothing until this viewer turns frames on
+              (the "live frames" toggle on the browser tab); the 🌐 chip in
+              the header is the way in either way. A strict or plain session
+              has no browser to film, and a placeholder that opens an absent
+              panel is worse than nothing */}
+          {row?.browser && frames.enabled ? (
+            <div className="frame-strip">
+              <FrameThumb frames={frames} onOpen={() => setSubview("browser")} />
+            </div>
+          ) : null}
         </>
       )}
 

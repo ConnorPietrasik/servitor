@@ -710,6 +710,7 @@ function _bind(
   names: string[],
   onEvent: SseHandler,
   onGap: () => void,
+  onReopen?: () => void,
 ): () => void {
   const handlers: [string, EventListener][] = names.map((n) => [
     n,
@@ -727,6 +728,18 @@ function _bind(
     },
   ]);
   for (const [n, h] of handlers) es.addEventListener(n, h);
+  if (onReopen) {
+    // a reconnect, not the first connect: an app restart breaks every
+    // stream, but the resume may show no gap (a fresh hub re-issues ids from
+    // 1 and can pass our stale cursor before we are back) — this edge is the
+    // other half of where the server's memory can be gone, so the caller
+    // re-tells whatever volatile state a restart wipes
+    let opened = false;
+    es.addEventListener("open", () => {
+      if (opened) onReopen();
+      opened = true;
+    });
+  }
   es.addEventListener("error", () => {
     /* EventSource auto-reconnects (with Last-Event-ID); the gap
        event is the resync signal if the ring moved on */
@@ -740,11 +753,17 @@ function _bind(
 // Last-Event-ID on every (re)connect, so a dropped connection resumes
 // exactly where it stopped. A `gap` event means the ring evicted past
 // our position: the caller re-fetches /messages and re-subscribes.
+// onReopen fires on every reconnect after the first (not on the initial
+// connect, and not after a gap re-attach, which mints a fresh
+// EventSource and a fresh cursor): the drop can have hidden an app
+// restart that resumes without a gap, so the caller re-tells its volatile
+// asks on that edge.
 export function subscribeEvents(
   sid: string,
   after: number,
   onEvent: SseHandler,
   onGap: () => void,
+  onReopen?: () => void,
 ): () => void {
   const es = new EventSource(`/api/v1/sessions/${sid}/events?after=${after}`);
   const names: (string)[] = [
@@ -773,6 +792,7 @@ export function subscribeEvents(
     "browser_down",
     "browser_handoff",
     "browser_frame",
+    "browser_frame_off",
     "file_uploaded",
     "file_kept",
     "lib_saved",
@@ -781,5 +801,5 @@ export function subscribeEvents(
     "file_renamed",
     "gap",
   ];
-  return _bind(es, names, onEvent, onGap);
+  return _bind(es, names, onEvent, onGap, onReopen);
 }

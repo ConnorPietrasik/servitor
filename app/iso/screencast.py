@@ -1,4 +1,4 @@
-"""Live frames of what the agent is looking at, for the chat header.
+"""Live frames of what the agent is looking at, for the chat's frame strip.
 
 Design contract
 ---------------
@@ -73,7 +73,7 @@ _TICK: object = object()
 #: fresh cast from a stale frame (see the module contract, "generation").
 _CAST_GENS = itertools.count(1)
 
-#: A frame a phone can read at header size, cheap to hold: 480x300 jpeg at
+#: A frame a phone can read at strip size, cheap to hold: 480x300 jpeg at
 #: quality 35 is 12-25 KB on a real ATS form.
 FRAME_MAX_W = 480
 FRAME_MAX_H = 300
@@ -89,7 +89,7 @@ FRAME_MIN_INTERVAL_SEC = 0.75
 #: that fetches a pointer two generations old gets a 404 and waits for the next.
 FRAME_KEEP = 2
 
-#: A frame bigger than this is not a header thumbnail (a 4K page, or a Chrome
+#: A frame bigger than this is not a strip thumbnail (a 4K page, or a Chrome
 #: that ignored the size request): drop it, logged.
 FRAME_MAX_BYTES = 96 * 1024
 

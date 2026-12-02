@@ -1,24 +1,36 @@
 // Live frames of the tab the agent is looking at, for whoever is watching.
 //
 // The rules this hook exists to keep:
-// - **Frames are asked for.** The app opens its DevTools connection to the
-//   browser only while this hook says a viewer wants bytes, and stops it on
-//   its own when the session's stream loses its subscriber — a locked phone
-//   stops paying without anyone saying goodbye.
+// - **Frames are asked for, and the tell is re-told only when it can be
+//   stale.** The app opens its DevTools connection to the browser only while
+//   the ask is outstanding, and stops it on its own when the session's stream
+//   loses its subscriber — a locked phone stops paying without anyone saying
+//   goodbye. The server's memory of asks is volatile: an app restart wipes
+//   it, and a viewer's off clears it for everyone. So the tell goes out once
+//   per session and is re-told only where that memory can be gone — a
+//   resync from scratch (a gap), this viewer's stream down and back (a
+//   hidden tab, or a transport reconnect that may resume with no gap at all:
+//   a restart hides behind either, and a fresh hub can pass the stale cursor
+//   before we are back), and the server saying the ask was cleared
+//   (`browser_frame_off`). A pause with the stream still up (the files tab,
+//   the live screen) never re-tells.
 // - **ON is automatic, OFF is a user act.** A viewer that is looking, wants
-//   bytes, is visible, and is not staring at the live screen asks for the
-//   stream — the mount, the chat view, leaving the real screen all ask, no
-//   gesture needed. Being ON the live screen pauses the ASK for this viewer
-//   (a frame would be a picture of what already fills the tab) but sends no
-//   "off". But an "off" is sent only by the checkbox: mount, hide and unmount
-//   never say no, because there is no viewer identity — a "no" would stop the
-//   SESSION's stream for every viewer (including ones that wanted it), and a
-//   viewer who leaves or locks is not a viewer who refused. The stream ends
-//   when the last watcher's stream closes (the app counts subscribers), and a
-//   remembered ask revives it on the return.
+//   bytes, is visible, and is not staring at the live screen holds the ask,
+//   no gesture needed. The files tab, a hidden tab and the live screen up
+//   all pause this viewer's CONSUMING (a frame would be a picture of what
+//   already fills the tab, or nothing at all) and send nothing: while the
+//   stream stays up (files tab, live screen) the cast simply keeps running
+//   and the pause stops only this viewer's byte fetches, and a hidden tab's
+//   return re-tells when its stream is back. An "off" is sent only by the
+//   checkbox: mount, hide and unmount never say no, because there is no
+//   viewer identity — a "no" would stop the SESSION's stream for every
+//   viewer (including ones that wanted it), and a viewer who leaves or locks
+//   is not a viewer who refused. The stream ends when the last watcher's
+//   stream closes (the app counts subscribers), and a remembered ask revives
+//   it on the return.
 // - **The preference is the viewer's, not the session's** (localStorage), and
 //   a default-off viewer mounting sends nothing — it darkens nobody else's
-//   header.
+//   footer.
 // - **A cast has a generation.** The app re-creates the cast on every
 //   reap-and-restart (a reap, an off, the idle kill), and each new one numbers
 //   its frames from 1 again: this resets its bookkeeping on a HIGHER gen and
@@ -45,19 +57,32 @@ export interface Frames {
   pointer: FramePointer | null;
   /** feed one `browser_frame` event from the session stream */
   offer: (p: FramePointer) => void;
+  /** the session's frame stream is off (a viewer's off, session-wide): the
+   *  server no longer holds this viewer's ask — the next resume or stream
+   *  edge re-tells it, but nothing is re-told right now (that would undo the
+   *  other viewer's off the moment it lands) */
+  askCleared: () => void;
 }
 
-export function useFrames(sid: string, active: boolean): Frames {
+export function useFrames(sid: string, active: boolean, streamGen: number): Frames {
   const [enabled, setEnabledState] = useState<boolean>(() => api.framesWanted());
   const [src, setSrc] = useState<string | null>(null);
   const [pointer, setPointer] = useState<FramePointer | null>(null);
   const url = useRef<string | null>(null);
   const seen = useRef(0);
-  // the cast generation the bookkeeping above belongs to (the header rules)
+  // the cast generation the bookkeeping above belongs to (the rules above)
   const gen = useRef(0);
-  // whether this viewer is the reason the cast is running ("am I looking, do I
-  // want bytes, is the page visible")
+  // whether this viewer is consuming right now ("am I looking, do I want
+  // bytes, is the page visible") — a pointer is billed to this viewer only
+  // while this holds
   const asked = useRef(false);
+  // the sid this mount told the server about: a watch(true) sent, no
+  // watch(false) since, and the tell not since cleared as suspect — the
+  // server's memory of asks is volatile (a restart wipes it, a viewer's off
+  // clears it, this viewer's stream can be down for any of it), so the mark
+  // is dropped on those edges and the next sync re-tells; a pause with the
+  // stream still up keeps it
+  const toldFor = useRef<string | null>(null);
 
   const sendWatch = useCallback(
     (on: boolean) => {
@@ -66,7 +91,19 @@ export function useFrames(sid: string, active: boolean): Frames {
     [sid],
   );
 
-  // OFF is the checkbox's word only (see the header): a "no" is session-wide,
+  // the tell: owed when it has not gone out for this sid, or went out and
+  // the server's memory of it has since been cleared (a resync, a viewer's
+  // off) — never re-told by a pause alone
+  const sync = useCallback(() => {
+    const want = active && enabled && !document.hidden;
+    if (want && toldFor.current !== sid) {
+      sendWatch(true);
+      toldFor.current = sid;
+    }
+    asked.current = want;
+  }, [active, enabled, sendWatch]);
+
+  // OFF is the checkbox's word only: a "no" is session-wide,
   // so every automatic transition — mount, hide, unmount — stays silent, and
   // the app's subscriber count decides when the stream actually ends. ON
   // needs no send here: the effect's sync() below asks on the same change, and
@@ -75,7 +112,12 @@ export function useFrames(sid: string, active: boolean): Frames {
     (on: boolean) => {
       api.setFramesWanted(on);
       setEnabledState(on);
-      if (!on) sendWatch(false);
+      if (!on) {
+        sendWatch(false);
+        // the app has been told: the next ON must re-tell the ask, so the
+        // tell-mark goes with it
+        toldFor.current = null;
+      }
     },
     [sendWatch],
   );
@@ -130,35 +172,58 @@ export function useFrames(sid: string, active: boolean): Frames {
   );
 
   // the ask: automatic ON (this viewer is looking, wants bytes, the page is
-  // visible), silent on every other transition — the header rules say why
+  // visible), silent on every other transition
   useEffect(() => {
     if (!sid) return;
-    const sync = () => {
-      const want = active && enabled && !document.hidden;
-      if (want && !asked.current) sendWatch(true);
-      asked.current = want;
-    };
     sync();
-    document.addEventListener("visibilitychange", sync);
+    const onVis = () => {
+      if (document.hidden) {
+        // the stream goes down with the tab: a restart can hide behind the
+        // hide and no gap would ever be seen, so the tell-mark goes with the
+        // stream — the show's sync re-tells
+        toldFor.current = null;
+      }
+      sync();
+    };
+    document.addEventListener("visibilitychange", onVis);
     return () => {
-      document.removeEventListener("visibilitychange", sync);
-      // no "off" on the way out: a leaving viewer is not a refusing one. The
-      // stream ends when the last watcher's stream closes (the app counts it),
-      // and the remembered ask revives it when this one returns
+      document.removeEventListener("visibilitychange", onVis);
+      // no "off" on the way out: a leaving viewer is not a refusing one
       asked.current = false;
       drop();
     };
-  }, [sid, active, enabled, sendWatch, drop]);
+  }, [sid, sync, drop]);
 
-  return { enabled, setEnabled, src, pointer, offer };
+  // the session stream is back from uncertain server state — a gap resync or
+  // a transport reconnect (a restart can hide behind either, and a fresh hub
+  // re-issues ids from 1, so the resume may be continuous over the hole):
+  // the server's memory of asks may be gone — the tell-mark goes with the
+  // edge and the next sync re-tells
+  const lastGen = useRef(0);
+  useEffect(() => {
+    if (!sid || streamGen === lastGen.current) return;
+    lastGen.current = streamGen;
+    toldFor.current = null;
+    sync();
+  }, [streamGen, sync]);
+
+  // the server dropped the ask (a viewer's off, session-wide): the tell-mark
+  // goes with it, and the current frame with it — a frozen frame reads as
+  // live. The next resume or stream edge re-tells; see the interface
+  const askCleared = useCallback(() => {
+    toldFor.current = null;
+    drop();
+  }, [drop]);
+
+  return { enabled, setEnabled, src, pointer, offer, askCleared };
 }
 
-/** The header's thumbnail: what the agent is looking at, one tap from the real
- * viewer. Chat renders it only for a session that has a browser at all, and it
- * renders nothing until this viewer turns frames on (the browser tab's "live
- * frames" toggle) — the 🌐 chip beside it is the way in either way. On the
- * browser tab itself, the same bytes sit beside the "filming …" line while
- * the live screen is not up. */
+/** The chat footer's thumbnail (below the message bar): what the agent is
+ * looking at, one tap from the real viewer. Chat renders it only for a session
+ * that has a browser at all, and it renders nothing until this viewer turns
+ * frames on (the browser tab's "live frames" toggle) — the 🌐 chip in the
+ * header is the way in either way. On the browser tab itself, the same bytes
+ * sit beside the "filming …" line while the live screen is not up. */
 export function FrameThumb({
   frames,
   onOpen,

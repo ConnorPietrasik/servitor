@@ -650,8 +650,13 @@ async def test_watch_off_is_a_full_teardown(tmp_path):
     lc = _lc_bare()
     cast = _StubCast()
     lc._casts["s1"] = cast
+    seen = []
+    lc.events.add = lambda sid, kind, detail="": seen.append((kind, detail))
     out = await lc.browser_watch("s1", False)
     assert out == {"watching": False} and cast.stopped and lc._casts == {}
+    # the connected watchers hear the ask is gone: a viewer that wanted frames
+    # re-tells on its next resume or stream edge, not on the silence
+    assert seen == [("browser_frame_off", "a viewer's off")]
 
     lc2 = _lc_bare()
     lc2.cfg.registry = SimpleNamespace(
@@ -665,8 +670,11 @@ async def test_a_cast_with_no_subscriber_is_stopped():
     lc = _lc_bare()
     cast = _StubCast()
     lc._casts["s1"] = cast
+    seen = []
+    lc.events.add = lambda sid, kind, detail="": seen.append((kind, detail))
     await lc.frames_watchdog()  # no hub at all
     assert cast.stopped and lc._casts == {}
+    assert seen == [], "the watchdog's stop has no watcher to tell"
     assert lc._cast_graveyard == set(), "finished on the spot: nothing to hold"
 
     live = _StubCast()
