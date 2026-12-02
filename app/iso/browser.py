@@ -576,6 +576,15 @@ def _vnc_argv(p: BrowserPlan) -> list[str]:
         # loopback twice over: bind to it, and accept only clients that came
         # from it (the derived address — no written-out literal)
         "-listen", LOOPBACK, "-allow", LOOPBACK,
+        # x11vnc's own IPv6 listeners off. Its libvncserver keeps one of its
+        # own: -rfbport moves only the v4 port, so a v6 listener stays on
+        # the VNC standard port (5900), all interfaces, and the first
+        # instance to start holds it — a second door to that slot's screen
+        # no rule pins. This flag never reaches that socket (it is
+        # x11vnc's, not libvncserver's); the firewall's drop of the standard
+        # port (deploy/guest/firewall-nftables.sh) closes it for every uid,
+        # and the pinned v4 port is then the only door.
+        "-noipv6",
         # no password: reachability IS the credential (this uid, or root
         # through the app's viewer route); -forever/-shared so a dropped
         # phone screen does not end the session's viewer

@@ -173,7 +173,18 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
     The pin covers `slot1`–`slot16`, so that is the range a browser can be
     planned for: a pool wider than it (or a row on a renamed slot) is refused a
     browser with the reason rather than handed a port every other slot can reach.
-    `browser/<slot>`
+    The one port outside the pin is still closed: x11vnc's libvncserver opens
+    the VNC standard port (5900, display 0) on IPv6 (all interfaces) in
+    addition to the slot's own port — `-rfbport` moves only the IPv4 port,
+    the v6 listener keeps the library's default — and the first instance to
+    start holds it, a second door to that slot's screen that x11vnc's own
+    allow-list still admits (`::1` counts as `127.0.0.1`): every slot uid
+    could walk through. The firewall drops the standard port for everyone,
+    root included — not the pool base, so a moved base cannot move the door
+    (the env gate refuses a base whose slot pool would reach it) — and that
+    rule is what closes it: x11vnc is started without IPv6, but the flag is
+    x11vnc's, not libvncserver's, and reaches only its own same-port
+    listener. `browser/<slot>`
     is a **durable** Chrome profile — its logins, saved credentials and autofill
     are what make a slot warm for the next session — so `release()` excludes it
     from the owner sweep and an explicit human **wipe** is the only thing that
@@ -188,7 +199,10 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
     the session's — there is no viewer identity to key a cast on, so the first
     viewer to ask starts it for the session and any one of them saying off stops
     it for all. A viewer that did not ask pays nothing: the frames another
-    viewer's ask produces are dropped unread, never fetched. Chrome sends no
+    viewer's ask produces are dropped unread, never fetched. A viewer on the
+    live screen pays nothing either — a frame there would be a picture of
+    what already fills the tab, so its ask pauses while the screen is up
+    (and sends no "off"). Chrome sends no
     screencast frame until a page renders (and stops three frames in unless every
     one is acknowledged, on the page it came from), so the watcher captures one
     itself when it takes a subject — a viewer sees the tab, not an empty box. A strict session gets no browser and no CDP URL (invariant 15's

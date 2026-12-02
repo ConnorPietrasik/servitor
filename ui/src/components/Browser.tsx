@@ -20,6 +20,7 @@ export function BrowserPanel({
   tick,
   handoff,
   frames,
+  onLinked,
   onClose,
   onClearHandoff,
 }: {
@@ -27,6 +28,9 @@ export function BrowserPanel({
   tick: number; // bumped by the session stream on browser_up/down/handoff
   handoff: string | null;
   frames: Frames; // the viewer's own frame preference, shared with the header
+  onLinked: (linked: boolean) => void; // the live screen is up (or not) for
+  // this viewer: while it is, the header stops paying for frames it would
+  // only show stale
   onClose: () => void;
   onClearHandoff: () => void;
 }) {
@@ -37,16 +41,23 @@ export function BrowserPanel({
   const stage = useRef<HTMLDivElement | null>(null);
   const rfb = useRef<RFB | null>(null);
   const busy = useRef(false);
+  // a refusal (security failure) already says why the pipe is dead; the
+  // disconnect that follows must not overwrite it with the generic "closed"
+  const refused = useRef(false);
 
   const load = useCallback(async () => {
     try {
       const s = await api.browserStatus(sid);
       setStatus(s);
-      setPhase((p) => (p === "linked" ? p : s.up ? "ready" : "down"));
+      // a status refresh says where the browser is; it does not un-lost a
+      // dead pipe — only a new connect's "connect" does
+      setPhase((p) => (p === "linked" || p === "lost" ? p : s.up ? "ready" : "down"));
       return s;
     } catch (e) {
       setNote(String(e));
-      setPhase("down");
+      // a failed status fetch does not change where the pipe is: only the
+      // pipe's own events do (mirroring the success path above)
+      setPhase((p) => (p === "linked" || p === "lost" ? p : "down"));
       return null;
     }
   }, [sid]);
@@ -62,7 +73,8 @@ export function BrowserPanel({
       rfb.current = null;
     }
     if (stage.current) stage.current.replaceChildren();
-  }, []);
+    onLinked(false);
+  }, [onLinked]);
 
   // leaving the panel closes the pipe (the panel is the only owner)
   useEffect(() => () => disconnect(), [disconnect]);
@@ -71,6 +83,7 @@ export function BrowserPanel({
     if (!stage.current || busy.current) return;
     busy.current = true;
     disconnect();
+    refused.current = false;
     try {
       const client = new RFB(stage.current, api.browserWsUrl(sid), { shared: true });
       client.scaleViewport = true;
@@ -80,14 +93,28 @@ export function BrowserPanel({
       client.addEventListener("connect", () => {
         setPhase("linked");
         setNote(null);
+        onLinked(true);
       });
-      client.addEventListener("disconnect", (ev) => {
+      client.addEventListener("disconnect", () => {
+        // only the current client may bookkeep: a released, replaced or
+        // unmounted pipe belongs to whoever took over (or nobody) — and a
+        // close we caused must not spend a status fetch explaining itself
+        if (rfb.current !== client) return;
         setPhase("lost");
-        const reason = ev?.detail?.reason;
-        setNote(reason ? `viewer closed: ${reason}` : "viewer closed");
+        onLinked(false);
+        // noVNC's disconnect event carries only {clean}: the pipe's close
+        // code and reason never reach it, so the honest answer is read from
+        // the status — the one place that knows whether the screen's port
+        // is even open
+        if (!refused.current) void lostNote(client);
       });
       client.addEventListener("securityfailure", (ev) => {
+        // the same staleness rule as disconnect: a released client's late
+        // refusal must not bookkeep on the pipe that replaced it — or set
+        // `refused` and blind that pipe's own lost note
+        if (rfb.current !== client) return;
         setPhase("lost");
+        refused.current = true;
         setNote(`viewer refused: ${ev?.detail?.reason ?? ev?.detail?.status ?? "?"}`);
       });
       rfb.current = client;
@@ -97,6 +124,25 @@ export function BrowserPanel({
       setNote(String(e));
     } finally {
       busy.current = false;
+    }
+  }
+
+  /* What a dead pipe actually means, from the one place that knows: the
+     screen's port, not the socket. The app waits a few seconds for x11vnc
+     (it respawns on its own), so a just-dead screen is often back by the
+     time this runs — the note then says "reconnect", which is the truth. */
+  async function lostNote(client: RFB) {
+    const s = await load();
+    // the status fetch outlived the pipe: a reconnect (or a stop) took over
+    // while it was in flight — its answer belongs to a dead pipe and must
+    // not land on the new state (a "closed" note on a live screen)
+    if (rfb.current !== client) return;
+    if (s && s.up && !s.vnc_port_open) {
+      setNote("the screen (x11vnc) is not answering — it comes back on its own; tap reconnect in a moment");
+    } else if (s && !s.up) {
+      setNote("the browser is down — start it, then reconnect");
+    } else {
+      setNote("viewer closed — the pipe to the screen dropped; reconnect");
     }
   }
 
@@ -118,6 +164,7 @@ export function BrowserPanel({
   async function stopBrowser() {
     setNote("stopping the browser…");
     disconnect();
+    setPhase((p) => (p === "linked" ? "lost" : p));
     try {
       const out = await api.browserStop(sid);
       setNote(`browser stopped: ${out.stopped} process(es) signalled`);
@@ -142,6 +189,7 @@ export function BrowserPanel({
     )
       return;
     disconnect();
+    setPhase((p) => (p === "linked" ? "lost" : p));
     setNote("wiping the profile…");
     try {
       const out = await api.browserWipe(sid);
@@ -178,7 +226,16 @@ export function BrowserPanel({
         </label>
         <div className="spacer" />
         {linked ? (
-          <button className="btn ghost" onClick={disconnect}>
+          // bookkept here, not by the pipe's disconnect event (a released
+          // client is already stale by the time it fires): no fetch owed
+          <button
+            className="btn ghost"
+            onClick={() => {
+              setPhase("lost");
+              setNote(null);
+              disconnect();
+            }}
+          >
             release screen
           </button>
         ) : (
@@ -253,19 +310,24 @@ export function BrowserPanel({
         </label>
         <span className="muted">
           {frames.enabled
-            ? "a thumbnail of the agent's tab in the chat header — hidden while this "
-              + "viewer is on the real screen (below); the stream keeps running for "
-              + "the other viewers of this session, and it stops when the last "
-              + "watcher leaves"
+            ? "a thumbnail of the agent's tab — here while you are not on the live "
+              + "screen, in the chat header otherwise, hidden while you are on the real "
+              + "screen; the stream keeps running for the other viewers of this session, "
+              + "and it stops when the last watcher leaves"
             : "off: no thumbnail, and no bytes fetched for you — the session's "
               + "stream only runs while a viewer is watching and has asked"}
         </span>
       </div>
       {s?.watching && s.subject ? (
         // the app's watcher is running (some viewer asked), so the tab it films
-        // is worth naming — but the bytes belong to the chat header: rendering a
-        // thumbnail of a screen already on screen would be pure cost
+        // is worth naming — and worth showing, while this viewer is not on the
+        // live screen: the thumbnail is the only view of the tab there is
+        // (on the real screen a frame beside it is pure cost, so it hides
+        // with the phase)
         <div className="frames-subject">
+          {phase !== "linked" && frames.src ? (
+            <img src={frames.src} alt="the agent's tab" />
+          ) : null}
           <span className="muted">filming {s.subject.title || s.subject.url}</span>
         </div>
       ) : null}

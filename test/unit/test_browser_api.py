@@ -81,12 +81,13 @@ def _lc(reg: _Registry) -> Lifecycle:
     return lc
 
 
-def _client(lc: Lifecycle) -> TestClient:
+def _client(lc: Lifecycle, edge_key: str = "") -> TestClient:
+    """Keyless by default (dev gate off); pass a key to run the gate."""
     state = SimpleNamespace(
         registry=lc.cfg.registry, lc=lc, boot_report=0,
         usage=SimpleNamespace(report=lambda: {}),
     )
-    cfg = SimpleNamespace(browser_origin=None, edge_key="")  # keyless: dev gate off
+    cfg = SimpleNamespace(browser_origin=None, edge_key=edge_key)
     return TestClient(build_app(state, cfg))
 
 
@@ -286,6 +287,114 @@ def test_the_viewer_ws_refuses_a_released_row_like_the_http_routes(tmp_path):
         with client.websocket_connect(f"/api/v1/sessions/{SID}/browser/ws") as ws:
             ws.receive_text()
     assert excinfo.value.code == 4409, "past the row gate: the unresolvable slot is a plan error"
+
+
+def test_the_viewer_ws_pipe_is_bidirectional_behind_the_key_gate(tmp_path):
+    """The edge gate consumes the ``connect`` and re-delivers it through a
+    wrapped receive; the viewer's route then reads its first real frame
+    through that same wrapper. The key is set (the production shape), the
+    fake screen answers, and a byte sent THROUGH the pipe proves the
+    server-side read survives past the re-delivered connect: the wrapper
+    must hold the transport's receive, not the shadowed name."""
+    import socket
+    import threading
+    import time
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    got: list[bytes] = []
+
+    def fake_vnc():
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(1)
+        conn, _ = srv.accept()
+        conn.sendall(b"RFB 003.008\n")
+        got.append(conn.recv(16))
+        conn.close()
+        srv.close()
+
+    t = threading.Thread(target=fake_vnc, daemon=True)
+    t.start()
+
+    lc = _lc(_Registry(_row(browser=True)))
+    lc.browser_plan = lambda row: SimpleNamespace(vnc_port=port)  # type: ignore[method-assign]
+    client = _client(lc, edge_key="test-key")  # keyed: the gate is on
+    with client.websocket_connect(
+        f"/api/v1/sessions/{SID}/browser/ws",
+        headers={"X-Servitor-Edge-Key": "test-key"},
+    ) as ws:
+        assert ws.receive_bytes() == b"RFB 003.008\n", "screen -> viewer through the gate"
+        ws.send_bytes(b"click")  # viewer -> screen: the second server-side read
+        end = time.time() + 5
+        while not got and time.time() < end:
+            time.sleep(0.01)
+        assert got == [b"click"], f"the byte must reach the screen: {got!r}"
+
+
+def test_the_viewer_ws_closes_4503_with_the_reason_when_the_screen_stays_down(
+    tmp_path, monkeypatch
+):
+    """x11vnc is the stack member the supervisor brings back on its own, so a
+    refused connect is not the end of the viewer: the route rides out the
+    respawn window and only then closes with the reason the UI turns into the
+    right note. A screen that stays down fails at the end of the budget —
+    with the close code and reason the panel reads, not a bare drop, so a tap
+    during a healthy respawn window never says "viewer closed"."""
+    import socket
+
+    from app.api import app as appmod
+
+    monkeypatch.setattr(appmod, "VIEWER_VNC_BUDGET_SEC", 0.3)
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    lc = _lc(_Registry(_row(browser=True)))
+    lc.browser_plan = lambda row: SimpleNamespace(vnc_port=port)  # type: ignore[method-assign]
+    client = _client(lc)
+    with pytest.raises(WebSocketDisconnect) as excinfo:
+        with client.websocket_connect(f"/api/v1/sessions/{SID}/browser/ws") as ws:
+            ws.receive_text()
+    assert excinfo.value.code == 4503
+    assert excinfo.value.reason == "browser viewer is not answering"
+
+
+def test_the_viewer_ws_picks_up_x11vnc_when_it_answers_mid_budget(tmp_path):
+    """The same window, the happy half: the screen comes up while the viewer
+    waits (a respawn, or a stack that was still starting), and the pipe
+    follows it — a tap during the respawn window simply works."""
+    import socket
+    import threading
+    import time
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    def late_listener():
+        time.sleep(0.4)  # x11vnc is a second behind; the budget is not
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(1)
+        conn, _ = srv.accept()
+        conn.sendall(b"RFB 003.008\n")
+        conn.close()
+        srv.close()
+
+    t = threading.Thread(target=late_listener, daemon=True)
+    t.start()
+    lc = _lc(_Registry(_row(browser=True)))
+    lc.browser_plan = lambda row: SimpleNamespace(vnc_port=port)  # type: ignore[method-assign]
+    client = _client(lc)
+    with client.websocket_connect(f"/api/v1/sessions/{SID}/browser/ws") as ws:
+        assert ws.receive_bytes() == b"RFB 003.008\n", "the pipe follows the respawned screen"
 
 
 def test_stop_needs_a_browser_of_its_own(tmp_path, monkeypatch):

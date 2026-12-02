@@ -103,6 +103,40 @@ def test_the_pin_precedes_the_loopback_accept_that_would_otherwise_allow_everyth
     assert "policy drop" in r.ruleset
 
 
+def test_the_stray_standard_port_drop_precedes_the_loopback_accept(tmp_path):
+    """The stray listener's port is the library's fixed default, not a
+    deployment value: the drop is written against the VNC standard port
+    (5900), and like the pins it must precede the loopback accept or it
+    never runs."""
+    r = _run(tmp_path)
+    assert r.returncode == 0, r.stderr
+    lines = [ln.strip() for ln in r.ruleset.splitlines()]
+    drops = [
+        i for i, ln in enumerate(lines)
+        if ln.startswith("iifname") and "vnc standard port" in ln
+    ]
+    assert len(drops) == 1, "exactly one stray-port drop, and it is the standard port"
+    assert 'tcp dport 5900 drop' in lines[drops[0]], \
+        "the stray listener keeps the library's default (5900) whatever the pool base is"
+    accept = lines.index('iif "lo" accept')
+    assert all(i < accept for i in drops), "the stray-port drop must precede the lo accept"
+
+
+def test_a_moved_vnc_base_does_not_move_the_stray_port_drop(tmp_path):
+    """The stray listener stays on 5900 when the pool moves (-rfbport only
+    moves the v4 listener), so the drop must stay on 5900 too: dropping the
+    moved base instead would close a port nobody listens on and leave the
+    stray door open on 5900."""
+    r = _run(tmp_path, SERVITOR_BROWSER_VNC_PORT_BASE="6100")
+    assert r.returncode == 0, r.stderr
+    lines = r.ruleset.splitlines()
+    stray = [ln for ln in lines if "vnc standard port" in ln]
+    assert stray and 'tcp dport 5900 drop' in stray[0], \
+        "the drop follows the protocol constant, not the pool base"
+    assert not any("tcp dport 6100 drop" in ln for ln in lines), \
+        "the moved base is nobody's: no drop may follow it"
+
+
 def test_a_guest_with_no_slot_users_still_gets_a_ruleset(tmp_path):
     """The unit taking ssh with it is the worst failure mode here: no slot users
     means no browser rules, not no firewall."""

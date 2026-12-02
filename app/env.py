@@ -198,21 +198,32 @@ DEPLOYMENT_ENV_NAMES: tuple[str, ...] = (
     "SERVITOR_DOCTOR_CWD",
 )
 
+#: The VNC standard port (display 0): a protocol constant, not a deployment
+#: value. It is where x11vnc's stray default listener always sits —
+#: libvncserver's IPv6 listener keeps this default no matter what -rfbport
+#: moves (app/iso/browser.py) — and the guest firewall drops it for every
+#: uid (deploy/guest/firewall-nftables.sh). A slot endpoint on it would
+#: answer on a port this app can never reach, so the pool bases must keep
+#: clear of it: refused here, not discovered at the first browser start.
+VNC_STANDARD_PORT = 5900
+
 #: The integer deployment settings with their documented defaults (the browser
 #: pool's loopback port bases).
 DEPLOYMENT_INT_DEFAULTS: dict[str, int] = {
     "SERVITOR_BROWSER_CDP_PORT_BASE": 9300,
-    "SERVITOR_BROWSER_VNC_PORT_BASE": 5900,
+    "SERVITOR_BROWSER_VNC_PORT_BASE": VNC_STANDARD_PORT,
 }
 
 
 def deployment_ints(env: Mapping[str, str] | None = None) -> dict[str, int]:
     """The integer deployment settings, validated as ports. A base must leave
     the whole slot pool inside the 16-bit range (a base that would overflow is
-    a config error, not a silently wrapped port), and the two pools must not
-    overlap (a shared port is a bind failure at the first browser start).
-    Malformed values are a ConfigError like every other parse here — the
-    app dies with the env file's fault, not a bare ValueError."""
+    a config error, not a silently wrapped port), the two pools must not
+    overlap (a shared port is a bind failure at the first browser start), and
+    neither pool may reach the VNC standard port (the firewall's blanket
+    drop: an endpoint there is unreachable by the app itself). Malformed
+    values are a ConfigError like every other parse here — the app dies with
+    the env file's fault, not a bare ValueError."""
     if env is None:
         env = os.environ
     out: dict[str, int] = {}
@@ -236,6 +247,21 @@ def deployment_ints(env: Mapping[str, str] | None = None) -> dict[str, int]:
             f"overlap: slot ports {cdp + 1}..{cdp + 16} and {vnc + 1}..{vnc + 16} "
             "share a port"
         )
+    for base, name in (
+        (cdp, "SERVITOR_BROWSER_CDP_PORT_BASE"),
+        (vnc, "SERVITOR_BROWSER_VNC_PORT_BASE"),
+    ):
+        # base+i for some i in 1..16 is the standard port iff the pool's
+        # span covers it: the overlap check above cannot see this (a CDP pool
+        # adjacent UNDER the VNC pool passes it and still lands on 5900)
+        if VNC_STANDARD_PORT - 16 <= base <= VNC_STANDARD_PORT - 1:
+            raise ConfigError(
+                f"{name}={base}: slot port {VNC_STANDARD_PORT} "
+                f"(base+{VNC_STANDARD_PORT - base}) sits on the VNC standard "
+                "port, which the guest firewall drops for every uid (x11vnc's "
+                "stray default listener) — a slot endpoint there is "
+                "unreachable by the app itself"
+            )
     return out
 
 

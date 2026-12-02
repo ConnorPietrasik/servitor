@@ -100,6 +100,26 @@ def test_the_two_port_bases_may_not_overlap():
     assert out["SERVITOR_BROWSER_CDP_PORT_BASE"] == 5883
 
 
+def test_no_slot_endpoint_may_use_the_vnc_standard_port():
+    """5900 is the port x11vnc's stray default listener always occupies, and
+    the guest firewall drops it for every uid (deploy/guest/firewall-nftables.sh)
+    — a slot endpoint on it would answer on a port the app itself can never
+    reach. The overlap check above cannot see this: a pool adjacent UNDER the
+    standard port passes it and still lands a slot port on it."""
+    # cdp_base=5884: slot16's CDP port is 5900 (the overlap check accepts this)
+    with pytest.raises(ConfigError, match="standard port"):
+        deployment_ints({"SERVITOR_BROWSER_CDP_PORT_BASE": "5884"})
+    # vnc_base=5890: slot10's VNC port is 5900
+    with pytest.raises(ConfigError, match="standard port"):
+        deployment_ints({"SERVITOR_BROWSER_VNC_PORT_BASE": "5890"})
+    # the boundary just below the pool is legal: 5883's pool ends at 5899
+    out = deployment_ints({"SERVITOR_BROWSER_CDP_PORT_BASE": "5883"})
+    assert out["SERVITOR_BROWSER_CDP_PORT_BASE"] == 5883
+    # and a moved base stays legal: the stray port is 5900, not the base
+    out = deployment_ints({"SERVITOR_BROWSER_VNC_PORT_BASE": "6100"})
+    assert out["SERVITOR_BROWSER_VNC_PORT_BASE"] == 6100
+
+
 def test_slot0_and_non_slots_get_no_browser(state):
     # slot0 is the doctor's probe slot: outside the app's pool, and the
     # firewall pins no port for it — a browser on it would answer on a port

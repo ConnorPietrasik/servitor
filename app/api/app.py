@@ -110,6 +110,7 @@ import logging
 import os
 import secrets
 import signal
+import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -148,6 +149,13 @@ PANEL_ACTIONS = ("start", "steer", "prompt", "abort", "release")
 # overwrites any client-supplied value, so a neighbor on the edge subnet
 # cannot forge it without the secret.
 EDGE_KEY_HEADER = "X-Servitor-Edge-Key"
+
+# How long the viewer route waits for the slot's x11vnc to answer before it
+# closes the pipe with 4503. x11vnc is the stack member the supervisor brings
+# back on its own, so this is the window that respawn rides through; a screen
+# that is genuinely down fails at the end of it, not at the first refused
+# connect.
+VIEWER_VNC_BUDGET_SEC = 8.0
 
 
 class EdgeKeyMiddleware:
@@ -203,6 +211,11 @@ class EdgeKeyMiddleware:
                 # server rejects the upgrade (uvicorn answers 403)
                 await send({"type": "websocket.close"})
                 return
+            # capture the transport's receive BEFORE shadowing the name:
+            # the wrapper must call the transport, not itself — a closure
+            # over the reassigned name resolves its own body on the second
+            # message
+            inner = receive
             delivered = False
 
             async def gated_receive() -> Message:
@@ -210,7 +223,7 @@ class EdgeKeyMiddleware:
                 if not delivered:
                     delivered = True
                     return connect
-                return await receive()
+                return await inner()
 
             receive = gated_receive
         await self.app(scope, receive, send)
@@ -807,20 +820,42 @@ def build_app(app_state, cfg) -> FastAPI:
             return
         offered = ws.scope.get("subprotocols") or []
         await ws.accept(subprotocol=offered[0] if offered else None)
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(browser.LOOPBACK, plan.vnc_port), 5.0
-            )
-        except (OSError, asyncio.TimeoutError):
-            await ws.close(code=4503, reason="browser viewer is not answering")
-            return
+        # x11vnc may be a second behind: it is the one stack member the
+        # supervisor respawns on its own (a death, a just-finished start), so
+        # a refused connect is retried through that window instead of closing
+        # the viewer the human just asked for. The budget is the last word —
+        # past it the screen is simply not there, and the close reason says
+        # so (the UI turns it into the right note).
+        reader = writer = None
+        deadline = time.monotonic() + VIEWER_VNC_BUDGET_SEC
+        while True:
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(browser.LOOPBACK, plan.vnc_port), 2.0
+                )
+                break
+            except (OSError, asyncio.TimeoutError):
+                if time.monotonic() >= deadline:
+                    await ws.close(code=4503, reason="browser viewer is not answering")
+                    return
+                await asyncio.sleep(1.0)
 
         async def to_viewer() -> None:
             while True:
                 data = await reader.read(65536)
                 if not data:
                     return
-                await ws.send_bytes(data)
+                try:
+                    await ws.send_bytes(data)
+                except Exception as exc:
+                    # the send half fails when the HUMAN side goes: the
+                    # transport's reaction to a closed client (close frame, an
+                    # RST) surfaces in the in-flight send, and its type varies
+                    # by server implementation, so it is not classified by
+                    # class. That is the normal end, not a broken pipe —
+                    # to_screen finishes it with the disconnect message
+                    log.debug("viewer send ended: %r", exc)
+                    return
 
         async def to_screen() -> None:
             while True:
@@ -832,19 +867,32 @@ def build_app(app_state, cfg) -> FastAPI:
                     writer.write(data)
                     await writer.drain()
 
-        tasks = [asyncio.create_task(to_viewer()), asyncio.create_task(to_screen())]
+        tasks = [
+            asyncio.create_task(to_viewer(), name="to_viewer"),
+            asyncio.create_task(to_screen(), name="to_screen"),
+        ]
         try:
             done, _pending = await asyncio.wait(
                 tasks, return_when=asyncio.FIRST_COMPLETED
             )
-            # one side ending is the normal end; retrieve what it raised so a
-            # viewer the human simply closed is not logged as an unretrieved
-            # exception
+            # one side ending is the normal end (the human closed the viewer,
+            # x11vnc hung up, the gone viewer's last send failed — each task
+            # returns quietly in its own case). A task that RAISED instead
+            # died on the screen's socket: a broken pipe — log it, and close
+            # the upgrade with 1011 so the UI sees a failure instead of a
+            # bare "viewer closed".
             for t in done:
-                if not t.cancelled():
-                    t.exception()
-        except WebSocketDisconnect:
-            pass
+                if t.cancelled():
+                    continue
+                exc = t.exception()
+                if exc is None or isinstance(exc, WebSocketDisconnect):
+                    continue
+                log.error("viewer pipe task %s died: %r", t.get_name(), exc)
+                try:
+                    await ws.close(code=1011, reason="browser viewer pipe failure")
+                except Exception:  # the other side may already be gone
+                    pass
+                break
         finally:
             for t in tasks:
                 t.cancel()

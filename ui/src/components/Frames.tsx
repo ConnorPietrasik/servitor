@@ -6,14 +6,16 @@
 //   its own when the session's stream loses its subscriber — a locked phone
 //   stops paying without anyone saying goodbye.
 // - **ON is automatic, OFF is a user act.** A viewer that is looking, wants
-//   bytes, and is visible asks for the stream — the mount, the tab showing,
-//   the panel closing all ask, no gesture needed. But an "off" is sent only by
-//   the checkbox: mount, hide and unmount never say no, because there is no
-//   viewer identity — a "no" would stop the SESSION's stream for every viewer
-//   (including ones that wanted it), and a viewer who leaves or locks is not
-//   a viewer who refused. The stream ends when the last watcher's stream
-//   closes (the app counts subscribers), and a remembered ask revives it on
-//   the return.
+//   bytes, is visible, and is not staring at the live screen asks for the
+//   stream — the mount, the chat view, leaving the real screen all ask, no
+//   gesture needed. Being ON the live screen pauses the ASK for this viewer
+//   (a frame would be a picture of what already fills the tab) but sends no
+//   "off". But an "off" is sent only by the checkbox: mount, hide and unmount
+//   never say no, because there is no viewer identity — a "no" would stop the
+//   SESSION's stream for every viewer (including ones that wanted it), and a
+//   viewer who leaves or locks is not a viewer who refused. The stream ends
+//   when the last watcher's stream closes (the app counts subscribers), and a
+//   remembered ask revives it on the return.
 // - **The preference is the viewer's, not the session's** (localStorage), and
 //   a default-off viewer mounting sends nothing — it darkens nobody else's
 //   header.
@@ -154,7 +156,9 @@ export function useFrames(sid: string, active: boolean): Frames {
 /** The header's thumbnail: what the agent is looking at, one tap from the real
  * viewer. Chat renders it only for a session that has a browser at all, and it
  * renders nothing until this viewer turns frames on (the browser tab's "live
- * frames" toggle) — the 🌐 chip beside it is the way in either way. */
+ * frames" toggle) — the 🌐 chip beside it is the way in either way. On the
+ * browser tab itself, the same bytes sit beside the "filming …" line while
+ * the live screen is not up. */
 export function FrameThumb({
   frames,
   onOpen,

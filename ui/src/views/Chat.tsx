@@ -147,13 +147,24 @@ export default function Chat() {
   // bumped by the session stream's browser events: the browser panel's only
   // reason to ask the app for a status
   const [browserTick, setBrowserTick] = useState(0);
+  // whether this viewer is on the live screen (the panel's RFB pipe is up):
+  // while it is, the frame thumbnail would be a stale frame of what is
+  // already filling the tab, so the ask pauses with it
+  const [screenLinked, setScreenLinked] = useState(false);
   // the frames of the agent's tab, for the header thumbnail. Asked for, not
   // assumed: the hook holds the viewer's own preference; ON is automatic while
   // this viewer is looking and wants bytes, and OFF is the viewer's act —
   // unmount, a hidden tab and the real viewer up send nothing (a leaving
   // viewer is not a refusing one; the stream ends when the last watcher's
   // stream closes)
-  const frames = useFrames(sid ?? "", !!row?.browser && subview !== "browser");
+  const frames = useFrames(
+    sid ?? "",
+    // frames are asked for while this viewer is looking AND not staring at the
+    // live screen: on the chat view the thumbnail is the view of the tab; on
+    // the browser tab it is until the viewer links — after that the screen
+    // below IS the thumbnail, and a stale frame beside it is only wrong
+    !!row?.browser && !screenLinked,
+  );
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const [composerPrefill, setComposerPrefill] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
@@ -1539,6 +1550,7 @@ export default function Chat() {
           tick={browserTick}
           handoff={row?.browser_handoff ?? null}
           frames={frames}
+          onLinked={setScreenLinked}
           onClose={() => setSubview("chat")}
           onClearHandoff={async () => {
             try {

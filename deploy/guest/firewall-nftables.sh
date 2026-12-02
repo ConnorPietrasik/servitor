@@ -40,7 +40,23 @@ done
 # browser for a slot outside it, precisely so that no browser is ever handed a
 # port this loop never pins. If the two ever disagree, a slot gets a refusal
 # (loud, in its status) — never an open port.
+#
+# One port outside the pool is still worth closing: x11vnc's libvncserver
+# opens the VNC STANDARD port (5900, display 0) on IPv6 (all interfaces) in
+# addition to the slot's own port — -rfbport moves only the v4 port, the v6
+# listener keeps the library's default — and the first instance to start
+# holds it. Unpinned, that is a second door to one slot's screen that every
+# slot uid — and any process that becomes one — may walk through (x11vnc's
+# own allow check admits the v6 loopback as the v4 one). The drop therefore
+# follows the protocol constant, not the pool base: a moved base must not
+# move the door (a base whose pool would reach 5900 is refused by the env
+# gate, app/env.py, so the constant is never a slot endpoint). Written out
+# like the sshd port below. Drop it for everyone, root included; the stray
+# socket stays open but unreachable — x11vnc runs with -noipv6, but the
+# flag never reaches libvncserver's socket, so this rule is what closes it.
 BROWSER_RULES=""
+BROWSER_RULES+="		iifname \"lo\" tcp dport 5900 drop comment \"vnc standard port: x11vnc's stray default listener is unpinned; closed for every uid, root included\"
+"
 for i in $(seq 1 16); do
   uid="$(id -u "slot$i" 2>/dev/null)" || continue
   for port in $((SERVITOR_BROWSER_CDP_PORT_BASE + i)) $((SERVITOR_BROWSER_VNC_PORT_BASE + i)); do
