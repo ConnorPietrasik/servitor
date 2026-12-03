@@ -103,6 +103,7 @@ def start_app(state_root: Path, *, pi, slot: str, router: MockRouter, run_root: 
         "--pi-node", pi.node_bin,
         "--pi-cli", str(pi.cli_js),
         "--pi-ext", str(pi.ext_path),
+        "--pi-write-prose", str(pi.wp_path),
         "--toolkit", str(run_root / "toolkit"),
         "--slots", slot,
         "--idle-kill-sec", str(idle_kill_sec),
@@ -168,6 +169,7 @@ def stage2_env(run_root):
         run_root / "pi-install",
         os.environ.get("SERVITOR_PI_VERSION"),
         os.environ.get("SERVITOR_PI_WEB_ACCESS_VERSION"),
+        os.environ.get("SERVITOR_PI_WRITE_PROSE_VERSION"),
         # `or`-semantics: a blank .env line (SERVITOR_PI_NODE_BIN=) is exported
         # EMPTY by the Makefile ENV_LOAD and must not defeat the default
         node_bin=os.environ.get("SERVITOR_PI_NODE_BIN") or "/usr/bin/node",
@@ -546,7 +548,7 @@ def test_planted_extension_warns_and_run_unaffected(stage2_env):
     app = start_app(
         state_root, pi=pi, slot=SLOT, router=router, run_root=run_root,
         idle_kill_sec=1.0, shutdown_grace_sec=5.0,
-        extra=["--baseline-ext", "pi-web-access"],
+        extra=["--baseline-ext", "pi-web-access", "--baseline-ext", "pi-write-prose"],
     )
     try:
         sid = app.send("start_session")["session_id"]

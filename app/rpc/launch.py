@@ -15,8 +15,8 @@ Hard rules encoded here:
 - NEVER ``PI_OFFLINE``; NEVER ``--no-extensions`` (baseline extension
   loading is deliberate; the compensating control is the new-extension
   warning).
-- the search extension loads by explicit ``-e`` path — the one surface
-  the agent cannot rewrite.
+- the baseline extensions load by explicit ``-e`` paths — the one surface
+  the agent cannot rewrite (search + write-prose; a strict line has none).
 - a strict session is a launch-line boundary: ``--tools`` pinned to the
   read-only allowlist, ``--exclude-tools mcp__*``, the replacement
   ``--system-prompt STRICT_SYSTEM.md`` — all three together, no ``-e``

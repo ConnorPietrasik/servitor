@@ -135,12 +135,35 @@ re-`$PW snapshot` before you type anything rather than trusting old refs.
 
 ## Cover letter
 
-Draft fresh per job from `profile.yaml` + the captured posting text — never from
-a previous letter's phrasing, which is how letters turn generic. Follow the
-`cover_letter` notes in profile.yaml. HTML is scratch (`cover-letters/` in the
-workdir copy); the PDF is the record:
-`work/job-applications/resume/render-pdf.sh <draft.html> outbox/jobs/<slug>/cover-letter.pdf`, then
-upload that PDF and show it in full at review. `$PW pdf` does **not** work
+The draft is a `write_prose` call, but the writer emits **plain prose, not
+HTML** — the letter's structure (header, date, typesetting) is
+deterministic, because it must print like the resume. The prose is the
+complete letter body: the salutation ("Dear …,"), the paragraphs, and the
+sign-off ("Sincerely," with the full name on the NEXT line — one line
+break, not a blank one). No date, no name block, no header: the script adds
+those, and the date is the script's, not the model's (a model-dated letter
+is a letter with a made-up date).
+
+The writer cannot see this conversation, so the call carries everything:
+`paths` = `work/job-applications/profile.yaml` (its `cover_letter` notes
+bind — length, tone, opening, always_mention, forbidden),
+`work/job-applications/answers.md` and `outbox/jobs/<slug>/post.md` (the
+posting in the employer's own words). The letter is drafted fresh from the
+posting — never from a previous letter's phrasing, which is how letters turn
+generic. `task`: cover letter for `<slug>`; `format`: plain text, no markup,
+the prose contract above; `output_path`:
+`work/job-applications/cover-letters/<slug>.txt`; `words`: the TOP of the
+length note (the tool's budget is a ceiling only) — the profile's full range
+is `wc -w`'d on the prose and flagged at review if out of range;
+`thorough: true` (it is published, and it must be exactly right). Writer
+model unavailable → draft the same prose yourself from the same inputs and
+say so at review.
+
+Then the builder, which adds the resume's header (same derivation as the
+resume — the pair must print identically) and today's date, and renders via
+the shared renderer:
+`node work/job-applications/resume/cover-letter.mjs work/job-applications/cover-letters/<slug>.txt outbox/jobs/<slug>/cover-letter.pdf`.
+Upload that PDF and show it in full at review. `$PW pdf` does **not** work
 against the attached headed browser (headless-only) — use the renderer.
 
 ## Per-board mechanics

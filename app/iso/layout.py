@@ -34,9 +34,12 @@ from dataclasses import dataclass
 # asserts).
 TOOLKIT_DIR = "/opt/toolkit"
 
-# pi-web-access install root. Created by the sync pipeline (stage + rename),
-# never baked into the image.
+# Extension install root. Created by the sync pipeline (stage + rename),
+# never baked into the image. Two packages, one per -e surface:
+# pi-web-access (the search extension) and pi-write-prose (the write_prose
+# tool; its writer model rides the catalog, keyed by the same env-only key).
 PI_EXT_DIR = "/opt/pi-ext/pi-web-access"
+PI_WRITE_PROSE_DIR = "/opt/pi-ext/pi-write-prose"
 
 # App install (baked into the image; sync updates only agent-config/ + lib/).
 APP_HOME = "/opt/servitor/app"

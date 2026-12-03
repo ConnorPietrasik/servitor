@@ -65,7 +65,8 @@ def make_readable_by_slot(path: Path) -> None:
 
 @dataclass(frozen=True)
 class PiInstall:
-    """The resolved, installed pi + pi-web-access in a scratch prefix."""
+    """The resolved, installed pi + pi-web-access + pi-write-prose in a
+    scratch prefix."""
 
     prefix: Path
     requested: str
@@ -76,17 +77,22 @@ class PiInstall:
     ext_version: str  # read back from the installed package.json
     ext_path: Path  # the -e path (package dir)
     ext_prefix: Path  # the npm prefix holding the extension
+    wp_requested: str  # the write-prose npm spec installed
+    wp_version: str  # read back from the installed package.json
+    wp_path: Path  # the -e path (package dir)
+    wp_prefix: Path  # the npm prefix holding the write-prose extension
 
 
 def resolve_pi(
     scratch: Path,
     pi_version: str | None = None,
     ext_version: str | None = None,
+    wp_version: str | None = None,
     node_bin: str | None = None,
 ) -> PiInstall:
-    """Install pi + pi-web-access into ``scratch``. Idempotent: a
-    matching resolved version is reused. Both selections are required
-    (explicit arg or env — no default)."""
+    """Install pi + pi-web-access + pi-write-prose into ``scratch``.
+    Idempotent: a matching resolved version is reused. All three selections
+    are required (explicit arg or env — no default)."""
     # env-only, fail loud: a silently stale default here would install a
     # version the conformance suite never actually asserts against.
     pi_version = pi_version or os.environ.get("SERVITOR_PI_VERSION")
@@ -102,6 +108,14 @@ def resolve_pi(
         raise InstallError(
             "extension version selection missing: pass ext_version or set "
             "SERVITOR_PI_WEB_ACCESS_VERSION (env-only — no default)"
+        )
+    wp_version = wp_version if wp_version is not None else os.environ.get(
+        "SERVITOR_PI_WRITE_PROSE_VERSION"
+    )
+    if not wp_version:
+        raise InstallError(
+            "write-prose version selection missing: pass wp_version or set "
+            "SERVITOR_PI_WRITE_PROSE_VERSION (env-only — no default)"
         )
     node_bin = node_bin or os.environ.get("SERVITOR_PI_NODE_BIN") or "node"
 
@@ -153,6 +167,24 @@ def resolve_pi(
     if not ext_path.exists():
         raise InstallError(f"extension missing after install: {ext_path}")
 
+    # the write-prose extension (scoped package; no runtime deps — peers
+    # only, provided by the pi host)
+    wp_prefix = scratch / "wp-ext"
+    wp_spec = f"@cpzombie/pi-write-prose@{wp_version}"
+    wp_pkg_dir = wp_prefix / "node_modules" / "@cpzombie" / "pi-write-prose"
+    wp_reuse = False
+    if re.fullmatch(r"\d+\.\d+\.\d+", wp_version):
+        try:
+            wp_reuse = _installed_version(wp_prefix, "@cpzombie/pi-write-prose") == wp_version
+        except InstallError:
+            wp_reuse = False
+    if not wp_reuse:
+        _npm_install(wp_prefix, wp_spec)
+    make_readable_by_slot(wp_prefix)
+    wp_version_resolved = _installed_version(wp_prefix, "@cpzombie/pi-write-prose")
+    if not wp_pkg_dir.exists():
+        raise InstallError(f"write-prose extension missing after install: {wp_pkg_dir}")
+
     return PiInstall(
         prefix=pi_prefix,
         requested=pi_version,
@@ -163,4 +195,8 @@ def resolve_pi(
         ext_version=ext_version_resolved,
         ext_path=ext_path,
         ext_prefix=ext_prefix,
+        wp_requested=wp_spec,
+        wp_version=wp_version_resolved,
+        wp_path=wp_pkg_dir,
+        wp_prefix=wp_prefix,
     )

@@ -131,7 +131,9 @@ class Harness:
             session_dir=f"{self.state.sessions}/{session_id}",
             session_id=None if session_file else session_id,
             session_file=session_file,
-            extension_paths=() if strict else (str(self.pi.ext_path),),
+            extension_paths=()
+            if strict
+            else (str(self.pi.ext_path), str(self.pi.wp_path)),
             home=f"/home/{self.slot_name}",
             user=self.slot_name,
             agent_dir=sp.agent_dir,

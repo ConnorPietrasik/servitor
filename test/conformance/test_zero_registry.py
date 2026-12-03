@@ -32,9 +32,11 @@ def test_zero_registry_contact_in_netns(pi_install):
         # stale pin
         "SERVITOR_PI_VERSION": pi_install.version,
         "SERVITOR_PI_WEB_ACCESS_VERSION": pi_install.ext_version,
+        "SERVITOR_PI_WRITE_PROSE_VERSION": pi_install.wp_version,
         "SERVITOR_PI_NODE_BIN": pi_install.node_bin,
         "PI_PREFIX": str(pi_install.prefix),
         "EXT_PREFIX": str(pi_install.ext_prefix),
+        "WP_PREFIX": str(pi_install.wp_prefix),
     }
     cmd = [
         "unshare", "-n", "--",

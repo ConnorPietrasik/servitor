@@ -54,8 +54,9 @@ sudo systemctl enable --now libvirtd
 
 - `libvirt` — the hypervisor (none on the server at first deploy).
 - `qemu` — provides `qemu-img` (state disk) and the emulator.
-- `nodejs` + `npm` — `deploy/sync.sh` stages the pi-web-access extension with
-  host npm and reads its resolved version with `node -e`, and builds the chat UI (vite) for the image and
+- `nodejs` + `npm` — `deploy/sync.sh` stages the pi-web-access and
+  pi-write-prose extensions with host npm and reads their resolved versions
+  with `node -e`, and builds the chat UI (vite) for the image and
   for `ui/`-changing syncs.
 - `e2fsprogs` — `mkfs.ext4` for the state disk.
 - `rsync` + `zstd` + `curl` — `build.sh` needs them (rsync for the app/ui
@@ -255,7 +256,8 @@ to the `.env`, which it does not have.
 
 The first sync is NOT a no-op by design. It pushes the app tree (when the
 sha differs), the chat UI's built dist, stages the content-addressed
-config, pushes `lib/`, installs pi-web-access at the `.env` selection,
+config, pushes `lib/`, installs pi-web-access + pi-write-prose at the `.env`
+selections,
 re-injects the key slice into the guest's 0600 env file, mirrors any host
 `/etc/hosts` pins, self-heals the edge gateway, writes the update-pending
 flag, waits for the app's tick to restart at idle, then runs the doctor
@@ -377,5 +379,6 @@ upstream, systemd units (`servitor`, `servitor-firewall`), the 0600 env
 file with the deploy defaults INCLUDING the baked edge key (first boot is
 already gated; rotation re-injects via the sync's key slice), and the
 deploy key in root's `authorized_keys`. **Not** in the image, by
-design: the model/search keys, the pi-web-access extension, and any state
-volume — the first sync + the state disk provide those.
+design: the model/search keys, the pi-web-access + pi-write-prose
+extensions, and any state volume — the first sync + the state disk provide
+those.

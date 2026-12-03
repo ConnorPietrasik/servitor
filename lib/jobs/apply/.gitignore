@@ -5,7 +5,10 @@ profile.yaml
 profile.md
 answers.md
 log.md
-cover-letters/
+cover-letters/*
+# the shape only (no personal data) — a fresh checkout must be able to build
+# the letter toolchain against it
+!cover-letters/example.txt
 used-pdfs/
 resume/node_modules/
 resume/out-*.html

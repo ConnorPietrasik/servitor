@@ -20,9 +20,9 @@
 #                 pre-deploy, the service untouched)
 #   4. key slice -> the guest's 0600 env file (OMNISSIAH_API_KEY /
 #                 EXA_API_KEY; rotation = edit host .env, re-run)
-#   5. extension -> pi-web-access at the .env selection (host npm stage,
-#                 rename on the guest, installed version stamped in the
-#                 registry)
+#   5. extensions -> pi-web-access + pi-write-prose at the .env selections
+#                 (host npm stage, rename on the guest, installed versions
+#                 stamped in the registry)
 #
 # Restart policy: when the deployed SHAPE changed, the sync writes
 # the update-pending flag (restart + doctor) and NEVER blocks on a run:
@@ -80,6 +80,7 @@ case "$SERVITOR_EDGE_KEY" in
   *\"*|*\\*|*$'\n'*) echo "SERVITOR_EDGE_KEY is not a plain value (quote/backslash/newline) — the curl config line can't carry it" >&2; exit 1 ;;
 esac
 : "${SERVITOR_PI_WEB_ACCESS_VERSION:=0.48.0}"
+: "${SERVITOR_PI_WRITE_PROSE_VERSION:=0.1.1}"
 # the browser CLI + the browser pool's port bases: defaults mirror app/env.py
 # (the documented defaults) so an omitted .env line never changes the world.
 : "${SERVITOR_PLAYWRIGHT_CLI_VERSION:=0.1.25}"
@@ -142,11 +143,17 @@ from app.registry import Registry
 r = Registry('/var/lib/servitor/registry.db')
 print(r.get_version('pi_web_access') or '')
 r.close()\"" 1
+state_read "write-prose stamp (registry)" GUEST_WP_STAMP "cd /opt/servitor/app && .venv/bin/python -c \"
+from app.registry import Registry
+r = Registry('/var/lib/servitor/registry.db')
+print(r.get_version('pi_write_prose') or '')
+r.close()\"" 1
 state_read "extension installed" GUEST_EXT_INSTALLED "node -e \"try{console.log(require('/opt/pi-ext/pi-web-access/package.json').version)}catch(e){console.log('')}\""
+state_read "write-prose installed" GUEST_WP_INSTALLED "node -e \"try{console.log(require('/opt/pi-ext/pi-write-prose/package.json').version)}catch(e){console.log('')}\""
 state_read "playwright cli installed" GUEST_PW_CLI "node -e \"try{console.log(require('/opt/playwright-cli/node_modules/@playwright/cli/package.json').version)}catch(e){console.log('')}\""
 state_read "app tree hash" GUEST_APP_SHA "cd /opt/servitor/app && find app pyproject.toml -type f -not -path '*/__pycache__/*' 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1"
 state_read "ui dist hash" GUEST_UI_SHA "cd /opt/servitor/app/ui/dist 2>/dev/null && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1"
-state_read "env key slice" GUEST_ENV_SHA "grep -E '^(OMNISSIAH_API_KEY|EXA_API_KEY|SERVITOR_EDGE_KEY|SERVITOR_PI_VERSION|SERVITOR_PI_WEB_ACCESS_VERSION|SERVITOR_PLAYWRIGHT_CLI_VERSION|SERVITOR_BROWSER_CDP_PORT_BASE|SERVITOR_BROWSER_VNC_PORT_BASE|SERVITOR_GEN_BASE_URL)=' /etc/servitor/servitor.env | LC_ALL=C sort | sha256sum | cut -d' ' -f1"
+state_read "env key slice" GUEST_ENV_SHA "grep -E '^(OMNISSIAH_API_KEY|EXA_API_KEY|SERVITOR_EDGE_KEY|SERVITOR_PI_VERSION|SERVITOR_PI_WEB_ACCESS_VERSION|SERVITOR_PI_WRITE_PROSE_VERSION|SERVITOR_PI_WRITE_PROSE_DIR|SERVITOR_PLAYWRIGHT_CLI_VERSION|SERVITOR_BROWSER_CDP_PORT_BASE|SERVITOR_BROWSER_VNC_PORT_BASE|SERVITOR_GEN_BASE_URL)=' /etc/servitor/servitor.env | LC_ALL=C sort | sha256sum | cut -d' ' -f1"
 # the stamp of the last lib push (NOT the guest tree — the library also
 # holds UI saves, which must never re-trigger a push)
 state_read "lib push stamp" GUEST_LIB_SHA "cat /var/lib/servitor/.lib-manifest.sha 2>/dev/null"
@@ -210,7 +217,7 @@ if [[ ! -f "$REPO/ui/dist/index.html" || "$(cat "$REPO/ui/.ui-src-sha" 2>/dev/nu
 fi
 bash "$REPO/deploy/check_ui_dist.sh" "$REPO/ui/dist"
 UI_DIST_SHA="$(cd "$REPO/ui/dist" && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)"
-KEYS_SHA="$( { printf 'OMNISSIAH_API_KEY=%s\nEXA_API_KEY=%s\nSERVITOR_EDGE_KEY=%s\nSERVITOR_PI_VERSION=%s\nSERVITOR_PI_WEB_ACCESS_VERSION=%s\nSERVITOR_PLAYWRIGHT_CLI_VERSION=%s\nSERVITOR_BROWSER_CDP_PORT_BASE=%s\nSERVITOR_BROWSER_VNC_PORT_BASE=%s\nSERVITOR_GEN_BASE_URL=%s\n' "$OMNISSIAH_API_KEY" "${EXA_API_KEY:-}" "$SERVITOR_EDGE_KEY" "${SERVITOR_PI_VERSION:-}" "${SERVITOR_PI_WEB_ACCESS_VERSION:-}" "${SERVITOR_PLAYWRIGHT_CLI_VERSION:-}" "${SERVITOR_BROWSER_CDP_PORT_BASE:-}" "${SERVITOR_BROWSER_VNC_PORT_BASE:-}" "${SERVITOR_GEN_BASE_URL:-}"; } | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
+KEYS_SHA="$( { printf 'OMNISSIAH_API_KEY=%s\nEXA_API_KEY=%s\nSERVITOR_EDGE_KEY=%s\nSERVITOR_PI_VERSION=%s\nSERVITOR_PI_WEB_ACCESS_VERSION=%s\nSERVITOR_PI_WRITE_PROSE_VERSION=%s\nSERVITOR_PI_WRITE_PROSE_DIR=/opt/pi-ext/pi-write-prose\nSERVITOR_PLAYWRIGHT_CLI_VERSION=%s\nSERVITOR_BROWSER_CDP_PORT_BASE=%s\nSERVITOR_BROWSER_VNC_PORT_BASE=%s\nSERVITOR_GEN_BASE_URL=%s\n' "$OMNISSIAH_API_KEY" "${EXA_API_KEY:-}" "$SERVITOR_EDGE_KEY" "${SERVITOR_PI_VERSION:-}" "${SERVITOR_PI_WEB_ACCESS_VERSION:-}" "${SERVITOR_PI_WRITE_PROSE_VERSION:-}" "${SERVITOR_PLAYWRIGHT_CLI_VERSION:-}" "${SERVITOR_BROWSER_CDP_PORT_BASE:-}" "${SERVITOR_BROWSER_VNC_PORT_BASE:-}" "${SERVITOR_GEN_BASE_URL:-}"; } | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
 
 # extension: host npm stage at the .env selection (the same command the
 # conformance suite uses — --ignore-scripts, absolute prefix)
@@ -223,10 +230,12 @@ if [[ -n "$SERVITOR_PI_WEB_ACCESS_VERSION" ]]; then
       "--prefix=$EXT_STAGING" "pi-web-access@$SERVITOR_PI_WEB_ACCESS_VERSION" >/dev/null \
       || { echo "extension stage failed (pi-web-access@$SERVITOR_PI_WEB_ACCESS_VERSION)" >&2; exit 1; }
   fi
-  # self-contain the extension: npm hoists its deps to SIBLINGS under
+  # self-contain the extension: npm hoists its deps — including its
+  # auto-installed `*` peers (the pi stack) — to SIBLINGS under
   # node_modules/, but only pi-web-access/ ships to the guest (single-dir
-  # tar). Move every dep into pi-web-access/node_modules/ so Node's module
-  # resolution finds them and the tar below is complete.
+  # tar). Move every entry into pi-web-access/node_modules/ so Node's
+  # resolution finds them on the guest (peers included — the guest never
+  # resolves them from the pi host) and the tar below is complete.
   NM="$EXT_STAGING/node_modules"
   mkdir -p "$NM/pi-web-access/node_modules"
   shopt -s dotglob nullglob
@@ -236,6 +245,36 @@ if [[ -n "$SERVITOR_PI_WEB_ACCESS_VERSION" ]]; then
   done
   shopt -u dotglob nullglob
   EXT_VERSION="$(node -e "console.log(require('$EXT_STAGING/node_modules/pi-web-access/package.json').version)")"
+fi
+
+# the write-prose extension: staged the same way as the search extension.
+# npm auto-installs its `*` peerDependencies (the pi stack) as SIBLINGS,
+# and the self-containment loop below moves them INTO the package dir: the
+# guest ships the single-dir tar only, so the extension resolves its peer
+# imports from those nested copies — never from the pi host. The loop is
+# load-bearing for exactly that reason: no --omit=peers, no "tidying" it
+# away (a peer-less tar has nothing to resolve from /opt/pi-ext).
+WP_VERSION=""
+if [[ -n "$SERVITOR_PI_WRITE_PROSE_VERSION" ]]; then
+  WP_STAGING="$WORK/wp-prefix"
+  mkdir -p "$WP_STAGING"
+  WP_PKG="$WP_STAGING/node_modules/@cpzombie/pi-write-prose"
+  if [[ ! -f "$WP_PKG/package.json" ]]; then
+    npm install --ignore-scripts --no-audit --no-fund \
+      "--prefix=$WP_STAGING" "@cpzombie/pi-write-prose@$SERVITOR_PI_WRITE_PROSE_VERSION" >/dev/null \
+      || { echo "write-prose stage failed (@cpzombie/pi-write-prose@$SERVITOR_PI_WRITE_PROSE_VERSION)" >&2; exit 1; }
+  fi
+  # self-contain: npm hoists deps to SIBLINGS under node_modules/, but only
+  # the package ships to the guest (single-dir tar)
+  WNM="$WP_STAGING/node_modules"
+  mkdir -p "$WP_PKG/node_modules"
+  shopt -s dotglob nullglob
+  for entry in "$WNM"/*; do
+    [ "$(basename "$entry")" = "@cpzombie" ] && continue
+    mv "$entry" "$WP_PKG/node_modules/"
+  done
+  shopt -u dotglob nullglob
+  WP_VERSION="$(node -e "console.log(require('$WP_PKG/package.json').version)")"
 fi
 
 # the browser CLI (@playwright/cli): staged the same way and installed GLOBALLY
@@ -271,6 +310,7 @@ fi
 CHANGED=()
 [[ "$CONFIG_VERSION" != "$(basename "${GUEST_ACTIVE:-}")" ]] && CHANGED+=("config")
 [[ "$EXT_VERSION" != "${GUEST_EXT_INSTALLED:-}" ]] && CHANGED+=("extension")
+[[ "$WP_VERSION" != "${GUEST_WP_INSTALLED:-}" ]] && CHANGED+=("write-prose")
 [[ "$PW_CLI_VERSION" != "${GUEST_PW_CLI:-}" ]] && CHANGED+=("browser-cli")
 [[ "$APP_SHA" != "$GUEST_APP_SHA" ]] && CHANGED+=("app")
 [[ "$UI_DIST_SHA" != "$GUEST_UI_SHA" ]] && CHANGED+=("ui")
@@ -288,7 +328,7 @@ if [[ ${#CHANGED[@]} -eq 0 ]]; then
   # older than the TTL — never removes what the app still fences on). The
   # app ignores stale markers itself; this keeps config/ clean.
   run_guest "find /var/lib/servitor/config -maxdepth 1 -name '.swapping-*' -mmin +60 -delete 2>/dev/null || true"
-  echo "sync: NO-OP (config=$CONFIG_VERSION ext=${EXT_VERSION:-none} app+env unchanged) — nothing deployed, no restart"
+  echo "sync: NO-OP (config=$CONFIG_VERSION ext=${EXT_VERSION:-none} wp=${WP_VERSION:-none} app+env unchanged) — nothing deployed, no restart"
   exit 0
 fi
 echo "sync: shape changed: ${CHANGED[*]}"
@@ -518,12 +558,15 @@ fi
 # The selections ride here too (not just the keys): the guest-side doctor
 # compares the installed extension against the .env selection, and the
 # guest env is the deployment's source of truth — so an extension bump
-# must land there or the post-deploy doctor goes red.
+# must land there or the post-deploy doctor goes red. So does the
+# write-prose DIR line: an image built before it was baked lacks the line,
+# and without it the app and doctor would never see the installed
+# extension (a permanent red that rolls back every update).
 # Write the key slice to a real temp file first: modern OpenSSH scp (SFTP)
 # rejects a process substitution ("/dev/fd/N is not a regular"). The file
 # lives in $WORK (0700 mktemp dir, removed by the trap).
 KEYS_TMP="$WORK/servitor-keys.$$"
-{ printf 'OMNISSIAH_API_KEY=%s\nEXA_API_KEY=%s\nSERVITOR_EDGE_KEY=%s\nSERVITOR_PI_VERSION=%s\nSERVITOR_PI_WEB_ACCESS_VERSION=%s\nSERVITOR_PLAYWRIGHT_CLI_VERSION=%s\nSERVITOR_BROWSER_CDP_PORT_BASE=%s\nSERVITOR_BROWSER_VNC_PORT_BASE=%s\nSERVITOR_GEN_BASE_URL=%s\n' "$OMNISSIAH_API_KEY" "${EXA_API_KEY:-}" "$SERVITOR_EDGE_KEY" "${SERVITOR_PI_VERSION:-}" "${SERVITOR_PI_WEB_ACCESS_VERSION:-}" "${SERVITOR_PLAYWRIGHT_CLI_VERSION:-}" "${SERVITOR_BROWSER_CDP_PORT_BASE:-}" "${SERVITOR_BROWSER_VNC_PORT_BASE:-}" "${SERVITOR_GEN_BASE_URL:-}"; } > "$KEYS_TMP"
+{ printf 'OMNISSIAH_API_KEY=%s\nEXA_API_KEY=%s\nSERVITOR_EDGE_KEY=%s\nSERVITOR_PI_VERSION=%s\nSERVITOR_PI_WEB_ACCESS_VERSION=%s\nSERVITOR_PI_WRITE_PROSE_VERSION=%s\nSERVITOR_PI_WRITE_PROSE_DIR=/opt/pi-ext/pi-write-prose\nSERVITOR_PLAYWRIGHT_CLI_VERSION=%s\nSERVITOR_BROWSER_CDP_PORT_BASE=%s\nSERVITOR_BROWSER_VNC_PORT_BASE=%s\nSERVITOR_GEN_BASE_URL=%s\n' "$OMNISSIAH_API_KEY" "${EXA_API_KEY:-}" "$SERVITOR_EDGE_KEY" "${SERVITOR_PI_VERSION:-}" "${SERVITOR_PI_WEB_ACCESS_VERSION:-}" "${SERVITOR_PI_WRITE_PROSE_VERSION:-}" "${SERVITOR_PLAYWRIGHT_CLI_VERSION:-}" "${SERVITOR_BROWSER_CDP_PORT_BASE:-}" "${SERVITOR_BROWSER_VNC_PORT_BASE:-}" "${SERVITOR_GEN_BASE_URL:-}"; } > "$KEYS_TMP"
 chmod 600 "$KEYS_TMP"
 SCp "$KEYS_TMP" "$SSH_TARGET:/tmp/servitor-keys"
 run_guest "
@@ -588,6 +631,13 @@ if [[ -n "${SERVITOR_EDGE_SUBNET:-}" ]]; then
   run_guest "grep -qx 'Gateway=${GOOD_GW}' /etc/systemd/network/10-servitor.network || { sed -i 's/^Gateway=.*/Gateway=${GOOD_GW}/' /etc/systemd/network/10-servitor.network; systemctl restart systemd-networkd; sleep 1; }" || true
 fi
 
+# self-heal the guest wall clock on images built before the build.sh fix:
+# they bake the Arch default (UTC), but the resume/letter builders date from
+# the system clock — a letter drafted before Pacific midnight in a UTC guest
+# would carry the previous day. The kernel clock is UTC either way; only the
+# userspace localtime moves. Idempotent; the staged restart re-reads the link.
+run_guest "ln -sfn /usr/share/zoneinfo/America/Los_Angeles /etc/localtime && printf 'America/Los_Angeles\n' > /etc/timezone" || true
+
 # extension: stage + rename (the previous install retained at .previous)
 if [[ -n "$EXT_VERSION" ]]; then
   tar -C "$EXT_STAGING/node_modules" -cf "$WORK/ext.tar" pi-web-access
@@ -606,6 +656,28 @@ r = Registry('/var/lib/servitor/registry.db')
 r.set_version('pi_web_access', '$EXT_VERSION')
 r.close()
 print('stamp: pi-web-access $EXT_VERSION')
+\""
+fi
+
+# write-prose: same stage/rename shape (the previous install retained at
+# .previous-wp)
+if [[ -n "$WP_VERSION" ]]; then
+  tar -C "$WP_STAGING/node_modules" -cf "$WORK/wp.tar" @cpzombie
+  SCp "$WORK/wp.tar" "$SSH_TARGET:/tmp/servitor-wp.tar"
+  run_guest "
+    set -e
+    cd /opt/pi-ext
+    if test -d pi-write-prose; then rm -rf .previous-wp; mv pi-write-prose .previous-wp; fi
+    rm -rf .staging-wp && mkdir .staging-wp
+    tar -xf /tmp/servitor-wp.tar -C .staging-wp
+    mv .staging-wp/@cpzombie/pi-write-prose pi-write-prose && rm -rf .staging-wp
+    rm -f /tmp/servitor-wp.tar
+    cd /opt/servitor/app && .venv/bin/python -c \"
+from app.registry import Registry
+r = Registry('/var/lib/servitor/registry.db')
+r.set_version('pi_write_prose', '$WP_VERSION')
+r.close()
+print('stamp: pi-write-prose $WP_VERSION')
 \""
 fi
 
@@ -637,7 +709,7 @@ fi
 run_guest "cd /opt/servitor/app && .venv/bin/python -c \"
 from app.update_pending import UpdatePending, save
 save('/var/lib/servitor/update-pending.json', UpdatePending(
-    reason='sync $(date -u +%Y-%m-%dT%H:%M:%SZ) config=$NEW_VERSION ext=$EXT_VERSION',
+    reason='sync $(date -u +%Y-%m-%dT%H:%M:%SZ) config=$NEW_VERSION ext=$EXT_VERSION wp=$WP_VERSION',
     restart=True, doctor=True))
 print('update-pending flag written')
 \""

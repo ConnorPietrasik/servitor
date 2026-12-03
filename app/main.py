@@ -16,7 +16,7 @@ CLI (env contract wins for keys — the key rides env only, never argv;
 bind/port likewise, from SERVITOR_BIND/SERVITOR_PORT in HTTP mode):
 
     python -m app.main --state ROOT --config-src DIR [--router-url URL]
-        --pi-node BIN --pi-cli JS --pi-ext DIR --toolkit DIR
+        --pi-node BIN --pi-cli JS --pi-ext DIR --pi-write-prose DIR --toolkit DIR
         [--slots slot1,slot2] [--api-key-env OMNISSIAH_API_KEY]
         [--exa-key-env EXA_API_KEY]
         [--idle-kill-sec N] [--shutdown-grace-sec N]
@@ -87,6 +87,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--pi-node", default=_dep["SERVITOR_PI_NODE_BIN"])
     p.add_argument("--pi-cli", default=_dep["SERVITOR_PI_CLI_JS"])
     p.add_argument("--pi-ext", default=_dep["SERVITOR_PI_EXT_DIR"])
+    p.add_argument("--pi-write-prose", default=_dep["SERVITOR_PI_WRITE_PROSE_DIR"])
     p.add_argument("--toolkit", default=_dep["SERVITOR_TOOLKIT_DIR"] or "/opt/toolkit")
     p.add_argument("--gen-base-url", default=_dep["SERVITOR_GEN_BASE_URL"],
                    help="the panel machine gen surface (default: SERVITOR_GEN_BASE_URL; "
@@ -114,10 +115,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     if not args.pi_node or not args.pi_cli:
         p.error("--pi-node and --pi-cli required (CLI or SERVITOR_PI_NODE_BIN/SERVITOR_PI_CLI_JS)")
     if not args.baseline_ext:
-        # the image-bundled extension IS the baseline: without this fallback
-        # every spawn's own -e mount is reported as drift (the doctor's probe
-        # has the identical fallback)
-        args.baseline_ext = [Path(args.pi_ext).name] if args.pi_ext else []
+        # the image-bundled extensions ARE the baseline: without this
+        # fallback every spawn's own -e mounts are reported as drift (the
+        # doctor's probe has the identical fallback)
+        args.baseline_ext = [Path(p).name for p in (args.pi_ext, args.pi_write_prose) if p]
     if args.shutdown_grace_sec is None:
         args.shutdown_grace_sec = float(drain_grace_secs())
     if args.update_pending_path is None:
@@ -145,7 +146,7 @@ class App:
                 state=self.state,
                 pool=self.pool,
                 registry=self.registry,
-                pi=PiInstall(node_bin=args.pi_node, cli_js=args.pi_cli, ext_path=args.pi_ext),
+                pi=PiInstall(node_bin=args.pi_node, cli_js=args.pi_cli, ext_path=args.pi_ext, write_prose_path=args.pi_write_prose),
                 api_key=os.environ.get(args.api_key_env, ""),
                 exa_key=os.environ.get(args.exa_key_env) or None,
                 gen_base_url=args.gen_base_url or None,

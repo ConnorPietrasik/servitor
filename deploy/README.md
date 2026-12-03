@@ -67,8 +67,9 @@ host packages, `.env` template, image, state disk, the libvirt domain from
    two_factor + `group:admins` rule pair above the `*.pietrasik.top`
    wildcard (same pattern as the panel) — ships in the same `make update`.
 3. `deploy/sync.sh` from a host checkout: versioned config swap, `lib/` push,
-   key slice into the 0600 env file, pi-web-access install at the `.env`
-   selection, the app swap import-gated on every push (the re-pushed tree
+   key slice into the 0600 env file, pi-web-access + pi-write-prose installs
+   at the `.env` selections, the app swap import-gated on every push (the
+   re-pushed tree
    must import under the guest's venv — run from the unit's cwd /, so via
    the venv's .pth — before a restart is staged; otherwise the previous
    tree is restored and the sync exits pre-deploy), service restart (or

@@ -74,6 +74,7 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 : "${SERVITOR_PI_VERSION:?SERVITOR_PI_VERSION missing (set in .env)}"
 : "${SERVITOR_PI_WEB_ACCESS_VERSION:=}"
+: "${SERVITOR_PI_WRITE_PROSE_VERSION:=}"
 # the panel machine gen surface (optional — empty = media gen disabled;
 # the gen CLI fails closed with a clear error, and the doctor reports it)
 : "${SERVITOR_GEN_BASE_URL:=}"
@@ -349,8 +350,8 @@ AREAS="\$(/opt/servitor/app/.venv/bin/python -c 'import sys; sys.path.insert(0, 
 for a in \$AREAS; do
   mkdir -p "/var/lib/servitor/\$a"
 done
-# /opt/pi-ext: empty — the sync pipeline installs pi-web-access (it is NOT
-# in the image)
+# /opt/pi-ext: empty — the sync pipeline installs pi-web-access and
+# pi-write-prose (they are NOT in the image)
 mkdir -p /opt/pi-ext
 chmod 0755 /opt/pi-ext
 CHROOT_EOF
@@ -396,9 +397,11 @@ SERVITOR_HOST_BRIDGE_IP=$SERVITOR_HOST_BRIDGE_IP
 SERVITOR_OPS_SUBNET=$SERVITOR_OPS_SUBNET
 SERVITOR_PI_VERSION=$SERVITOR_PI_VERSION
 SERVITOR_PI_WEB_ACCESS_VERSION=$SERVITOR_PI_WEB_ACCESS_VERSION
+SERVITOR_PI_WRITE_PROSE_VERSION=$SERVITOR_PI_WRITE_PROSE_VERSION
 SERVITOR_PI_NODE_BIN=$NODE_BIN
 SERVITOR_PI_CLI_JS=/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js
 SERVITOR_PI_EXT_DIR=/opt/pi-ext/pi-web-access
+SERVITOR_PI_WRITE_PROSE_DIR=/opt/pi-ext/pi-write-prose
 SERVITOR_TOOLKIT_DIR=/opt/toolkit
 # the panel machine gen surface (the gen CLI's config; empty = media gen
 # disabled — the CLI fails closed with a clear error). The sync's key
@@ -461,6 +464,13 @@ ssh-keygen -A >/dev/null
 head -c 16 /dev/urandom | od -An -v -tx1 | tr -d ' \n' > /etc/machine-id
 chmod 0444 /etc/machine-id
 ln -sf /dev/null /etc/systemd/system/systemd-firstboot.service
+# wall clock: PACIFIC. The kernel clock stays UTC (it always does); this is
+# the userspace localtime every tool formats from. The resume/letter builders
+# date from the system clock, so a letter drafted before Pacific midnight in
+# a UTC guest would carry the previous day.
+[ -f /usr/share/zoneinfo/America/Los_Angeles ] || { echo "FATAL: tzdata missing from the base (America/Los_Angeles not found)" >&2; exit 1; }
+ln -sf /usr/share/zoneinfo/America/Los_Angeles /etc/localtime
+echo "America/Los_Angeles" > /etc/timezone
 cat > /etc/zram-generator.conf <<'CONF'
 [zram0]
 zram-size = 4G
@@ -683,11 +693,14 @@ want_file /etc/systemd/network/10-servitor.network "no static edge address — n
 want_grep /etc/systemd/network/10-servitor.network "^Gateway=" "no default route — live router and searches die"
 want_file /etc/systemd/resolved.conf.d/10-servitor.conf "no public resolver"
 want_file /etc/zram-generator.conf "the swap the slice sizing assumes"
+[[ "$(readlink "$CHK/etc/localtime" 2>/dev/null)" == "/usr/share/zoneinfo/America/Los_Angeles" ]] \
+  || BAD+=("/etc/localtime is not Pacific (America/Los_Angeles) — letters and logs would date from UTC")
 # the app's own contract: the unit's EnvironmentFile must carry the bind and
 # the edge credential (the first boot is gated BEFORE any sync has run)
 want_file /etc/servitor/servitor.env "the unit's EnvironmentFile: the app cannot start"
 want_grep /etc/servitor/servitor.env "^SERVITOR_BIND=" "ConfigError: the bind address has no default"
 want_grep /etc/servitor/servitor.env "^SERVITOR_EDGE_KEY=." "an unkeyed first boot (invariant 3: fail closed)"
+want_grep /etc/servitor/servitor.env "^SERVITOR_PI_WRITE_PROSE_DIR=/opt/pi-ext/pi-write-prose" "the app never sees the installed write-prose extension (no baseline -e on any launch, the doctor's check has no dir to read)"
 # the synced/spawned shape the doctor certifies
 want_file /opt/servitor/app/.venv/bin/python "the unit's interpreter is gone"
 want_file /usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js "SERVITOR_PI_CLI_JS points at nothing: every spawn fails"
@@ -732,10 +745,10 @@ IMAGE_SIZE="$(stat -c %s "$IMAGES_DIR/$IMAGE_NAME")"
 echo "==> [7/7] manifest (active + previous retained, older images pruned)"
 python3 - "$IMAGES_DIR/manifest.json" "$IMAGE_NAME" "$IMAGE_SHA" "$IMAGE_SIZE" \
   "$BASE_URL" "$BASE_SHA" "$PI_VERSION" "$NODE_VERSION" "$WORK/pkglist.txt" \
-  "$SERVITOR_PI_WEB_ACCESS_VERSION" "$PY_VERSION" "$WORK/venv-freeze.txt" <<'EOF'
+  "$SERVITOR_PI_WEB_ACCESS_VERSION" "$SERVITOR_PI_WRITE_PROSE_VERSION" "$PY_VERSION" "$WORK/venv-freeze.txt" <<'EOF'
 import json, os, sys, tempfile, time
 (manifest_path, name, sha, size, base_url, base_sha, pi, node,
- pkglist, ext_spec, pyver, freeze) = sys.argv[1:13]
+ pkglist, ext_spec, wp_spec, pyver, freeze) = sys.argv[1:14]
 manifest = {"images": {}}
 if os.path.exists(manifest_path):
     manifest = json.load(open(manifest_path))
@@ -751,6 +764,7 @@ entry = {
     "base": {"url": base_url, "sha256": base_sha},
     "pi": {"package": "@earendil-works/pi-coding-agent", "version": pi, "node": node},
     "pi_web_access_spec": ext_spec,
+    "pi_write_prose_spec": wp_spec,
     "packages": packages,
     "python": pyver,
     "venv": [l.strip() for l in open(freeze).read().splitlines() if l.strip()],

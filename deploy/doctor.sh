@@ -68,6 +68,7 @@ set +e
     --pi-node \"\${SERVITOR_PI_NODE_BIN:-/usr/sbin/node}\" \
     --pi-cli \"\${SERVITOR_PI_CLI_JS}\" \
     --pi-ext \"\${SERVITOR_PI_EXT_DIR}\" \
+    --pi-write-prose \"\${SERVITOR_PI_WRITE_PROSE_DIR}\" \
     --toolkit \"\${SERVITOR_TOOLKIT_DIR:-/opt/toolkit}\" \
     --update-pending-path /var/lib/servitor/update-pending.json
 "

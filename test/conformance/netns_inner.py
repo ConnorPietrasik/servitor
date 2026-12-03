@@ -49,9 +49,14 @@ async def main() -> int:
             ext_version=os.environ["SERVITOR_PI_WEB_ACCESS_VERSION"],
             ext_path=Path(os.environ["EXT_PREFIX"]) / "node_modules" / "pi-web-access",
             ext_prefix=Path(os.environ["EXT_PREFIX"]),
+            wp_requested=f"@cpzombie/pi-write-prose@{os.environ['SERVITOR_PI_WRITE_PROSE_VERSION']}",
+            wp_version=os.environ["SERVITOR_PI_WRITE_PROSE_VERSION"],
+            wp_path=Path(os.environ["WP_PREFIX"]) / "node_modules" / "@cpzombie" / "pi-write-prose",
+            wp_prefix=Path(os.environ["WP_PREFIX"]),
         )
         assert pi.cli_js.exists(), f"pi prefix unusable: {pi.cli_js}"
         assert pi.ext_path.exists(), f"ext prefix unusable: {pi.ext_path}"
+        assert pi.wp_path.exists(), f"wp prefix unusable: {pi.wp_path}"
         h = Harness(root=state_root, pi=pi, slot_name=slot)
         h.stage_config()
         live = await h.start_session()

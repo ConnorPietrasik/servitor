@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- This becomes the PDF's /Title metadata when printed via headless Chrome. -->
+<title>{{NAME}} - Cover Letter</title>
+<style>
+  /* NOTE on units (empirically verified via CTM-scaled PDF extraction):
+     This pipeline (headless Chrome print-to-pdf) lays out in a 300-dpi user
+     space under a 0.24x CTM, so a CSS value of V px displays as V*0.75 pt.
+     Equivalently: CSS px = true pt * 4/3.
+     True sizes: name 33, body 9, meta 8 -> px: 44 / 12 / 10.67.
+     Layout (true pt): L/R margins 50.7, top 52, bottom 55 — the resume's. */
+  /* Fonts: the SAME files and faces as the resume (template.html) — the pair
+     must print identically. Static (non-variable) Merriweather TTFs: they
+     render ~2% narrower than the variable woff2. Open Sans has no italic
+     file shipped; Chrome's synthesized italic looks bad, so body text stays
+     upright (a letter needs none). */
+  @font-face {
+    font-family: 'Merriweather';
+    font-style: normal;
+    font-weight: 400;
+    src: url(fonts/Merriweather-Regular.ttf) format('truetype');
+  }
+  @font-face {
+    font-family: 'Merriweather';
+    font-style: normal;
+    font-weight: 700;
+    src: url(fonts/Merriweather-Bold.ttf) format('truetype');
+  }
+  @font-face {
+    font-family: 'Open Sans';
+    font-style: normal;
+    font-weight: 400 700;
+    src: url(fonts/opensans-400.woff2) format('woff2');
+  }
+
+  @page { size: letter; margin: 0; }
+  html, body { margin: 0; padding: 0; }
+  .page {
+    padding: 69px 68px 73px 68px;   /* true 52 / 50.7 / 55 / 50.7 pt */
+    font-family: 'Open Sans', Arial, sans-serif;
+    font-size: 12px;               /* true 9pt */
+    color: #1a1a1a;
+    font-variant-ligatures: none;
+    line-height: 1.45;             /* the resume tightens to 1.35 to fit one
+                                      page; a letter has no density constraint */
+  }
+
+  /* ---- header: IDENTICAL to the resume's (keep the two in sync — the
+         letter and the resume are a pair). ---- */
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    margin-bottom: 18px;
+  }
+  .name {
+    font-family: Merriweather, Georgia, serif;
+    font-size: 44px;               /* true 33pt */
+    font-weight: 700;
+    line-height: 1.02;
+    white-space: nowrap;
+  }
+  .contact-line {
+    font-family: 'Open Sans', Arial, sans-serif;
+    font-size: 12px;               /* true 9pt */
+    color: #212121;
+    margin-top: 2px;
+  }
+  .contact-line a { color: #212121; text-decoration: none; }
+  .contact-sep { margin: 0 6px; color: #6b6b6b; }
+  .header-right {
+    font-family: 'Open Sans', Arial, sans-serif;
+    font-size: 12px;               /* true 9pt */
+    line-height: 1.42;
+    width: 29.2%;
+    text-align: left;
+    color: #212121;
+    padding-top: 13px;
+    white-space: nowrap;
+  }
+
+  /* ---- letter body ---- */
+  .date {
+    font-size: 10.67px;            /* true 8pt, the resume's meta size */
+    color: #6F7881;
+    margin: 0 0 18px 0;
+  }
+  p { margin: 0 0 10px 0; }        /* ~7.5pt between paragraphs */
+  /* the sign-off name sits on the line under "Sincerely," (a <br> in the
+     prose, not a separate paragraph: the closing pair stays together) */
+</style>
+</head>
+<body>
+<div class="page">
+<div class="header">
+  <div class="header-left">
+    <div class="name">{{NAME}}</div>
+    <div class="contact-line">{{CONTACT_LINE}}</div>
+  </div>
+  <div class="header-right">{{HEADER_RIGHT}}</div>
+</div>
+<div class="date">{{DATE}}</div>
+{{BODY}}
+</div>
+</body>
+</html>

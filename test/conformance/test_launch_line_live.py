@@ -10,7 +10,7 @@ after boot, so a late /proc read is not valid launch-line evidence.
 
 - launched_argv == the exact golden argv (node, absolute cli, --mode
   rpc, --no-approve, --no-context-files, --session-dir,
-  --session-id/--session, -e extension).
+  --session-id/--session, -e pi-web-access -e pi-write-prose).
 - /proc/<pid>/environ == the launch constant (the closed env allowlist,
   optional keys absent when unset) — the child NEVER inherits the app's
   environment (environ is not rewritten by node).
@@ -43,10 +43,11 @@ async def test_executed_argv_is_the_golden_launch_line(harness):
     assert "--no-context-files" in argv
     assert "--mode" in argv and "rpc" in argv
     assert "--approve" not in argv and "--api-key" not in argv
-    # the search extension by explicit path — the one surface the agent
-    # cannot rewrite
-    e_idx = argv.index("-e")
-    assert argv[e_idx + 1].endswith("pi-web-access")
+    # the two baseline extensions by explicit paths — the one surface the
+    # agent cannot rewrite (order: the launch constant's, search first)
+    e_flags = [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
+    assert e_flags and e_flags[0].endswith("pi-web-access"), e_flags
+    assert len(e_flags) == 2 and e_flags[1].endswith("pi-write-prose"), e_flags
     # exactly ONE session mechanism
     assert ("--session-id" in argv) ^ ("--session" in argv)
     assert "--session-dir" in argv

@@ -40,6 +40,7 @@ ENV_NAMES: tuple[str, ...] = (
     # version selections (version FLOORS — deploy/update.sh floats them in-major)
     "SERVITOR_PI_VERSION",
     "SERVITOR_PI_WEB_ACCESS_VERSION",
+    "SERVITOR_PI_WRITE_PROSE_VERSION",  # the write_prose extension (a 0.x floor: in-major floats across its minors, like the extension)
     "SERVITOR_PLAYWRIGHT_CLI_VERSION",  # the browser CLI (a 0.x floor: in-major floats across its minors, like the extension)
     # browser pool (loopback endpoints, one pair per slot; NEVER published)
     "SERVITOR_BROWSER_CDP_PORT_BASE",  # slot i answers CDP on base+i, loopback only
@@ -49,6 +50,7 @@ ENV_NAMES: tuple[str, ...] = (
     "SERVITOR_PI_NODE_BIN",  # absolute node binary
     "SERVITOR_PI_CLI_JS",  # absolute pi CLI entry
     "SERVITOR_PI_EXT_DIR",  # absolute pi-web-access package dir (sync-owned)
+    "SERVITOR_PI_WRITE_PROSE_DIR",  # absolute pi-write-prose package dir (sync-owned)
     "SERVITOR_TOOLKIT_DIR",  # absolute toolkit dir (RO overlay lower)
     "SERVITOR_GEN_BASE_URL",  # the panel machine gen surface (…/machine/gen); env-only relay to the pi subprocesses
     "SERVITOR_DOCTOR_CWD",  # cwd for the doctor command (the app tree)
@@ -78,6 +80,7 @@ TEST_SCOPED_ENV_NAMES: tuple[str, ...] = (
     "SERVITOR_TEST_ROOT",
     "PI_PREFIX",
     "EXT_PREFIX",
+    "WP_PREFIX",
     "PORT",
 )
 
@@ -193,6 +196,7 @@ DEPLOYMENT_ENV_NAMES: tuple[str, ...] = (
     "SERVITOR_PI_NODE_BIN",
     "SERVITOR_PI_CLI_JS",
     "SERVITOR_PI_EXT_DIR",
+    "SERVITOR_PI_WRITE_PROSE_DIR",
     "SERVITOR_TOOLKIT_DIR",
     "SERVITOR_GEN_BASE_URL",
     "SERVITOR_DOCTOR_CWD",

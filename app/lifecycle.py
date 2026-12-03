@@ -108,7 +108,8 @@ GLOBAL_EVENTS = (
 class PiInstall:
     node_bin: str
     cli_js: str
-    ext_path: str | None = None
+    ext_path: str | None = None  # pi-web-access (the search extension)
+    write_prose_path: str | None = None  # pi-write-prose (the write_prose tool)
 
 
 @dataclass
@@ -461,8 +462,12 @@ class Lifecycle:
         # strict sessions load no extension (it is off the strict launch
         # line), so the recorded set must not claim it
         row = self.cfg.registry.get(session_id)
-        ext_path = None if (row is not None and row.strict) else self.cfg.pi.ext_path
-        loaded = extension_names(sp, ext_path)
+        strict = row is not None and row.strict
+        loaded = extension_names(
+            sp,
+            None if strict else self.cfg.pi.ext_path,
+            None if strict else self.cfg.pi.write_prose_path,
+        )
         new = tuple(n for n in loaded if n not in set(self.cfg.baseline_extensions))
         self.cfg.registry.set_extensions(session_id, loaded, new)
         for n in new:
@@ -487,7 +492,11 @@ class Lifecycle:
             session_file=session_file,
             extension_paths=()
             if strict
-            else (str(self.cfg.pi.ext_path),) if self.cfg.pi.ext_path else (),
+            else tuple(
+                p
+                for p in (self.cfg.pi.ext_path, self.cfg.pi.write_prose_path)
+                if p
+            ),
             home=f"/home/{row.slot}",
             user=row.slot,
             agent_dir=sp.agent_dir,
@@ -2122,6 +2131,8 @@ class Lifecycle:
                 parts += ["--config-src", active]
             if self.cfg.pi.ext_path:
                 parts += ["--pi-ext", self.cfg.pi.ext_path]
+            if self.cfg.pi.write_prose_path:
+                parts += ["--pi-write-prose", self.cfg.pi.write_prose_path]
             cmd = tuple(parts)
         log.info("update doctor run: %s", " ".join(str(c) for c in cmd))
         try:
@@ -2670,14 +2681,15 @@ class Lifecycle:
 # ---------------------------------------------------------------------- #
 
 
-def extension_names(sp: SessionMountPaths, ext_path: str | None) -> tuple[str, ...]:
+def extension_names(sp: SessionMountPaths, *ext_paths: str | None) -> tuple[str, ...]:
     """Loaded extension set as the app sees it before spawn: the explicit
     -e paths plus the agent dir's extensions dir (one level deep, pi's
     discovery rule). Shared by the registry recorder and the doctor's
     standalone probe (no registry row)."""
     names: list[str] = []
-    if ext_path:
-        names.append(Path(ext_path).name)
+    for ext_path in ext_paths:
+        if ext_path:
+            names.append(Path(ext_path).name)
     ext_dir = Path(sp.agent_dir) / "extensions"
     if ext_dir.is_dir():
         for entry in sorted(ext_dir.iterdir()):

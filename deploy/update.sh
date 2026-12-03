@@ -4,12 +4,12 @@
 # One command takes the guest to "current within the operator's slots",
 # verified. The update FLOATS:
 #
-#   1. RESOLVE    pi + extension: the .env line is an EXACT version (X.Y.Z)
-#                 and a FLOOR (a range could never round-trip a deploy:
-#                 installed == env is doctor-asserted); the target is the
-#                 newest npm release in the same MAJOR (the 0.x extension
-#                 floats across minors). A newer out-of-major release is
-#                 REPORTED (MAJOR AVAILABLE), never applied.
+#   1. RESOLVE    pi + the extensions: the .env lines are EXACT versions
+#                 (X.Y.Z) and FLOORS (a range could never round-trip a
+#                 deploy: installed == env is doctor-asserted); the target
+#                 is the newest npm release in the same MAJOR (the 0.x
+#                 extensions float across minors). A newer out-of-major
+#                 release is REPORTED (MAJOR AVAILABLE), never applied.
 #   2. PRECHECK   the kept image carries the repo's venv contract (static:
 #                 its manifest record — python + pip freeze, baked at build
 #                 from pyproject.toml — must satisfy the CURRENT
@@ -133,6 +133,7 @@ SHUTDOWN_TIMEOUT="${SHUTDOWN_TIMEOUT:-${IN_SHUTDOWN_TIMEOUT:-240}}"
 FORCE_IMAGE_REBUILD="${IN_FORCE_IMAGE_REBUILD:-0}"
 : "${SERVITOR_PI_VERSION:?SERVITOR_PI_VERSION missing}"
 : "${SERVITOR_PI_WEB_ACCESS_VERSION:=0.48.0}"
+: "${SERVITOR_PI_WRITE_PROSE_VERSION:=0.1.1}"
 : "${SERVITOR_PLAYWRIGHT_CLI_VERSION:=0.1.25}"
 # the .env version lines are FLOORS: exact versions (X.Y.Z), never ranges
 # — a range hits the float rule's unparseable fail-safe (NO MOVEMENT), but
@@ -142,8 +143,9 @@ FORCE_IMAGE_REBUILD="${IN_FORCE_IMAGE_REBUILD:-0}"
 # before anything moves (the rule itself: test/unit/test_update_resolve.py).
 if ! python3 "$REPO/deploy/resolve_target.py" --exact "$SERVITOR_PI_VERSION" \
    || ! python3 "$REPO/deploy/resolve_target.py" --exact "$SERVITOR_PI_WEB_ACCESS_VERSION" \
+   || ! python3 "$REPO/deploy/resolve_target.py" --exact "$SERVITOR_PI_WRITE_PROSE_VERSION" \
    || ! python3 "$REPO/deploy/resolve_target.py" --exact "$SERVITOR_PLAYWRIGHT_CLI_VERSION"; then
-  echo "SERVITOR_PI_VERSION / SERVITOR_PI_WEB_ACCESS_VERSION / SERVITOR_PLAYWRIGHT_CLI_VERSION must each be an exact version (X.Y.Z) — the line is a FLOOR the update floats in-major; a range, tag or prerelease is not accepted (pin the exact release; accepting a new major = editing the line to that major's release)" >&2
+  echo "SERVITOR_PI_VERSION / SERVITOR_PI_WEB_ACCESS_VERSION / SERVITOR_PI_WRITE_PROSE_VERSION / SERVITOR_PLAYWRIGHT_CLI_VERSION must each be an exact version (X.Y.Z) — the lines are FLOORS the update floats in-major; a range, tag or prerelease is not accepted (pin the exact release; accepting a new major = editing the line to that major's release)" >&2
   exit 1
 fi
 # the PRE-FLOAT lines, captured before anything mutates the .env: the
@@ -151,6 +153,7 @@ fi
 # these.
 PI_FLOOR_ORIG="$SERVITOR_PI_VERSION"
 EXT_FLOOR_ORIG="$SERVITOR_PI_WEB_ACCESS_VERSION"
+WP_FLOOR_ORIG="$SERVITOR_PI_WRITE_PROSE_VERSION"
 PWCLI_FLOOR_ORIG="$SERVITOR_PLAYWRIGHT_CLI_VERSION"
 : "${SERVITOR_VM_IP:?SERVITOR_VM_IP missing in $ENV_FILE (the guest edge address)}"
 : "${SERVITOR_PORT:=8787}"
@@ -286,6 +289,8 @@ restore_env_floors() {
     || { echo "    WARNING: could not restore SERVITOR_PI_VERSION in $ENV_FILE — re-set it to $PI_FLOOR_ORIG by hand (until then a servitor-sync pushes the floated line into the guest — installed != env, doctor red)" >&2; return 1; }
   float_env_line SERVITOR_PI_WEB_ACCESS_VERSION "$EXT_FLOOR_ORIG" \
     || { echo "    WARNING: could not restore SERVITOR_PI_WEB_ACCESS_VERSION in $ENV_FILE — re-set it to $EXT_FLOOR_ORIG by hand (until then a servitor-sync pushes the floated line into the guest — installed != env, doctor red)" >&2; return 1; }
+  float_env_line SERVITOR_PI_WRITE_PROSE_VERSION "$WP_FLOOR_ORIG" \
+    || { echo "    WARNING: could not restore SERVITOR_PI_WRITE_PROSE_VERSION in $ENV_FILE — re-set it to $WP_FLOOR_ORIG by hand (until then a servitor-sync pushes the floated line into the guest — installed != env, doctor red)" >&2; return 1; }
   float_env_line SERVITOR_PLAYWRIGHT_CLI_VERSION "$PWCLI_FLOOR_ORIG" \
     || { echo "    WARNING: could not restore SERVITOR_PLAYWRIGHT_CLI_VERSION in $ENV_FILE — re-set it to $PWCLI_FLOOR_ORIG by hand (until then a servitor-sync pushes the floated line into the guest — installed != env, doctor red)" >&2; return 1; }
   return 0
@@ -497,6 +502,7 @@ EOF
 echo "==> [1/8] state + resolve (.env floor -> newest in major)"
 GUEST_PI="$(run_guest "node -e \"try{console.log(require('/usr/lib/node_modules/@earendil-works/pi-coding-agent/package.json').version)}catch(e){console.log('')}\"" || true)"
 GUEST_EXT="$(run_guest "node -e \"try{console.log(require('/opt/pi-ext/pi-web-access/package.json').version)}catch(e){console.log('')}\"" || true)"
+GUEST_WP="$(run_guest "node -e \"try{console.log(require('/opt/pi-ext/pi-write-prose/package.json').version)}catch(e){console.log('')}\"" || true)"
 GUEST_PWCLI="$(run_guest "node -e \"try{console.log(require('/opt/playwright-cli/node_modules/@playwright/cli/package.json').version)}catch(e){console.log('')}\"" || true)"
 OLD_IMAGE="$(jsonget active)"
 [[ -n "$OLD_IMAGE" ]] || { echo "manifest has no active image — the first deploy is INSTALL.md, not this command" >&2; exit 1; }
@@ -520,6 +526,12 @@ if [[ -n "$SERVITOR_PI_WEB_ACCESS_VERSION" ]]; then
 else
   EXT_TARGET=""; EXT_LATEST=""
 fi
+if [[ -n "$SERVITOR_PI_WRITE_PROSE_VERSION" ]]; then
+  WP_LINE="$(resolve_target "@cpzombie/pi-write-prose" "$SERVITOR_PI_WRITE_PROSE_VERSION")"
+  WP_TARGET="${WP_LINE%% *}"; WP_LATEST="${WP_LINE##* }"
+else
+  WP_TARGET=""; WP_LATEST=""
+fi
 # the browser CLI is a 0.x package: its major is 0, so "in-major" floats across
 # its minors exactly as it does for the 0.x extension
 PWCLI_LINE="$(resolve_target "@playwright/cli" "$SERVITOR_PLAYWRIGHT_CLI_VERSION")"
@@ -532,12 +544,16 @@ fi
 if [[ -n "$EXT_TARGET" && "$EXT_LATEST" != "$EXT_TARGET" ]]; then
   MAJOR_NOTES+=("pi-web-access: $EXT_LATEST available (out of major for $SERVITOR_PI_WEB_ACCESS_VERSION) — NOT applied; set SERVITOR_PI_WEB_ACCESS_VERSION to accept")
 fi
+if [[ -n "$WP_TARGET" && "$WP_LATEST" != "$WP_TARGET" ]]; then
+  MAJOR_NOTES+=("@cpzombie/pi-write-prose: $WP_LATEST available (out of major for $SERVITOR_PI_WRITE_PROSE_VERSION) — NOT applied; set SERVITOR_PI_WRITE_PROSE_VERSION to accept")
+fi
 if [[ "$PWCLI_LATEST" != "$PWCLI_TARGET" ]]; then
   MAJOR_NOTES+=("@playwright/cli: $PWCLI_LATEST available (out of major for $SERVITOR_PLAYWRIGHT_CLI_VERSION) — NOT applied; set SERVITOR_PLAYWRIGHT_CLI_VERSION to accept")
 fi
 
 PI_MOVE=0;  if [[ "$PI_TARGET" != "$GUEST_PI" ]]; then PI_MOVE=1; fi
 EXT_MOVE=0; if [[ -n "$EXT_TARGET" && "$EXT_TARGET" != "$GUEST_EXT" ]]; then EXT_MOVE=1; fi
+WP_MOVE=0; if [[ -n "$WP_TARGET" && "$WP_TARGET" != "$GUEST_WP" ]]; then WP_MOVE=1; fi
 PWCLI_MOVE=0; if [[ "$PWCLI_TARGET" != "$GUEST_PWCLI" ]]; then PWCLI_MOVE=1; fi
 AGE_OUT=0;  if (( IMAGE_AGE_DAYS > IMAGE_MAX_AGE_DAYS )); then AGE_OUT=1; fi
 FORCED=0;   if [[ "$FORCE_IMAGE_REBUILD" == "1" ]]; then FORCED=1; fi
@@ -545,6 +561,7 @@ REBUILD=0;  if (( PI_MOVE || AGE_OUT || FORCED )); then REBUILD=1; fi
 
 echo "    pi:    ${GUEST_PI:-none} -> $PI_TARGET  (newest overall: $PI_LATEST)"
 echo "    ext:   ${GUEST_EXT:-none} -> ${EXT_TARGET:-none}  (newest overall: ${EXT_LATEST:-none})"
+echo "    wp:    ${GUEST_WP:-none} -> ${WP_TARGET:-none}  (newest overall: ${WP_LATEST:-none})"
 echo "    pwcli: ${GUEST_PWCLI:-none} -> $PWCLI_TARGET  (newest overall: $PWCLI_LATEST)"
 if (( REBUILD )); then
   echo "    image: $OLD_IMAGE (built ${IMAGE_AGE_DAYS}d ago; freshness floor ${IMAGE_MAX_AGE_DAYS}d) -> REBUILD"
@@ -574,7 +591,7 @@ if (( ! REBUILD )); then
 else
   echo "==> [2/8] precondition: the kept image carries the repo's venv contract (skipped — the rebuild bakes a fresh record; a reused candidate is checked at adoption)"
 fi
-if (( REBUILD || EXT_MOVE || PWCLI_MOVE )) && [[ "$UPDATE_DOCTOR" == "1" ]]; then
+if (( REBUILD || EXT_MOVE || WP_MOVE || PWCLI_MOVE )) && [[ "$UPDATE_DOCTOR" == "1" ]]; then
   echo "==> [3/8] precondition: deployed doctor must be green before anything moves"
   if ! bash "$REPO/deploy/doctor.sh" --env "$ENV_FILE" --ssh "$SSH_TARGET" --deploy-key "$DEPLOY_KEY"; then
     echo "doctor is not green — the failures above are pre-existing (nothing was touched); fix them, then re-run" >&2
@@ -582,7 +599,7 @@ if (( REBUILD || EXT_MOVE || PWCLI_MOVE )) && [[ "$UPDATE_DOCTOR" == "1" ]]; the
   fi
 else
   echo "==> [3/8] precondition doctor (skipped)"
-  if (( ! REBUILD && ! EXT_MOVE && ! PWCLI_MOVE )); then
+  if (( ! REBUILD && ! EXT_MOVE && ! WP_MOVE && ! PWCLI_MOVE )); then
     echo "    nothing versioned moves — a world-current run spends no live model run on a precheck"
   else
     echo "    UPDATE_DOCTOR=0"
@@ -590,7 +607,7 @@ else
 fi
 
 # --------------------------------------------------------------------------
-if (( PI_MOVE || EXT_MOVE || PWCLI_MOVE )); then
+if (( PI_MOVE || EXT_MOVE || WP_MOVE || PWCLI_MOVE )); then
   echo "==> [4/8] selections: float the .env to the resolved targets"
   # bump before apply — portcullis order: the rebuild reads the .env for
   # the pi install, and the sync's key slice carries these into the
@@ -602,6 +619,10 @@ if (( PI_MOVE || EXT_MOVE || PWCLI_MOVE )); then
   if (( EXT_MOVE )); then
     float_env_line SERVITOR_PI_WEB_ACCESS_VERSION "$EXT_TARGET"
     echo "    .env: SERVITOR_PI_WEB_ACCESS_VERSION -> $EXT_TARGET"
+  fi
+  if (( WP_MOVE )); then
+    float_env_line SERVITOR_PI_WRITE_PROSE_VERSION "$WP_TARGET"
+    echo "    .env: SERVITOR_PI_WRITE_PROSE_VERSION -> $WP_TARGET"
   fi
   if (( PWCLI_MOVE )); then
     float_env_line SERVITOR_PLAYWRIGHT_CLI_VERSION "$PWCLI_TARGET"
@@ -818,6 +839,11 @@ rollback_all() { # $1 = 1 when the image must go back too  $2 = 1 when THIS
       rm -rf /opt/pi-ext/pi-web-access
       mv /opt/pi-ext/.previous /opt/pi-ext/pi-web-access
     fi
+    # previous write-prose extension (retained at /opt/pi-ext/.previous-wp)
+    if test -d /opt/pi-ext/.previous-wp; then
+      rm -rf /opt/pi-ext/pi-write-prose
+      mv /opt/pi-ext/.previous-wp /opt/pi-ext/pi-write-prose
+    fi
     # re-stamp the registry to what is actually installed (the stamp is
     # doctor-asserted against the install; a new stamp over a restored
     # extension would keep the rollback red)
@@ -835,6 +861,16 @@ rollback_all() { # $1 = 1 when the image must go back too  $2 = 1 when THIS
 from app.registry import Registry
 r = Registry(\"/var/lib/servitor/registry.db\")
 r.set_version(\"pi_web_access\", \"$V\")
+r.close()"
+      fi
+    fi
+    if test -d /opt/pi-ext/pi-write-prose; then
+      V="$(node -e "try{console.log(require(\"/opt/pi-ext/pi-write-prose/package.json\").version)}catch(e){console.log(\"\")}" || true)"
+      if [ -n "$V" ]; then
+        cd /opt/servitor/app && .venv/bin/python -c "
+from app.registry import Registry
+r = Registry(\"/var/lib/servitor/registry.db\")
+r.set_version(\"pi_write_prose\", \"$V\")
 r.close()"
       fi
     fi
@@ -899,7 +935,18 @@ r.close()"
           echo "stamp: pi-web-access re-set to installed $V (the swap-back restored the pre-run extension)"
         fi
       fi
-    ' || echo "    WARNING: could not re-stamp the extension registry after the swap-back — the doctor will read versions.extension red until the next sync that pushes the extension (manual check needed)" >&2
+      if test -d /opt/pi-ext/pi-write-prose; then
+        V="$(node -e "try{console.log(require(\"/opt/pi-ext/pi-write-prose/package.json\").version)}catch(e){console.log(\"\")}" || true)"
+        if [ -n "$V" ]; then
+          cd /opt/servitor/app && .venv/bin/python -c "
+from app.registry import Registry
+r = Registry(\"/var/lib/servitor/registry.db\")
+r.set_version(\"pi_write_prose\", \"$V\")
+r.close()"
+          echo "stamp: pi-write-prose re-set to installed $V (the swap-back restored the pre-run extension)"
+        fi
+      fi
+    ' || echo "    WARNING: could not re-stamp the extension registries after the swap-back — the doctor will read versions.extension/versions.write_prose red until the next sync that pushes the extensions (manual check needed)" >&2
   fi
   # the guest's 0600 env file must describe the restored world again: the
   # failed sync's key slice wrote the FLOATED selections into it, and the
@@ -911,9 +958,9 @@ r.close()"
   # literal, the values ride in as argv — the same stdin rule as
   # resolve_target above.)
   run_guest "
-    cd /opt/servitor/app && .venv/bin/python - \"$PI_FLOOR_ORIG\" \"$EXT_FLOOR_ORIG\" <<'PYEOF'
+    cd /opt/servitor/app && .venv/bin/python - \"$PI_FLOOR_ORIG\" \"$EXT_FLOOR_ORIG\" \"$WP_FLOOR_ORIG\" <<'PYEOF'
 import os, sys, tempfile
-pi, ext = sys.argv[1], sys.argv[2]
+pi, ext, wp = sys.argv[1], sys.argv[2], sys.argv[3]
 path = '/etc/servitor/servitor.env'
 out, seen = [], set()
 for line in open(path).read().splitlines():
@@ -922,6 +969,8 @@ for line in open(path).read().splitlines():
         out.append('SERVITOR_PI_VERSION=' + pi); seen.add('pi')
     elif key == 'SERVITOR_PI_WEB_ACCESS_VERSION' and 'ext' not in seen:
         out.append('SERVITOR_PI_WEB_ACCESS_VERSION=' + ext); seen.add('ext')
+    elif key == 'SERVITOR_PI_WRITE_PROSE_VERSION' and 'wp' not in seen:
+        out.append('SERVITOR_PI_WRITE_PROSE_VERSION=' + wp); seen.add('wp')
     else:
         out.append(line)
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
@@ -991,10 +1040,10 @@ else
 fi
 if (( SYNC_WAITING )); then
   echo "update: OK — update-WAITING (the service is up and the tick applies the staged restart + doctor at the first idle moment — nothing was interrupted; certify with deploy/doctor.sh once it settles)"
-elif (( SYNC_NOOP )) && (( ! SWAPPED )) && (( ! PI_MOVE )) && (( ! EXT_MOVE )) && (( ! PWCLI_MOVE )); then
-  echo "update: NO-OP (world current: pi $PI_TARGET, ext ${GUEST_EXT:-none}, pwcli ${GUEST_PWCLI:-none}, image age ${IMAGE_AGE_DAYS}d (floor ${IMAGE_MAX_AGE_DAYS}d), shape unchanged — nothing touched, no restart)"
+elif (( SYNC_NOOP )) && (( ! SWAPPED )) && (( ! PI_MOVE )) && (( ! EXT_MOVE )) && (( ! WP_MOVE )) && (( ! PWCLI_MOVE )); then
+  echo "update: NO-OP (world current: pi $PI_TARGET, ext ${GUEST_EXT:-none}, wp ${GUEST_WP:-none}, pwcli ${GUEST_PWCLI:-none}, image age ${IMAGE_AGE_DAYS}d (floor ${IMAGE_MAX_AGE_DAYS}d), shape unchanged — nothing touched, no restart)"
 else
-  echo "update: OK — pi ${GUEST_PI:-none} -> $PI_TARGET; ext ${GUEST_EXT:-none} -> ${EXT_TARGET:-none}; pwcli ${GUEST_PWCLI:-none} -> $PWCLI_TARGET; image: $IMG_REPORT"
+  echo "update: OK — pi ${GUEST_PI:-none} -> $PI_TARGET; ext ${GUEST_EXT:-none} -> ${EXT_TARGET:-none}; wp ${GUEST_WP:-none} -> ${WP_TARGET:-none}; pwcli ${GUEST_PWCLI:-none} -> $PWCLI_TARGET; image: $IMG_REPORT"
 fi
 if (( ${#MAJOR_NOTES[@]} )); then
   echo "update: MAJOR AVAILABLE — not applied (accept by editing the .env line to that major):"

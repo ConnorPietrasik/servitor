@@ -6,7 +6,7 @@ guest, invoked from the host by ``deploy/doctor.sh`` and in-process by
 the app's update tick:
 
     .venv/bin/python -m app.doctor --state ROOT [--config-src DIR]
-        [--pi-node BIN --pi-cli JS --pi-ext DIR] [--toolkit DIR]
+        [--pi-node BIN --pi-cli JS --pi-ext DIR --pi-write-prose DIR] [--toolkit DIR]
         [--slots slot1,...] [--skip-spawn]
 
 Env-derived values (keys, subnets) come from the 0600 env file; keys
@@ -506,6 +506,28 @@ def check_versions(rep: Report, args: argparse.Namespace, registry) -> None:
             rep.add("versions.extension", PASS, detail + f" == .env {env_ext}")
         else:
             rep.add("versions.extension", PASS, detail)
+    # installed write-prose extension == registry stamp == (exact) env selection
+    env_wp = optional_env("SERVITOR_PI_WRITE_PROSE_VERSION") or ""
+    wp_dir = Path(args.pi_write_prose or "")
+    wp_ver = None
+    if wp_dir.is_dir():
+        try:
+            wp_ver = json.loads((wp_dir / "package.json").read_text()).get("version")
+        except (OSError, ValueError):
+            wp_ver = None
+    wp_stamp = registry.get_version("pi_write_prose") if registry else None
+    if wp_ver is None:
+        rep.add("versions.write_prose", FAIL, "no installed pi-write-prose (the sync owns /opt/pi-ext)")
+    elif wp_stamp != wp_ver:
+        rep.add("versions.write_prose", FAIL, f"registry stamp {wp_stamp!r} != installed {wp_ver}")
+    else:
+        detail = f"installed pi-write-prose {wp_ver} (stamp matches)"
+        if env_wp and env_wp.count(".") > 0 and env_wp != wp_ver:
+            rep.add("versions.write_prose", FAIL, detail + f" != .env selection {env_wp}")
+        elif env_wp:
+            rep.add("versions.write_prose", PASS, detail + f" == .env {env_wp}")
+        else:
+            rep.add("versions.write_prose", PASS, detail)
 
 
 def check_firewall_rules(rep: Report) -> None:
@@ -1375,7 +1397,9 @@ async def check_no_prompt_spawn(rep: Report, args: argparse.Namespace) -> None:
     ident = slot_identity(args.probe_slot)
     api_key = os.environ.get(args.api_key_env, "")
     exa_key = os.environ.get(args.exa_key_env) or None
-    baseline = tuple(args.baseline_ext or ([Path(args.pi_ext).name] if args.pi_ext else []))
+    baseline = tuple(
+        args.baseline_ext or [Path(p).name for p in (args.pi_ext, args.pi_write_prose) if p]
+    )
 
     # unique per run: the tree is reaped by prefix, and concurrent probes
     # never share a path (or a HOME — the per-probe home below)
@@ -1403,7 +1427,7 @@ async def check_no_prompt_spawn(rep: Report, args: argparse.Namespace) -> None:
             cli_js=args.pi_cli,
             session_dir=state.sessions_for(probe_sid),
             session_id=probe_sid,
-            extension_paths=(args.pi_ext,) if args.pi_ext else (),
+            extension_paths=tuple(p for p in (args.pi_ext, args.pi_write_prose) if p),
             home=home,
             user=args.probe_slot,
             agent_dir=sp.agent_dir,
@@ -1508,7 +1532,7 @@ async def check_no_prompt_spawn(rep: Report, args: argparse.Namespace) -> None:
                 else:
                     rep.add("spawn.ro_bind.unlink", FAIL, f"unlink on RO bind -> {e}")
         # extension baseline (drift = warning)
-        loaded = extension_names(sp, args.pi_ext)
+        loaded = extension_names(sp, args.pi_ext, args.pi_write_prose)
         extra = tuple(sorted(set(loaded) - set(baseline)))
         if extra:
             rep.add("spawn.extensions", WARN, f"loaded beyond image baseline: {extra} (drift)")
@@ -1659,6 +1683,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--pi-node", default=_dep["SERVITOR_PI_NODE_BIN"] or "/usr/sbin/node")
     p.add_argument("--pi-cli", default=_dep["SERVITOR_PI_CLI_JS"])
     p.add_argument("--pi-ext", default=_dep["SERVITOR_PI_EXT_DIR"])
+    p.add_argument("--pi-write-prose", default=_dep["SERVITOR_PI_WRITE_PROSE_DIR"])
     p.add_argument("--toolkit", default=_dep["SERVITOR_TOOLKIT_DIR"] or "/opt/toolkit")
     p.add_argument("--gen-base-url", default=_dep["SERVITOR_GEN_BASE_URL"],
                    help="the panel machine gen surface (default: SERVITOR_GEN_BASE_URL; "

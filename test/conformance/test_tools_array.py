@@ -5,13 +5,15 @@ authoritative (the system prompt string is a red herring — it mentions
 "codemode" in its docs index even when the tool is gone).
 
 v1 declared set: the four pi-web-access tools present
-(`web_search`, `source_check`, `fetch_content`, `get_search_content`) +
-the four default tools (`read`, `bash`, `edit`, `write`), and NO
-`codemode`. Re-enabling codemode flips this assertion deliberately.
+(`web_search`, `source_check`, `fetch_content`, `get_search_content`),
+the write-prose tool (`write_prose`), the four default tools
+(`read`, `bash`, `edit`, `write`), and NO `codemode`. Re-enabling
+codemode flips this assertion deliberately.
 """
 from __future__ import annotations
 
 WEB_TOOLS = {"web_search", "source_check", "fetch_content", "get_search_content"}
+PROSE_TOOLS = {"write_prose"}
 DEFAULT_TOOLS = {"read", "bash", "edit", "write"}
 
 
@@ -22,6 +24,7 @@ async def test_tools_array_is_the_declared_set(harness):
     assert reqs, "no request reached the router"
     tool_names = {t["function"]["name"] for t in reqs[0]["body"].get("tools", [])}
     assert WEB_TOOLS <= tool_names, f"missing pi-web-access tools: {WEB_TOOLS - tool_names}"
+    assert PROSE_TOOLS <= tool_names, f"missing pi-write-prose tools: {PROSE_TOOLS - tool_names}"
     assert DEFAULT_TOOLS <= tool_names, f"missing default tools: {DEFAULT_TOOLS - tool_names}"
     assert "codemode" not in tool_names, "codemode must be OFF"
     await harness.release(live)
