@@ -8,7 +8,7 @@
       "models": [
         {
           "id": "default",
-          "name": "Default (router)",
+          "name": "Default",
           "input": [
             "text",
             "image"
