@@ -10,6 +10,8 @@ import json
 import os
 import shutil
 import sqlite3
+import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -27,6 +29,7 @@ from app.lifecycle import (
 )
 from app.registry import Registry
 from app.rpc.session import ModelSwitchFailed
+from app.iso.models import read_catalog
 
 SLOT = "slot1"
 SID = "s1"
@@ -88,6 +91,10 @@ def _make(tmp_path, models=[("provA", "one"), ("provB", "two")], pin=("provA", "
     """(client, lc, active_version); one config version by default —
     ``_stage2`` swaps in a second, newer active one."""
     reg = Registry(str(tmp_path / "registry.db"))
+    # TestClient moves the loop to a portal thread, off this fixture's:
+    # widen the connection so the loop-thread registry reads run at all.
+    # The PRODUCTION shape (connection created on the loop thread, never
+    # widened) is reproduced by test_catalog_route_under_production_threading.
     reg.db.close()
     reg.db = sqlite3.connect(reg.path, check_same_thread=False)
     reg.db.row_factory = sqlite3.Row
@@ -189,6 +196,57 @@ def test_active_catalog_route_503s_without_an_active_pointer(tmp_path):
     os.unlink(f"{lc.cfg.state.config}/active")
     r = client.get("/api/v1/models")
     assert r.status_code == 503
+
+
+def test_catalog_route_under_production_threading(tmp_path):
+    """The guest's 500: the registry connection is loop-thread-bound (the
+    sqlite default — production creates it on the loop thread, and the app
+    never widens it; the shared fixture does, only because TestClient moves
+    the loop off this thread). The route resolves the lower on the loop
+    thread and offloads just the file read to an executor worker; a
+    registry read inside the offload is a ProgrammingError the route cannot
+    map — the untyped 500. That threading is reproduced here: the registry
+    is created on a real second thread, and its event loop drives the route's
+    two phases in the route's order, via asyncio.to_thread as the route does."""
+    state = state_paths(str(tmp_path / "state"))
+    box: dict = {}
+
+    def on_loop_thread() -> None:
+        try:
+            reg = Registry(str(tmp_path / "registry.db"))  # thread-bound
+            lc = Lifecycle(
+                LifecycleConfig(
+                    state=state,
+                    pool=FakePool(),
+                    registry=reg,
+                    pi=PiInstall(node_bin="/usr/bin/node",
+                                 cli_js="/x/cli.js", ext_path=None),
+                    api_key="k",
+                ))
+            v = configswap.stage_and_swap(
+                str(state.config),
+                str(_config_src(tmp_path / "src",
+                                [("provA", "one"), ("provB", "two")])))
+            lc.cfg.registry.upsert_session(
+                SID, slot=SLOT, state=LIVE, config_version=v)
+
+            async def drive() -> None:
+                # the route's two phases, in the route's order
+                lower = lc.catalog_lower(SID)  # loop thread
+                box["catalog"] = await asyncio.to_thread(
+                    read_catalog, lower, Path(lower).name)  # worker
+
+            asyncio.run(drive())
+            box["version"] = v
+        except BaseException as e:  # the assert needs the real exception
+            box["error"] = e
+
+    t = threading.Thread(target=on_loop_thread)
+    t.start()
+    t.join()
+    assert "error" not in box, \
+        f"a registry read on the worker thread: {box['error']!r}"
+    assert box["catalog"].version == box["version"]
 
 
 # ---------------------------------------------------------------------- #

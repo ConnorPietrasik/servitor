@@ -1370,14 +1370,18 @@ class Lifecycle:
     # ------------------------------------------------------------------ #
 
     def active_catalog(self) -> Catalog:
-        """The catalog a new session boots from: the active config version."""
+        """The catalog a new session boots from: the active config version.
+        Worker-safe (no registry read) — the route offloads it whole."""
         lower = require_active_dir(str(self.cfg.state.config))
         return read_catalog(lower, Path(lower).name)
 
-    def catalog_for(self, session_id: str) -> Catalog:
-        """The catalog this session may be switched to: its own config
+    def catalog_lower(self, session_id: str) -> str:
+        """The config lower this session's catalog is read from: its own
         version, never ``active`` (pi resolves the pair against the
-        models.json it mounted)."""
+        models.json it mounted). Loop-thread only — the registry is
+        loop-bound and so is the live map; the file read itself is what the
+        route offloads (read_catalog), and it takes this lower, not a
+        session id."""
         row = self._row_or_raise(session_id)
         live = self.live.get(session_id)
         sp = (
@@ -1385,8 +1389,7 @@ class Lifecycle:
             if live is not None
             else SessionMountPaths.for_session(session_id, str(self.cfg.state.scratch))
         )
-        lower = self._config_lower(row, live, sp)
-        return read_catalog(lower, Path(lower).name)
+        return self._config_lower(row, live, sp)
 
     async def set_model(self, session_id: str, ref: ModelRef) -> dict[str, Any]:
         """Switch a session's model: no restart, no config rewrite — pi

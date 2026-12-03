@@ -133,7 +133,8 @@ def test_catalog_for_is_the_rows_version_never_active(tmp_path, monkeypatch):
     # process
     lc.cfg.registry.upsert_session(sid, slot="slot1", config_version=old)
     lc.cfg.registry.set_session_file(sid, f"/x/{sid}.jsonl")
-    cat = lc.catalog_for(sid)
+    lower = lc.catalog_lower(sid)
+    cat = read_catalog(lower, Path(lower).name)
     assert cat.version == old
     assert [m.id for m in cat.models] == ["one"]
     assert lc.active_catalog().version == new
@@ -153,7 +154,8 @@ def test_catalog_follows_the_live_process(tmp_path, monkeypatch):
         session_id=sid, sp=sp, mount_ops=[], driver=None,
         config_version="v9", config_lower=f"{lc.cfg.state.config}/{old}",
     )
-    assert [m.id for m in lc.catalog_for(sid).models] == ["one"]
+    lower = lc.catalog_lower(sid)
+    assert [m.id for m in read_catalog(lower, Path(lower).name).models] == ["one"]
 
 
 # --------------------------------------------------------------------- #

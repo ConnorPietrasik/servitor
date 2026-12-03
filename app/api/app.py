@@ -137,7 +137,7 @@ from app.delivery.store import (
 from app.delivery.upload import OffsetMismatch, StagedError
 from app.iso import browser
 from app.iso.configswap import ConfigSwapError
-from app.iso.models import CatalogError
+from app.iso.models import CatalogError, read_catalog
 from app.iso.spawn import slot_identity
 from app.lifecycle import (
     GLOBAL_EVENTS,
@@ -750,14 +750,18 @@ def build_app(app_state, cfg) -> FastAPI:
     @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/models")
     async def models_for(sid: str, request: Request):
         """The catalog this session may be switched to — the config version
-        it runs, never ``active`` (config reaches a session only at spawn)."""
+        it runs, never ``active`` (config reaches a session only at spawn).
+        The lower resolves on the loop thread (the registry is loop-bound);
+        only the file read is offloaded."""
         _get_row(app_state, sid)
         try:
-            catalog = await asyncio.to_thread(app_state.lc.catalog_for, sid)
-        except (CatalogError, ConfigSwapError) as e:
-            raise HTTPException(status_code=503, detail=str(e))
+            lower = app_state.lc.catalog_lower(sid)
         except KeyError:
             raise HTTPException(status_code=404, detail="no such session")
+        try:
+            catalog = await asyncio.to_thread(read_catalog, lower, Path(lower).name)
+        except (CatalogError, ConfigSwapError) as e:
+            raise HTTPException(status_code=503, detail=str(e))
         return _json_etag_response(catalog.as_dict(), request)
 
     @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/model")
@@ -771,12 +775,14 @@ def build_app(app_state, cfg) -> FastAPI:
             # 503 a pruned version dir would give after release pruned it
             raise SessionNotResumable(sid, row.state)
         try:
-            catalog = await asyncio.to_thread(app_state.lc.catalog_for, sid)
-        except (CatalogError, ConfigSwapError) as e:
-            raise HTTPException(status_code=503, detail=str(e))
+            lower = app_state.lc.catalog_lower(sid)
         except KeyError:
             # the row was released between the two reads
             raise HTTPException(status_code=404, detail="no such session")
+        try:
+            catalog = await asyncio.to_thread(read_catalog, lower, Path(lower).name)
+        except (CatalogError, ConfigSwapError) as e:
+            raise HTTPException(status_code=503, detail=str(e))
         ref = catalog.find(body.provider, body.modelId)
         if ref is None:
             raise HTTPException(
