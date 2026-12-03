@@ -4,21 +4,23 @@ of the panel-api machine gen surface.
 The mock implements the four /machine/gen routes (create POST /jobs, list
 GET /jobs, record GET /jobs/<id>, content GET /jobs/<id>/content —
 panel-api/main.py, the machine_gen router) with a tiny per-job state
-machine: a created job walks
-the state plan on each GET (queued → running → completed by default), a
-QUEUED job's error carries a wait reason, artifacts are magic-byted per
-kind so the CLI's ext sniff is exercised, and every route checks the
-Bearer key (401 otherwise). The CLI runs as a subprocess from a per-test
-copy at <tmp>/bin/gen — the deployed layout (the toolkit is the workdir's
-RO lower, so the default outbox anchors to the script's grandparent),
-which keeps the test out of the repo tree — with the same env contract
-the spawn line gives it (SERVITOR_GEN_BASE_URL + OMNISSIAH_API_KEY,
-nothing else load-bearing).
+machine: a created job walks the state plan on each GET (queued → running
+→ completed by default), a QUEUED job's error carries a wait reason,
+artifacts are magic-byted per kind so the CLI's ext sniff is exercised,
+and every route checks the Bearer key (401 otherwise). The mock's create
+mirrors the server's media door (gen_jobs.py's mode table), so a CLI door
+that drifts from it fails the suite. The CLI runs as a subprocess from a
+per-test copy at <tmp>/bin/gen — the deployed layout (the toolkit is the
+workdir's RO lower, so the default outbox anchors to the script's
+grandparent), which keeps the test out of the repo tree — with the same
+env contract the spawn line gives it (SERVITOR_GEN_BASE_URL +
+OMNISSIAH_API_KEY, nothing else load-bearing).
 """
 from __future__ import annotations
 
 import base64
 import json
+import struct
 import subprocess
 import sys
 import threading
@@ -31,10 +33,93 @@ REPO = Path(__file__).resolve().parent.parent.parent
 GEN = REPO / "deploy" / "guest" / "toolkit" / "gen.py"
 
 KEY = "test-key"
-PNG = b"\x89PNG\r\n\x1a\n" + b"img" * 10
-WEBP = b"RIFF\x14\x00\x00\x00WEBPVP8 " + b"w" * 12
+
+
+def png(w: int = 8, h: int = 8) -> bytes:
+    """A png with a real IHDR (the CLI reads the size header, never the pixels)."""
+    return b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\r" + b"IHDR" + struct.pack(">II", w, h) + b"img" * 10
+
+
+def webp(w: int, h: int) -> bytes:
+    """A lossy-webp (VP8) header with these dimensions — the RIFF and chunk
+    size fields match the bytes they cover, like a real file's."""
+    vp8 = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", w, h) + b"w" * 12
+    return (b"RIFF" + struct.pack("<I", 12 + len(vp8)) + b"WEBP"
+            + b"VP8 " + struct.pack("<I", len(vp8)) + vp8)
+
+
+def jpeg(w: int, h: int) -> bytes:
+    """A jpeg whose first SOF0 segment carries these dimensions."""
+    return (b"\xff\xd8\xff\xc0" + struct.pack(">H", 17) + b"\x08"
+            + struct.pack(">HH", h, w) + b"\xff\xd9")
+
+
+PNG = png()
+WEBP = webp(64, 64)
 MP4 = b"\x00\x00\x00\x18ftypmp42" + b"v" * 40  # ≥12 bytes, ftyp at [4:8]
 ARTIFACTS = {"image": (PNG, "image/png"), "video": (MP4, "video/mp4")}
+# the server's table (gen_jobs.VIDEO_MODE_MEDIA); the mock 400s what it does
+VIDEO_MODE_MEDIA = {
+    "t2v": ((0, 0), (0, 0)),
+    "i2v": ((1, 1), (0, 0)),
+    "fl2v": ((2, 2), (0, 0)),
+    "ref2v": ((1, 9), (0, 0)),
+    "v2v": ((0, 9), (1, 3)),
+}
+# the part name each media file rides as (gen_jobs.video_parts)
+KEYFRAMES = ("first_frame", "last_frame")
+REF_IMAGE, REF_VIDEO = "ref_image_", "ref_video_"
+
+
+def video_parts(mode: str, pictures: int, clips: int) -> list[str]:
+    """gen_jobs.video_parts, mirrored: the part per file, or ValueError for
+    media the mode does not read."""
+    (p_lo, p_hi), (c_lo, c_hi) = VIDEO_MODE_MEDIA[mode]
+    if not p_lo <= pictures <= p_hi or not c_lo <= clips <= c_hi:
+        raise ValueError(
+            f"mode {mode!r} takes {p_lo}-{p_hi} pictures and {c_lo}-{c_hi} "
+            f"clips — got {pictures} and {clips}"
+        )
+    if mode in ("i2v", "fl2v"):
+        return list(KEYFRAMES[:pictures])
+    return [f"{REF_IMAGE}{i + 1}" for i in range(pictures)] + [
+        f"{REF_VIDEO}{i + 1}" for i in range(clips)
+    ]
+
+
+def cond_of(body: dict) -> tuple[str, list[str]] | None:
+    """A video create's conditioning — (mode, parts) — or None: t2v pins
+    nothing, and an image model's pictures are edit sources."""
+    if body.get("model") != "video":
+        return None
+    mode = body.get("mode") or "t2v"
+    parts = video_parts(mode, len(body.get("images") or []), len(body.get("clips") or []))
+    return (mode, parts) if parts else None
+
+
+def media_door(body: dict) -> str:
+    """The server's media door, mirrored: the refusal text, or "" when
+    taken."""
+    model = body.get("model")
+    kind = "video" if model == "video" else "image"
+    mode = body.get("mode") or "t2v"
+    if mode not in VIDEO_MODE_MEDIA:
+        return f"mode: not a video mode ({', '.join(VIDEO_MODE_MEDIA)}); omit it for t2v"
+    if mode != "t2v" and kind != "video":
+        return f"mode {mode!r}: {model!r} is an image model — a mode conditions a video"
+    if body.get("clips") and kind != "video":
+        return f"clips: a source clip goes to a video model ({model!r} is {kind})"
+    if body.get("mask") is not None and kind != "image":
+        return f"mask: it belongs to an image edit's first picture ({model!r} is {kind})"
+    if kind != "video":
+        return ""
+    try:
+        video_parts(mode, len(body.get("images") or []), len(body.get("clips") or []))
+    except ValueError as e:
+        return str(e)
+    return ""
+
+
 WAIT_REASON = "waiting for the lane: slot gpu-gentp1a is on Krea2 (one model per slot at a time)"
 
 
@@ -47,9 +132,11 @@ class World:
         self.plans: dict[str, list[str]] = {}
         self.creates: list[dict] = []
         self.bork_list = False  # fault hook: the list route answers non-JSON
+        self.reject = ""  # the last create's door text ("" = it was taken)
 
     def _record(self, jid: str, body: dict) -> dict:
         kind = "video" if body.get("model") == "video" else "image"
+        cond = cond_of(body)
         return {
             "id": jid,
             "model": body.get("model"),
@@ -66,16 +153,21 @@ class World:
             "artifact": None,
             "edit": (
                 {"images": [{"url": f"/gen/{jid}-in{i}.png"} for i in range(len(body["images"]))]}
-                if body.get("images")
+                if kind == "image" and body.get("images")
                 else None
             ),
+            # the server's cond block: the mode + the part each file was named
+            "cond": {"mode": cond[0], "parts": [{"part": p} for p in cond[1]]} if cond else None,
             "radiance_video_id": None,
             "created_at": 0.0,
             "started_at": None,
             "finished_at": None,
         }
 
-    def create(self, body: dict) -> dict:
+    def create(self, body: dict) -> dict | tuple:
+        self.reject = media_door(body)
+        if self.reject:
+            return ()
         self.seq += 1
         jid = f"job-{self.seq:06d}"
         job = self._record(jid, body)
@@ -85,11 +177,17 @@ class World:
         self.creates.append(body)
         return job
 
-    def seed(self, jid: str, model: str, states: list[str], error: str | None = None) -> dict:
+    def seed(self, jid: str, model: str, states: list[str], error: str | None = None,
+             mode: str | None = None, pictures: int = 0, clips: int = 0) -> dict:
         """A pre-existing job (the re-attach path): it reports ``states`` on
-        successive GETs, then sticks on the last."""
+        successive GETs, then sticks on the last. ``mode`` + the file counts
+        give it a conditioning block (the record's cond is what the CLI prints)."""
         self.seq = max(self.seq, int(jid.rsplit("-", 1)[1]))
-        body = {"model": model, "prompt": "seeded", "enhance": True, "params": {}}
+        body: dict = {"model": model, "prompt": "seeded", "enhance": True, "params": {}}
+        if mode:
+            body["mode"] = mode
+            body["images"] = ["data:image/png;base64,"] * pictures
+            body["clips"] = ["data:video/mp4;base64,"] * clips
         job = self._record(jid, body)
         if error:
             job["state"] = "failed"
@@ -156,7 +254,10 @@ def make_handler(world: World):
             if self.path == "/machine/gen/jobs":
                 n = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(n))
-                return self._json(201, world.create(body))
+                job = world.create(body)
+                if not job:  # the media door refused it (the machine surface's 400)
+                    return self._json(400, {"detail": world.reject})
+                return self._json(201, job)
             return self._json(404, {"detail": "no route"})
 
     return Handler
@@ -247,6 +348,160 @@ def test_video_seconds_and_mp4_sniff(world, tmp_path):
     assert body["params"] == {"size": "512x512", "seconds": 6.0}
     dest = tmp_path / "outbox" / "job-000001.mp4"  # ftyp magic → .mp4
     assert dest.read_bytes() == MP4
+
+
+# --------------------------------------------------------------------------- #
+# the video modes: media rides, the frame follows the keyframe, the doors      #
+# --------------------------------------------------------------------------- #
+
+
+def test_video_mode_media_rides_the_request(world, tmp_path):
+    frame = tmp_path / "frame.png"
+    frame.write_bytes(png(1344, 768))
+    r = run_gen(world, "video", "--prompt", "the lighthouse sweeps", "--mode", "i2v",
+                "--image", str(frame), tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    body = world.creates[0]
+    assert body["model"] == "video"
+    assert body["mode"] == "i2v"
+    assert body["images"][0].startswith("data:image/png;base64,")
+    # 1344x768 (7:4) → 672x384: the 512² area at that aspect, floored to 32
+    assert body["params"] == {"size": "672x384"}
+    assert world.jobs["job-000001"]["cond"]["parts"] == [{"part": "first_frame"}]
+    result = json.loads(r.stdout.strip().splitlines()[-1])
+    assert result["mode"] == "i2v"  # the record's cond block, in the result line
+
+
+def test_fl2v_two_keyframes_in_order(world, tmp_path):
+    a, b = tmp_path / "a.png", tmp_path / "b.png"
+    a.write_bytes(png(640, 640))
+    b.write_bytes(png(640, 640))
+    r = run_gen(world, "video", "--prompt", "from dawn to dusk", "--mode", "fl2v",
+                "--image", str(a), "--image", str(b), "--seconds", "8", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    body = world.creates[0]
+    assert body["mode"] == "fl2v"
+    assert len(body["images"]) == 2
+    # square keyframes: the fit is the plain default
+    assert body["params"] == {"size": "512x512", "seconds": 8.0}
+    assert world.jobs["job-000001"]["cond"]["parts"] == [
+        {"part": "first_frame"}, {"part": "last_frame"}
+    ]
+
+
+def test_v2v_sends_clips_after_pictures(world, tmp_path):
+    clip = tmp_path / "src.mp4"
+    clip.write_bytes(MP4)
+    ref = tmp_path / "ref.png"
+    ref.write_bytes(PNG)
+    r = run_gen(world, "video", "--prompt", "re-render it at dusk", "--mode", "v2v",
+                "--image", str(ref), "--clip", str(clip), tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    body = world.creates[0]
+    assert body["mode"] == "v2v"
+    assert body["clips"][0].startswith("data:video/mp4;base64,")
+    # the part names follow the server's order: pictures first, then the clip
+    assert world.jobs["job-000001"]["cond"]["parts"] == [
+        {"part": "ref_image_1"}, {"part": "ref_video_1"}
+    ]
+    # a reference pins nothing: the frame stays the plain fast default
+    assert body["params"] == {"size": "512x512"}
+
+
+def test_explicit_size_beats_the_aspect_fit(world, tmp_path):
+    frame = tmp_path / "frame.png"
+    frame.write_bytes(png(1344, 768))
+    r = run_gen(world, "video", "--prompt", "x", "--mode", "i2v", "--image", str(frame),
+                "--size", "1344x768", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert world.creates[0]["params"]["size"] == "1344x768"
+
+
+def test_keyframe_size_reads_the_three_formats(world, tmp_path):
+    for name, blob, want in (
+        ("a.png", png(1080, 1920), "384x672"),
+        ("b.webp", webp(1024, 768), "576x416"),
+        ("c.jpg", jpeg(768, 1024), "416x576"),
+    ):
+        pic = tmp_path / name
+        pic.write_bytes(blob)
+        r = run_gen(world, "video", "--prompt", "x", "--mode", "i2v", "--image", str(pic),
+                    tmp_path=tmp_path)
+        assert r.returncode == 0, r.stderr
+        assert world.creates[-1]["params"]["size"] == want, name
+
+
+def test_a_far_out_aspect_keeps_the_plain_default(world, tmp_path):
+    # past MAX_ASPECT the fit falls back to the plain default — not a refusal
+    strip = tmp_path / "strip.png"
+    strip.write_bytes(png(4000, 100))
+    r = run_gen(world, "video", "--prompt", "x", "--mode", "i2v", "--image", str(strip),
+                tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert world.creates[0]["params"]["size"] == "512x512"
+
+
+def test_unreadable_keyframe_keeps_the_plain_default(world, tmp_path):
+    # an unreadable header costs the plain default, never a refusal
+    frame = tmp_path / "frame.png"
+    frame.write_bytes(b"\x89PNG\r\n\x1a\n")
+    r = run_gen(world, "video", "--prompt", "x", "--mode", "i2v", "--image", str(frame),
+                tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert world.creates[0]["params"]["size"] == "512x512"
+
+
+def test_mode_media_doors_fail_fast_locally(world, tmp_path):
+    frame = tmp_path / "frame.png"
+    frame.write_bytes(PNG)
+    clip = tmp_path / "src.mp4"
+    clip.write_bytes(MP4)
+    for argv, want in (
+        (["--mode", "t2v", "--image", str(frame)], "a plain video (--mode t2v, the default) takes no pictures"),
+        (["--mode", "i2v"], "i2v takes 1 picture"),
+        (["--mode", "i2v", "--image", str(frame), "--image", str(frame)], "i2v takes 1 picture"),
+        (["--mode", "fl2v", "--image", str(frame)], "fl2v takes 2 pictures"),
+        (["--mode", "v2v", "--image", str(frame)], "1-3 clips"),
+        (["--mode", "ref2v"] + ["--image", str(frame)] * 10, "ref2v takes 1-9 pictures"),
+    ):
+        r = run_gen(world, "video", "--prompt", "x", *argv, tmp_path=tmp_path)
+        assert r.returncode == 1, (argv, r.returncode, r.stderr)
+        assert want in r.stderr, (argv, r.stderr)
+    assert world.creates == []  # nothing reached the server
+
+
+def test_oversize_clip_is_a_local_door(world, tmp_path):
+    big = tmp_path / "big.mp4"
+    big.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * (33 * 1024 * 1024))
+    r = run_gen(world, "video", "--prompt", "x", "--mode", "v2v", "--clip", str(big),
+                tmp_path=tmp_path)
+    assert r.returncode == 1
+    assert "at most 32 MiB per clip" in r.stderr
+    assert world.creates == []
+
+
+def test_missing_video_media_is_local(world, tmp_path):
+    r = run_gen(world, "video", "--prompt", "x", "--mode", "i2v", "--image", "nope.png",
+                tmp_path=tmp_path)
+    assert r.returncode == 1
+    assert "picture not found" in r.stderr
+    r = run_gen(world, "video", "--prompt", "x", "--mode", "v2v", "--clip", "nope.mp4",
+                tmp_path=tmp_path)
+    assert r.returncode == 1
+    assert "clip not found" in r.stderr
+
+
+def test_status_names_the_mode(world, tmp_path):
+    world.seed("job-000050", "video", ["completed"], mode="i2v", pictures=1)
+    r = run_gen(world, "status", "job-000050", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "mode=i2v" in r.stdout
+    r = run_gen(world, "status", tmp_path=tmp_path)  # the queue listing too
+    assert r.returncode == 0, r.stderr
+    assert "mode=i2v" in r.stdout
+    r = run_gen(world, "wait", "job-000050", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout.strip().splitlines()[-1])["mode"] == "i2v"
 
 
 def test_out_flag_controls_the_name(world, tmp_path):
@@ -350,6 +605,14 @@ def test_missing_picture_is_local(world, tmp_path):
     r = run_gen(world, "edit", "--prompt", "x", "--image", "nope.jpg", tmp_path=tmp_path)
     assert r.returncode == 1
     assert "not found" in r.stderr
+    # a missing mask is named a mask, not a picture (the pictures are read
+    # first, so the edit's picture must exist here)
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(PNG)
+    r = run_gen(world, "edit", "--prompt", "x", "--image", str(photo),
+                "--mask", "nope-mask.png", tmp_path=tmp_path)
+    assert r.returncode == 1
+    assert "mask not found" in r.stderr
 
 
 # --------------------------------------------------------------------------- #
@@ -465,6 +728,10 @@ def test_usage_errors_exit_one_not_two(world, tmp_path):
         ("frobnicate",),  # invalid choice
         ("image",),  # required --prompt missing
         ("image", "--bogus"),  # unrecognized flag
+        ("image", "--mode", "i2v"),  # a mode conditions a VIDEO job
+        ("image", "--clip", "x.mp4"),  # and a clip is a video job's media
+        ("video", "--mode", "l2va"),  # not a video mode
+        ("edit", "--clip", "x.mp4"),  # an edit reads pictures, never a clip
         ("wait",),  # required job id missing
         ("edit", "--prompt", "x", "--image", "a.png", "--size", "512x512"),  # --size is not an edit flag
     ):
