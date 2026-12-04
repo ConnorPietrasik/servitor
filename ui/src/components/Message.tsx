@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { MouseEvent as RMouseEvent } from "react";
-import type { Msg, ToolCall } from "../types";
-import { charCount } from "../format";
+import type { Msg, ToolCall, ToolImage } from "../types";
+import { charCount, fmtBytes } from "../format";
 
 interface Props {
   m: Msg;
@@ -11,7 +11,7 @@ interface Props {
   onToggleThinking: (open: boolean) => void;
   toolOpen: (key: string) => boolean;
   onToggleTool: (key: string, open: boolean) => void;
-  tools: { toolCallId: string; name: string; args: Record<string, unknown>; status: string; result?: string; durationMs?: number; result_chars?: number; result_omitted?: boolean; args_chars?: number; args_omitted?: boolean }[];
+  tools: { toolCallId: string; name: string; args: Record<string, unknown>; status: string; result?: string; durationMs?: number; result_chars?: number; result_omitted?: boolean; args_chars?: number; args_omitted?: boolean; images?: ToolImage[] }[];
   streaming: boolean;
   // "edit + go from here" — set only for older user messages (the last
   // one is the current position; forking from it is a no-op)
@@ -87,6 +87,7 @@ export default function Message({
           name={m.tool_name ?? "tool"}
           text={m.result ?? ""}
           chars={m.result_chars ?? (m.result_omitted ? -1 : undefined)}
+          images={m.images}
           is_error={!!m.is_error}
           streaming={streaming}
           open={toolOpen(`r:${m.tool_call_id || m.id}`)}
@@ -173,6 +174,7 @@ function ToolLine({
     durationMs?: number;
     args_chars?: number;
     args_omitted?: boolean;
+    images?: ToolImage[];
   };
   streaming: boolean;
   open: boolean;
@@ -209,6 +211,7 @@ function ToolLine({
       {live?.status === "running" && live.result ? (
         <pre className="tool-partial">{live.result}</pre>
       ) : null}
+      {open && live?.images?.length ? <ToolImages imgs={live.images} /> : null}
     </div>
   );
 }
@@ -217,6 +220,7 @@ function ToolResult({
   name,
   text,
   chars,
+  images,
   is_error,
   streaming,
   open,
@@ -227,6 +231,7 @@ function ToolResult({
   // the size of a result this subscriber never received (undefined: the
   // body is here, or was empty; -1: omitted, size unknown)
   chars?: number;
+  images?: ToolImage[];
   is_error: boolean;
   streaming: boolean;
   open: boolean;
@@ -234,26 +239,106 @@ function ToolResult({
 }) {
   const absent = !text && chars !== undefined;
   const size = chars && chars > 0 ? chars : charCount(text);
+  const img = imgNote(images);
+  // the label is the text body's size and the picture meter — both known
+  // whether or not the bytes rode, so the row reads the same lean and
+  // verbose (only the panel changes). An image-only output has no text body
+  // to size: the meter is the whole story.
+  const body = absent ? `${size} chars (not streamed)` : `${charCount(text)} chars`;
+  const label = is_error
+    ? "error"
+    : [size === 0 ? "" : body, img].filter(Boolean).join(" · ") || "no output";
   return (
     <div className={`tool-result ${is_error ? "err" : ""}`}>
       <button className="mini-btn" onClick={() => onOpen(!open)}>
-        {open ? "▾" : "▸"} {name}:{" "}
-        {is_error
-          ? "error"
-          : absent
-            ? `${size} chars (not streamed)`
-            : `${charCount(text)} chars`}
+        {open ? "▾" : "▸"} {name}: {label}
       </button>
       {open && (
-        <pre className="tool-body">
-          {text}
-          {absent && `${size} chars — ${withheldNote(streaming)}`}
-        </pre>
+        <>
+          {images && images.length > 0 && <ToolImages imgs={images} />}
+          {/* an image-only output has no text body: the panel is the
+              pictures, not an empty box under them */}
+          {(text || absent) && (
+            <pre className="tool-body">
+              {text}
+              {absent && `${size} chars — ${withheldNote(streaming)}`}
+            </pre>
+          )}
+        </>
       )}
       {!open && !absent && text.length > 0 && (
         <div className="muted sm">… (tap to expand {charCount(text)} chars)</div>
       )}
     </div>
+  );
+}
+
+// the row's picture meter: how many images the output carries and what they
+// weigh. The sizes are known whether or not the bytes rode, so the line
+// reads the same lean and verbose — the panel is what changes.
+function imgNote(imgs?: ToolImage[]): string {
+  if (!imgs?.length) return "";
+  const bytes = imgs.reduce((n, im) => n + (im.bytes || 0), 0);
+  return `${imgs.length} img · ${fmtBytes(bytes)}`;
+}
+
+const imgSrc = (im: ToolImage) => `data:${im.mime};base64,${im.data ?? ""}`;
+
+// a part renders only with an image mime: pi always sets one, but a part
+// without a recognizable type gets the meter, not a broken thumbnail
+const renderable = (im: ToolImage) => im.mime.startsWith("image/");
+
+// what the agent looked at: the pictures a tool output carried. They render
+// only in an open panel — the bytes ride the wire only for a subscriber that
+// asked for tool bodies, and the expand is the re-attach that brings them
+// (a row still holding only its meters is the in-flight window before it
+// lands). A tap opens the picture full size: a phone cannot read a
+// screenshot at thumbnail size.
+function ToolImages({ imgs }: { imgs: ToolImage[] }) {
+  const [zoom, setZoom] = useState<ToolImage | null>(null);
+  useEffect(() => {
+    if (!zoom) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setZoom(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [zoom]);
+  return (
+    <>
+      <div className="tool-imgs">
+        {imgs.map((im, i) =>
+          im.data && renderable(im) ? (
+            <button
+              key={i}
+              className="btn tool-img"
+              title={`${im.mime} · ${fmtBytes(im.bytes)} — tap for full size`}
+              onClick={() => setZoom(im)}
+            >
+              <img src={imgSrc(im)} alt={`${im.mime} ${fmtBytes(im.bytes)}`} />
+            </button>
+          ) : (
+            <div key={i} className="tool-img wait">
+              {im.mime} · {fmtBytes(im.bytes)}
+              {im.data ? " — not an image" : " — loading…"}
+            </div>
+          ),
+        )}
+      </div>
+      {zoom && (
+        <>
+          <div className="ctx-overlay" onClick={() => setZoom(null)} />
+          <div
+            className="lightbox"
+            role="dialog"
+            aria-label={`${zoom.mime} ${fmtBytes(zoom.bytes)}`}
+            onClick={() => setZoom(null)}
+          >
+            <img src={imgSrc(zoom)} alt="" />
+          </div>
+        </>
+      )}
+    </>
   );
 }
 

@@ -87,6 +87,16 @@ export interface ToolCall {
   arguments_omitted?: boolean;
 }
 
+/** One picture a tool output carried — what the agent looked at when it
+ * read an image. `data` is the base64 body, and it rides only for a
+ * subscriber that asked for tool bodies: a collapsed panel gets the meter
+ * (mime + decoded size) and the expand is what buys the bytes. */
+export interface ToolImage {
+  mime: string;
+  bytes: number;
+  data?: string;
+}
+
 export interface Msg {
   id: string;
   parent_id: string | null;
@@ -106,6 +116,9 @@ export interface Msg {
   result?: string;
   result_chars?: number;
   result_omitted?: boolean;
+  // the pictures in that output (a row with no `data` is a withheld one:
+  // the meter rode, the bytes are one expand away)
+  images?: ToolImage[];
   // a compaction row: the branch's position marker, summary withheld
   // unless the subscriber asked (it has no checkbox — click only)
   summary?: string;

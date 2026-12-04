@@ -18,6 +18,8 @@ import os
 import stat
 from typing import Any
 
+from app.api.content import image_rows
+
 __all__ = [
     "read_entries",
     "active_branch",
@@ -135,6 +137,12 @@ def entry_to_message(entry: dict[str, Any]) -> dict[str, Any] | None:
         out["tool_name"] = str(msg.get("toolName") or "")
         out["is_error"] = bool(msg.get("isError", False))
         out["result"] = result_text
+        # what the agent looked at: a read of an image carries the bytes in
+        # its output, and the row says so (project_message decides whether
+        # this subscriber gets them or only their sizes)
+        images = image_rows(res_content)
+        if images:
+            out["images"] = images
     for extra in ("model", "usage", "api", "stopReason"):
         if extra in msg:
             out[extra] = msg[extra]

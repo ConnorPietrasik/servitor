@@ -10,6 +10,7 @@ import type {
   ModelSel,
   SessionRow,
   ToolCall,
+  ToolImage,
 } from "../types";
 import { modelKey } from "../types";
 import Message, { CompactionRow } from "../components/Message";
@@ -72,6 +73,9 @@ interface ToolLine {
   args_omitted?: boolean;
   result_chars?: number;
   result_omitted?: boolean;
+  // the pictures of the output: the meters alone while this subscriber is
+  // lean, the bytes too once it asked for tool bodies
+  images?: ToolImage[];
 }
 
 // fingerprint for snapshot/live dedup (events carry no entry ids):
@@ -700,6 +704,7 @@ export default function Chat() {
                   result: resultText(d.result),
                   result_chars: d.result_chars,
                   result_omitted: d.result_omitted,
+                  images: toolImages(d),
                   durationMs: d.durationMs,
                 }
               : t,
@@ -2209,6 +2214,39 @@ function resultText(r: any): string {
       .map((x: any) => x.text)
       .join("");
   return "";
+}
+
+// The decoded size of a base64 body, without decoding it — the client's
+// mirror of content.py's _b64_bytes (a lean record arrives pre-metered;
+// this only meters the raw parts a subscriber that asked for tool bodies
+// received). The vectors are pinned server-side in
+// test_image_meter_counts_padding_the_way_base64_decodes — a drift here
+// would weigh the same picture differently as bytes than as withheld.
+function b64Bytes(data: string): number {
+  const pad = data.split("=").length - 1; // _b64_bytes counts '=' the same way
+  return Math.max(0, Math.floor(data.length / 4) * 3 - pad);
+}
+
+// The pictures a tool output carried. A subscriber that asked for tool
+// bodies gets the body verbatim, so its image parts are pi's own shape;
+// one that did not gets the server's size-only manifest under `images`.
+// Preferring the parts means a panel shows the picture the moment it has it.
+function toolImages(d: any): ToolImage[] | undefined {
+  const content = d.result?.content;
+  const parts = Array.isArray(content)
+    ? content
+    : content && typeof content === "object"
+      ? [content]
+      : [];
+  const imgs = parts
+    .filter((p: any) => p?.type === "image" && typeof p.data === "string" && p.data)
+    .map((p: any) => ({
+      mime: p.mimeType || "application/octet-stream",
+      bytes: b64Bytes(p.data),
+      data: p.data as string,
+    }));
+  if (imgs.length) return imgs;
+  return Array.isArray(d.images) && d.images.length ? d.images : undefined;
 }
 
 function mapMessage(entry: { id: string; message: any }): Msg | null {

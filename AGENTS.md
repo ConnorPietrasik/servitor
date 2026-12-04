@@ -68,10 +68,11 @@ changes:
     anywhere: session file deltas and app-wide lifecycle events ride the
     existing SSE, listings are ETag'd, sha/MIME are per-version caches only,
     and a hidden tab closes its stream. It also pays for content only while
-    it shows it: thinking text, tool bodies, and the compaction summary
-    ride the stream only for a subscriber that named the category
-    (`?want=`) — a collapsed panel gets the size, the ring keeps the full
-    event, expanding is a resubscribe (README §14).
+    it shows it: thinking text, tool bodies (a read's pictures ride with
+    their body — mime and size when withheld, the bytes when asked), and the
+    compaction summary ride the stream only for a subscriber that named the
+    category (`?want=`) — a collapsed panel gets the size, the ring keeps the
+    full event, expanding is a resubscribe (README §14).
 10. **A strict session is a launch-line boundary.** Create-time opt-in, set
     in the registry row, carried by the launch line itself: `--tools
     read,grep,find,ls`, `--exclude-tools mcp__*`, `--system-prompt

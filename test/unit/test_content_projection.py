@@ -15,6 +15,7 @@ are wired against a fake lifecycle.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from types import SimpleNamespace
 
@@ -23,7 +24,14 @@ from fastapi.testclient import TestClient
 
 import app.api.app as app_mod
 from app.api.app import build_app
-from app.api.content import CATS, CONTENT, parse_want, project_message
+from app.api.content import (
+    CATS,
+    CONTENT,
+    image_meters,
+    image_rows,
+    parse_want,
+    project_message,
+)
 from app.api.sse import SseHub, stream_events
 from app.api.transcript import entry_to_message
 from app.lifecycle import Lifecycle
@@ -494,12 +502,12 @@ def test_hub_delivery_keeps_a_wanted_body_verbatim():
 
 
 def test_empty_text_output_drops_envelope_without_an_omission():
-    """A tool output whose UI-visible text is empty (media-only) withholds
-    nothing the snapshot can show: the snapshot leaves an empty `result`
-    unmarked, so the wire must drop the envelope (it may carry media the
-    text cannot see) WITHOUT claiming an omission — else the same output
-    would flip from 'not streamed' to 'empty' across a re-attach."""
-    parts = [{"type": "image", "data": "x" * 1000}]
+    """A tool output whose UI-visible text is empty withholds no TEXT body:
+    the snapshot leaves an empty `result` unmarked, so the wire must drop the
+    envelope WITHOUT claiming an omission — else the same output would flip
+    from 'not streamed' to 'empty' across a re-attach. Its media is a
+    different claim: the image meters ride (see the image tests below)."""
+    parts = [{"type": "text", "text": ""}]
     rec = {
         "type": "tool_execution_end", "toolCallId": "t1", "toolName": "imgtool",
         "result": {"content": parts, "details": {}}, "isError": False,
@@ -507,11 +515,11 @@ def test_empty_text_output_drops_envelope_without_an_omission():
     hub = SseHub("s1", projection=CONTENT)
     hub.publish("tool_execution_end", rec)
     lean = _collect(hub, frozenset())[0][1]
-    # the envelope (and its media bytes) is dropped...
+    # the envelope (and its details) is dropped...
     assert lean["result"] == {}
     # ...but no body is claimed: no size, no omission marker
     assert "result_chars" not in lean and "result_omitted" not in lean
-    assert "x" * 1000 not in json.dumps(lean)
+    assert "images" not in lean  # nothing to measure, so nothing to say
     # the snapshot says the same: empty result, no marker
     flat = entry_to_message(_entry({
         "role": "toolResult", "toolCallId": "t1", "toolName": "imgtool",
@@ -520,6 +528,7 @@ def test_empty_text_output_drops_envelope_without_an_omission():
     snap = project_message(flat, frozenset())
     assert snap["result"] == ""
     assert "result_chars" not in snap and "result_omitted" not in snap
+    assert "images" not in snap
     # a non-empty extraction still reports size + omission on the wire
     rec2 = {
         "type": "tool_execution_end", "toolCallId": "t2", "toolName": "imgtool",
@@ -531,6 +540,138 @@ def test_empty_text_output_drops_envelope_without_an_omission():
     wire = _collect(hub2, frozenset())[0][1]
     assert wire["result"] == {} and wire["result_chars"] == 37
     assert wire["result_omitted"] is True
+
+
+# ---- the pictures a tool output carries ------------------------------ #
+
+# pi's `read` of an image: a text note plus the base64 block, in that
+# order. A decodable string, like pi's Buffer.toString("base64") output:
+# the meter below is its true decoded size — a fixture that would not
+# decode would test the formula on input pi can never emit
+PIC = "/9j/4AAQSkZJRgABAQAAAQABAAD" + "A" * 1003 + "B="
+PIC_BYTES = len(base64.b64decode(PIC, validate=True))
+READ_IMAGE_PARTS = [
+    {"type": "text", "text": "Read image file [image/jpeg]"},
+    {"type": "image", "data": PIC, "mimeType": "image/jpeg"},
+]
+READ_IMAGE_END = {
+    "type": "tool_execution_end", "toolCallId": "t1", "toolName": "read",
+    "result": {"content": READ_IMAGE_PARTS, "details": {}},
+    "isError": False, "durationMs": 41,
+}
+
+
+def _read_image_entry() -> dict:
+    return _entry({
+        "role": "toolResult", "toolCallId": "t1", "toolName": "read",
+        "isError": False, "content": READ_IMAGE_PARTS,
+    })
+
+
+def test_lean_wire_withholds_image_bytes_but_keeps_the_meter():
+    """The bytes of an image a tool read are part of its body, so they ride
+    only for a subscriber that asked for tool bodies. A lean one gets mime +
+    decoded size — enough for the row to say what it is not showing."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("tool_execution_end", READ_IMAGE_END)
+    lean = _collect(hub, frozenset())[0][1]
+    assert lean["images"] == [{"mime": "image/jpeg", "bytes": PIC_BYTES}]
+    assert lean["images_omitted"] is True
+    # the text body is claimed separately: both sizes are on the row
+    assert lean["result"] == {} and lean["result_chars"] == 28
+    assert PIC not in json.dumps(lean)
+
+
+def test_want_tools_delivers_the_image_verbatim_and_the_ring_keeps_it():
+    """A kept body is atomic: the wanted frame is the published record,
+    byte for byte, and projecting for a lean subscriber left the ring whole
+    — so expanding (a resubscribe) is what buys the bytes."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("tool_execution_end", READ_IMAGE_END)
+    _collect(hub, frozenset())  # the lean projection is the cached one
+    full = _collect(hub, frozenset({"tools"}))[0][1]
+    assert full == READ_IMAGE_END
+    assert full["result"]["content"][1]["data"] == PIC
+
+
+def test_snapshot_carries_the_image_and_lean_reduces_it_to_the_meter():
+    """The reattach base says the same thing as the stream: the row built
+    from a toolResult entry holds the bytes for a subscriber that wants tool
+    bodies, and only mime + size for one that does not — with the same size
+    either source reports."""
+    flat = entry_to_message(_read_image_entry())
+    assert flat["images"] == [
+        {"mime": "image/jpeg", "bytes": PIC_BYTES, "data": PIC}
+    ]
+    lean = project_message(flat, frozenset())
+    assert lean["images"] == [{"mime": "image/jpeg", "bytes": PIC_BYTES}]
+    assert lean["images_omitted"] is True
+    assert PIC not in json.dumps(lean, default=str)
+    assert project_message(flat, frozenset(CATS)) == flat
+
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("tool_execution_end", READ_IMAGE_END)
+    wire = _collect(hub, frozenset())[0][1]
+    assert wire["images"] == lean["images"]  # one size, both sources
+
+
+def test_image_meters_survive_a_textless_output_and_a_bare_block():
+    """A media-only output has no text body to size, yet its picture is
+    still content: the meter rides and the envelope's bytes do not. A bare
+    image block (pi's programmatic read output) counts too."""
+    media = {
+        "type": "tool_execution_end", "toolCallId": "t1", "toolName": "shot",
+        "result": {"content": [
+            {"type": "image", "data": "AAAA" * 6, "mimeType": "image/png"},
+        ]},
+        "isError": False,
+    }
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("tool_execution_end", media)
+    lean = _collect(hub, frozenset())[0][1]
+    assert lean["images"] == [{"mime": "image/png", "bytes": 18}]
+    assert lean["images_omitted"] is True
+    assert "result_chars" not in lean and "result_omitted" not in lean
+    bare = {"content": {"type": "image", "data": "AAAA", "mimeType": "image/png"}}
+    assert image_meters(bare) == [{"mime": "image/png", "bytes": 3}]
+    # an image with no bytes is no image to render and nothing to measure
+    assert image_meters({"content": [{"type": "image", "data": ""}]}) == []
+    assert image_rows({"content": [{"type": "image", "mimeType": "image/png"}]}) == []
+
+
+def test_image_meter_counts_padding_the_way_base64_decodes():
+    """The meter is the true decoded size, counted without decoding. The
+    vectors are the canonical table the client's b64Bytes (Chat.tsx)
+    mirrors: a drift in either formula would weigh the same picture
+    differently as bytes than as a withheld size."""
+    for data, size in (
+        ("QUJD", 3),        # no pad
+        ("QUJDRAAA", 6),    # no pad
+        ("QUJDRAA=", 5),    # one pad
+        ("QUJDRA==", 4),    # two pads
+    ):
+        # the vectors are real base64: the meter is pinned to what
+        # actually decodes, not to the formula's own arithmetic
+        assert len(base64.b64decode(data, validate=True)) == size
+        assert image_meters({"content": [
+            {"type": "image", "data": data, "mimeType": "image/png"}
+        ]}) == [{"mime": "image/png", "bytes": size}]
+
+
+def test_media_in_a_frame_whose_whole_payload_is_a_body_is_still_dropped():
+    """A `tool_execution_update` partial is droppable whole: a lean
+    subscriber loses the frame entirely, images and all — the meter is the
+    end event's job (the cursor still advanced, as the hub tests cover)."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish(
+        "tool_execution_update",
+        {"type": "tool_execution_update", "toolCallId": "t1",
+         "partialResult": {"content": [
+             {"type": "image", "data": PIC, "mimeType": "image/jpeg"}]}},
+    )
+    assert _collect(hub, frozenset()) == []
+    frames = _collect(hub, frozenset({"tools"}))
+    assert frames[0][1]["partialResult"]["content"][0]["data"] == PIC
 
 
 def test_result_text_extraction_matches_the_snapshot_on_odd_parts():

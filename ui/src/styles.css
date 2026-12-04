@@ -518,6 +518,60 @@ a {
   border-color: var(--err);
 }
 
+/* what the agent looked at: the pictures a tool output carries (pi's `read`
+   of an image returns the bytes). They render only in an open panel — the
+   bytes ride the wire only for a subscriber that asked for tool bodies — and
+   a tap opens the picture full size, because a phone cannot read a
+   screenshot at thumbnail size. */
+.tool-imgs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.tool-img {
+  padding: 0;
+  min-height: 0;
+  line-height: 0;
+  overflow: hidden;
+  background: #000;
+}
+
+.tool-img img {
+  display: block;
+  max-width: min(100%, 360px);
+  max-height: 240px;
+  object-fit: contain;
+}
+
+/* the meter without the bytes: the panel opened, the re-attach carrying the
+   picture is in flight */
+.tool-img.wait {
+  line-height: 1.4;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 10px;
+}
+
+/* above the context menu (41), below the confirm sheet (50) */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  display: flex;
+  padding: 8px;
+  background: rgba(4, 6, 10, 0.86);
+  cursor: zoom-out;
+}
+
+.lightbox img {
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
 /* ---- composer ---- */
 .composer {
   border-top: 1px solid var(--line);

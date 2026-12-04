@@ -126,11 +126,13 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
     session's stream carries file deltas, the app-wide stream carries
     lifecycle/run state, listings are ETag'd, per-version sha/MIME are
     computed once, and a hidden tab closes its stream. It pays for content
-    only while it shows it: thinking text, tool bodies, and the compaction
-    summary ride the stream and snapshot only for a subscriber that named
-    the category (`?want=`); a collapsed panel gets the body's size. The
-    ring keeps full events, so expanding is a resubscribe, not a rerun.
-    Byte meters exist to be read, never to limit.
+    only while it shows it: thinking text, tool bodies (a tool's pictures
+    ride with its body — mime and size when withheld, the bytes when asked,
+    so what the agent looked at costs nothing until a panel opens), and the
+    compaction summary ride the stream and snapshot only for a subscriber
+    that named the category (`?want=`); a collapsed panel gets the body's
+    size. The ring keeps full events, so expanding is a resubscribe, not a
+    rerun. Byte meters exist to be read, never to limit.
 15. **A strict session is a launch-line boundary, set at creation.** The
     per-session strict opt-in pins the launch line: `--tools` restricted to
     the read-only builtins (`read,grep,find,ls`), `--exclude-tools mcp__*`,

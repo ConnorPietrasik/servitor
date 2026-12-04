@@ -19,13 +19,27 @@ contents are never re-classified (a nested key that shares another
 category's body name is still this body's data, and the snapshot withholds
 the same field whole, so stream and snapshot agree); unwanted and
 non-empty, the whole value is reduced to its size.
+
+A tool output can carry pictures (pi's ``read`` of an image returns a
+base64 block): they are part of that body, so they ride with it and are
+withheld with it. What survives the withholding is a meter per image —
+mime and decoded size — the same kind of claim ``*_chars`` is, so a
+collapsed panel says what it is not showing and the expand is what buys
+the bytes.
 """
 from __future__ import annotations
 
 import json
 from typing import Any
 
-__all__ = ["CATS", "parse_want", "CONTENT", "project_message"]
+__all__ = [
+    "CATS",
+    "parse_want",
+    "CONTENT",
+    "project_message",
+    "image_meters",
+    "image_rows",
+]
 
 # the content classes the API negotiates; a dropped body leaves an
 # ``x_chars`` (its length) and an ``x_omitted`` marker behind
@@ -93,11 +107,11 @@ def _len(value: Any) -> int:
 # parts list): the UI renders the extracted text, and the snapshot sizes
 # exactly that text (entry_to_message's `result`) — the stream must size
 # the same bytes, or the same output shows two different numbers across a
-# re-attach. Envelope overhead is transport, not output. An extraction
-# that comes out empty withholds nothing the snapshot can show (the
-# snapshot leaves an empty result unmarked), so the wire drops the
-# envelope — it may carry media the text cannot see — without claiming a
-# body.
+# re-attach. Envelope overhead is transport, not output. An extraction that
+# comes out empty withholds no text body (the snapshot leaves an empty
+# result unmarked), so no ``*_chars`` is claimed for it — and the wire drops
+# the envelope. But an image-only output still leaves its image meters
+# behind: media the text cannot see is content all the same.
 _RESULT_KEYS = ("result", "partialResult", "content")
 
 
@@ -118,6 +132,69 @@ def _result_text(value: Any) -> str | None:
             and isinstance(p.get("text"), str)
         )
     return None
+
+
+# --- tool images ------------------------------------------------------- #
+# pi's image tool output is {type: "image", data: <base64>, mimeType}; the
+# flat snapshot row is {mime, bytes, data?}. Both are a tool body's content,
+# so both are negotiated with it.
+
+
+def _b64_bytes(data: str) -> int:
+    """The decoded size of a base64 string, without decoding it: '=' is
+    padding and padding is the only correction a valid string needs. A meter
+    for a human to read, never a bound."""
+    return max(0, (len(data) // 4) * 3 - data.count("="))
+
+
+def _images(value: Any) -> list[tuple[str, str]]:
+    """``(mime, base64)`` for every image inside a tool-output value — an
+    envelope, a bare parts list, or a bare image block. A part with no bytes
+    is no image to render and nothing to measure."""
+    nodes = value.get("content") if isinstance(value, dict) else value
+    if isinstance(nodes, dict):
+        nodes = [nodes]
+    if not isinstance(nodes, list):
+        return []
+    out: list[tuple[str, str]] = []
+    for p in nodes:
+        if (
+            isinstance(p, dict)
+            and p.get("type") == "image"
+            and isinstance(p.get("data"), str)
+            and p["data"]
+        ):
+            mime = str(p.get("mimeType") or "application/octet-stream")
+            out.append((mime, p["data"]))
+    return out
+
+
+def image_meters(value: Any) -> list[dict[str, Any]]:
+    """What a withheld image leaves on the wire: mime and decoded size,
+    never the bytes."""
+    return [{"mime": m, "bytes": _b64_bytes(d)} for m, d in _images(value)]
+
+
+def image_rows(value: Any) -> list[dict[str, Any]]:
+    """An image the subscriber asked for: the meter plus its bytes. The UI
+    renders those as a data URI — seeing what the agent read never costs a
+    second request."""
+    return [
+        {"mime": m, "bytes": _b64_bytes(d), "data": d} for m, d in _images(value)
+    ]
+
+
+def _flat_meters(rows: Any) -> list[dict[str, Any]]:
+    """The meters of already-flat image rows (what entry_to_message built):
+    bytes out, the size it recorded stays."""
+    return [
+        {
+            "mime": str(r.get("mime") or "application/octet-stream"),
+            "bytes": int(r.get("bytes") or 0),
+        }
+        for r in rows
+        if isinstance(r, dict)
+    ]
 
 
 def _size(key: str, value: Any) -> int:
@@ -188,6 +265,11 @@ def _walk(node: Any, keep: frozenset[str], drop: bool) -> tuple[Any, set[str]]:
                         out_d[key] = ""  # opaque, never rendered — no size to report
                         continue
                     out_d[key] = "" if isinstance(value, str) else {}
+                    if cat == "tools":
+                        imgs = image_meters(value)
+                        if imgs:
+                            out_d["images"] = imgs
+                            out_d["images_omitted"] = True
                     if key in _RESULT_KEYS and not _result_text(value):
                         continue  # no extractable text: not an omission (see _RESULT_KEYS)
                     out_d[f"{key}_chars"] = _size(key, value)
@@ -266,6 +348,11 @@ def project_message(msg: dict[str, Any], want: frozenset[str]) -> dict[str, Any]
         # reattach base still pays for every tool output in the branch
         if out.get("role") == "tool_result" and out.get("text"):
             out["text"] = ""
+        # the pictures of a tool output ride with it: a lean row keeps the
+        # meters, never the base64
+        if out.get("images"):
+            out["images"] = _flat_meters(out["images"])
+            out["images_omitted"] = True
         calls = out.get("tool_calls")
         if isinstance(calls, list):
             kept = []
