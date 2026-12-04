@@ -125,8 +125,11 @@ def entry_to_message(entry: dict[str, Any]) -> dict[str, Any] | None:
             result_text = res_content
         elif isinstance(res_content, list):
             result_text = "".join(
-                p.get("text", "") for p in res_content
-                if isinstance(p, dict) and p.get("type") == "text"
+                p.get("text", "")
+                for p in res_content
+                if isinstance(p, dict)
+                and p.get("type") == "text"
+                and isinstance(p.get("text"), str)
             )
         out["tool_call_id"] = str(msg.get("toolCallId") or "")
         out["tool_name"] = str(msg.get("toolName") or "")

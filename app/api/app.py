@@ -17,7 +17,9 @@ Routes:
     POST   /api/v1/sessions/{id}/follow-up
     POST   /api/v1/sessions/{id}/abort
     GET    /api/v1/sessions/{id}/probe
-    GET    /api/v1/sessions/{id}/messages
+    GET    /api/v1/sessions/{id}/messages  (?want=... the same content
+                                             projection as the stream —
+                                             lean by default)
     POST   /api/v1/sessions/{id}/fork
     GET    /api/v1/models                          (catalog of the ACTIVE config version; ETag/304)
     GET    /api/v1/sessions/{id}/models            (catalog of THIS session's own config version; ETag/304)
@@ -34,7 +36,10 @@ Routes:
     POST   /api/v1/sessions/{id}/browser/watch      (this viewer wants frames: on/off)
     GET    /api/v1/sessions/{id}/browser/frame/{seq} (one in-RAM frame; 404 once rolled)
     WS     /api/v1/sessions/{id}/browser/ws         (human viewer: RFB bytes to the slot's x11vnc)
-    GET    /api/v1/sessions/{id}/events            (SSE; Last-Event-ID resume)
+    GET    /api/v1/sessions/{id}/events            (SSE; Last-Event-ID resume;
+                                                     ?want=... per-subscriber
+                                                     content projection —
+                                                     lean by default)
     GET    /api/v1/events                          (app-wide SSE: session list, no poll;
                                                      ?kinds=a,b is a per-subscription
                                                      view of it — only those kinds
@@ -125,6 +130,7 @@ from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.api.content import parse_want
 from app.api.sse import HEARTBEAT, stream_events
 from app.delivery.archive import ArchiveError, stream_zip
 from app.delivery.store import (
@@ -702,12 +708,21 @@ def build_app(app_state, cfg) -> FastAPI:
     # ------------------------------------------------------------------ #
 
     @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/messages")
-    async def messages(sid: str):
-        """Authoritative active-branch messages: the UI's reattach base.
+    async def messages(sid: str, want: str | None = Query(default=None)):
+        """Authoritative active-branch rows (messages plus the compaction
+        markers between them): the UI's reattach base.
         The SSE stream is the LIVE TAIL only — on load the client fetches
-        here and then follows events from the leaf; it never replays."""
+        here and then follows events from the leaf; it never replays.
+
+        ``?want=`` projects the same bodies the stream projects (an unknown
+        category is a 400, not a silent omission)."""
+        _get_row(app_state, sid)  # 404 before 400: the same order as /events
         try:
-            return await app_state.lc.fetch_messages(sid)
+            cats = parse_want(want)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        try:
+            return await app_state.lc.fetch_messages(sid, cats)
         except KeyError:
             raise HTTPException(status_code=404, detail="no such session")
 
@@ -1021,11 +1036,16 @@ def build_app(app_state, cfg) -> FastAPI:
     def _stream(
         hub, request: Request, after: int | None, head: bool = False,
         kinds: frozenset[str] | None = None,
+        want: frozenset[str] = frozenset(),
     ) -> StreamingResponse:
         """One SSE subscription: replay from the ring, then the live tail.
         Shared by the per-session stream and the app-wide one: the resume
         contract (Last-Event-ID / ?after=, gap on eviction, 503 while the
         stop path drains) must be identical on both.
+
+        ``want`` is this subscriber's content projection (see
+        ``app.api.content``); the app-wide hub carries no projection, so
+        there ``want`` never changes the bytes.
         """
         if hub is None:
             # no hub: the row is released or stuck mid-release (quarantine)
@@ -1043,7 +1063,7 @@ def build_app(app_state, cfg) -> FastAPI:
                 yield ":servitor\n\n"
                 async for name, data, eid in stream_events(
                     hub, sub, start, replay, gap,
-                    request.is_disconnected, cfg.heartbeat_secs, kinds,
+                    request.is_disconnected, cfg.heartbeat_secs, kinds, want,
                 ):
                     if name == HEARTBEAT:
                         yield ":hb\n\n"
@@ -1065,13 +1085,22 @@ def build_app(app_state, cfg) -> FastAPI:
         sid: str,
         request: Request,
         after: int | None = Query(default=None, ge=0),
+        want: str | None = Query(default=None),
     ):
+        """The session's live tail. Default lean: thinking, tool, and
+        compaction-summary bodies arrive only for a subscriber that asked
+        (``?want=thinking,tools,compaction``); expanding a panel
+        re-subscribes and the ring replays the bodies."""
         _get_row(app_state, sid)
         if app_state.lc.shutting_down:
             # the stop path is draining: gate BEFORE hub() — hub() is lazy,
             # and a hub minted here would never be closed by the stop path
             raise HTTPException(status_code=503, detail="shutting down")
-        return _stream(app_state.lc.hub(sid), request, after)
+        try:
+            cats = parse_want(want)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return _stream(app_state.lc.hub(sid), request, after, want=cats)
 
     @app.get(f"/api/{API_VERSION}/events")
     async def global_events(

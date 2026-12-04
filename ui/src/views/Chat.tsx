@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import * as api from "../api";
 import type {
@@ -12,27 +12,51 @@ import type {
   ToolCall,
 } from "../types";
 import { modelKey } from "../types";
-import Message from "../components/Message";
+import Message, { CompactionRow } from "../components/Message";
 import Files, { type FileEvent } from "../components/Files";
 import { BrowserPanel } from "../components/Browser";
 import { FrameThumb, useFrames } from "../components/Frames";
 import Dialogs from "../components/Dialogs";
 import ModelPicker from "../components/ModelPicker";
-import { fmtBytes } from "../format";
+import { charCount, fmtBytes } from "../format";
 
-// ---- client settings (persisted locally; rendering-only) -------------
+// ---- client settings (persisted locally) -------------
 interface Settings {
-  show_thinking: boolean;
+  // "expanded by default": a checked box puts that content on the wire
+  // from the first byte (every panel of the kind starts open); unchecked
+  // keeps it off until a panel is opened, showing the size instead.
+  expand_thinking: boolean;
+  expand_tools: boolean;
   coalesce: number; // ms between render flushes (slow phones)
 }
+const SETTINGS_DEFAULT: Settings = {
+  expand_thinking: false,
+  expand_tools: false,
+  coalesce: 150,
+};
 function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem("servitor.settings");
-    if (raw) return { show_thinking: true, coalesce: 150, ...JSON.parse(raw) };
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<Settings> & {
+        show_thinking?: boolean;
+      };
+      // `show_thinking` (chip visibility, a render toggle from before the
+      // projection) has no counterpart — the chip always shows with its
+      // size; the boxes now decide what rides the wire. The old key is
+      // dropped, not mapped, so an explicit old-off cannot silently
+      // switch the new default on
+      return {
+        ...SETTINGS_DEFAULT,
+        coalesce: p.coalesce ?? SETTINGS_DEFAULT.coalesce,
+        expand_thinking: p.expand_thinking ?? false,
+        expand_tools: p.expand_tools ?? false,
+      };
+    }
   } catch {
     /* first run */
   }
-  return { show_thinking: true, coalesce: 150 };
+  return SETTINGS_DEFAULT;
 }
 
 interface ToolLine {
@@ -42,13 +66,30 @@ interface ToolLine {
   status: "running" | "done" | "error";
   result?: string;
   durationMs?: number;
+  // the live row's projected fields: a tool that ran while its panel was
+  // collapsed reports a size where its args and output were
+  args_chars?: number;
+  args_omitted?: boolean;
+  result_chars?: number;
+  result_omitted?: boolean;
 }
 
 // fingerprint for snapshot/live dedup (events carry no entry ids):
-// role + text + thinking. A completed message already in the fetched
-// snapshot is never appended twice.
-function fp(m: { role: string; text: string; thinking: string }): string {
-  return `${m.role}|${m.text}|${m.thinking}`;
+// role + text + the thinking body. A completed message already in the
+// fetched snapshot is never appended twice. Lean rows withhold the
+// thinking TEXT (it arrives as ""), so the body's SIZE joins the
+// fingerprint too — without it, two identical answers in a lean view
+// collide and the second is deduped away. Both projections report the
+// same size, so a message fingerprints identically lean and verbose.
+function fp(m: {
+  role: string;
+  text: string;
+  thinking: string;
+  thinking_chars?: number;
+}): string {
+  return `${m.role}|${m.text}|${m.thinking}|${
+    charCount(m.thinking) || m.thinking_chars || 0
+  }`;
 }
 
 // ---- per-session scroll position (restored after a re-attach) ---------
@@ -102,11 +143,15 @@ function loadScrollPos(sid: string): ScrollPos {
 }
 
 // the anchor's fingerprint: a short hash of role + tool name + a bounded
-// slice of the text/thinking, plus their full lengths. Raw text cannot sit
-// in the persisted pin (a tool_result's text is the FULL result — the
-// quota is shared), and the lengths keep a still-streaming anchor from
-// matching its completed form. Collision-resistant, not unique: the index
-// disambiguates twins.
+// slice of the text, plus the text's length and the thinking body's size
+// (never its text — the anchor must not move when a projection change
+// fills the bodies in). A tool_result anchor keys on the result's size
+// instead of its text: a lean snapshot withholds the output (the flat row
+// duplicates it into `text` and `result`), so only the size is present in
+// every projection. Raw text cannot sit in the persisted pin (the quota is
+// shared), and the lengths keep a still-streaming anchor from matching its
+// completed form. Collision-resistant, not unique: the index disambiguates
+// twins.
 function fnv1a(s: string): number {
   let h = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) {
@@ -118,9 +163,41 @@ function fnv1a(s: string): number {
 
 function anchorFp(m: Msg): string {
   const t = m.text;
-  const th = m.thinking;
-  const h = fnv1a(`${m.role}|${m.tool_name ?? ""}|${t.slice(0, 512)}|${th.slice(0, 512)}`);
-  return `${h}.${t.length}.${th.length}`;
+  const th = charCount(m.thinking) || m.thinking_chars || 0;
+  const size =
+    m.role === "tool_result"
+      ? charCount(m.result ?? "") || m.result_chars || 0
+      : undefined;
+  const body = size !== undefined ? `r${size}` : t.slice(0, 512);
+  const len = size ?? charCount(t);
+  const h = fnv1a(`${m.role}|${m.tool_name ?? ""}|${body}|${th}`);
+  return `${h}.${len}.${th}`;
+}
+
+// The key a panel's open state is remembered under. Not the message's id:
+// a re-attach hands a live message the transcript's own id, and a panel the
+// human opened must survive that. The content (assistant text is never
+// projected) says WHICH message; the per-role ordinal says WHICH twin — a
+// repeated exchange produces identical content, and a shared key would open
+// and close both panels at once. The ordinal is stable for a message's
+// life: entries are only appended after it, and a re-attach's interleaved
+// tool rows are a different role (a list index would not survive that — the
+// live list has no tool rows). A fork clears the state with the branch;
+// a compaction renumbers the survivors and orphans an open panel's state,
+// which the next fork or session change sweeps. The tail is keyed as the
+// tail: its text is still growing.
+function roleOrdinals(msgs: Msg[]): number[] {
+  const seen: Record<string, number> = {};
+  return msgs.map((m) => {
+    const o = seen[m.role] ?? 0;
+    seen[m.role] = o + 1;
+    return o;
+  });
+}
+function panelKey(m: Msg, ordinal: number, tail: boolean): string {
+  if (tail) return "__tail__";
+  const ids = m.tool_calls.map((t) => t.id).join(",");
+  return `${ordinal}.${m.role}.${m.text.length}.${fnv1a(`${m.text}|${ids}`)}`;
 }
 
 // how close to the latest still counts as "at the latest" (px)
@@ -213,6 +290,47 @@ export default function Chat() {
   msgsRef.current = msgs;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  // Per-panel overrides of the checkbox default: absent = the default,
+  // present = the human tapped this panel.
+  const [openThinking, setOpenThinking] = useState<Map<string, boolean>>(
+    () => new Map(),
+  );
+  const [openTool, setOpenTool] = useState<Map<string, boolean>>(
+    () => new Map(),
+  );
+  const [openCompaction, setOpenCompaction] = useState<Map<string, boolean>>(
+    () => new Map(),
+  );
+  // The categories to ask the server for: the checkbox (every panel of the
+  // kind is open, including ones not written yet) or any panel opened by
+  // hand. The compaction summary has no checkbox — its row is hidden by
+  // default and only an open panel puts it on the wire. Collapsing one
+  // panel while the default is on does NOT go lean — a message not yet
+  // arrived would open onto nothing.
+  const want = useMemo<api.Want[]>(() => {
+    const w: api.Want[] = [];
+    if (settings.expand_thinking || [...openThinking.values()].some(Boolean))
+      w.push("thinking");
+    if (settings.expand_tools || [...openTool.values()].some(Boolean))
+      w.push("tools");
+    if ([...openCompaction.values()].some(Boolean)) w.push("compaction");
+    return w;
+  }, [settings, openThinking, openTool, openCompaction]);
+  const wantRef = useRef(want);
+  wantRef.current = want;
+  // The stream's own position: a projection change re-opens the stream
+  // from here, not the snapshot cursor (that one is only right for the
+  // first connect; replaying from it would re-apply delivered events and
+  // duplicate tool rows).
+  const cursorRef = useRef(0);
+  // The projection the OPEN stream was minted with; null = no stream for
+  // this sid (a sid change clears it — the attach that follows opens the
+  // stream with the then-current want). The wire-follows-screen effect
+  // compares against THIS, never a previous want value: a delta read
+  // across a sid change would act on the previous session's state (a
+  // spurious grow-attach, then a spurious retune orphaning the new
+  // session's first snapshot)
+  const streamWantRef = useRef<api.Want[] | null>(null);
   const queue = useRef<{ name: string; data: unknown }[]>([]);
   const flushTimer = useRef<number | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
@@ -407,13 +525,54 @@ export default function Chat() {
         const usage = d.usage;
         setMsgs((cur) => {
           if (!cur.length) return cur;
-          const i = cur.length - 1;
-          const last = { ...cur[i] };
-          if (last.role !== "assistant") return cur;
+          // the slot the update belongs to: the in-flight assistant
+          // message. A mid-run attach (gap, visibility, a projection
+          // change) re-fetches a snapshot that cannot carry it — pi
+          // persists the message only on completion — and its
+          // message_start is before the stream cursor, so the first update
+          // finds no slot. Mint one rather than appending to the PREVIOUS
+          // message; message_end replaces the slot with the complete form,
+          // so the missed prefix heals itself
+          const tail = cur[cur.length - 1];
+          const hasSlot =
+            tail.role === "assistant" && tail.id.startsWith("live-a-");
+          const next = hasSlot
+            ? [...cur]
+            : [
+                ...cur,
+                {
+                  id: `live-a-${nextSeq()}`,
+                  parent_id: null,
+                  timestamp: null,
+                  role: "assistant" as const,
+                  text: "",
+                  thinking: "",
+                  thinking_signature: "",
+                  tool_calls: [],
+                },
+              ];
+          const i = next.length - 1;
+          const last = { ...next[i] };
           const t = ev.type;
           if (t === "text_delta") last.text += ev.delta ?? "";
-          else if (t === "thinking_delta") last.thinking += ev.delta ?? "";
-          else if (t === "toolcall_start")
+          else if (t === "thinking_start") {
+            // reasoning is starting, with no body in the frame; the size
+            // arrives with thinking_end
+            if (!wantRef.current.includes("thinking"))
+              last.thinking_omitted = true;
+          } else if (t === "thinking_delta") last.thinking += ev.delta ?? "";
+          else if (t === "thinking_end") {
+            // authoritative content when it streamed; a size when the
+            // projection dropped it. An empty body never wipes what is here.
+            const body = ev.content ?? "";
+            if (body) {
+              last.thinking = body;
+              last.thinking_omitted = false;
+            } else if (ev.content_omitted || ev.content_chars) {
+              last.thinking_omitted = true;
+            }
+            if (ev.content_chars) last.thinking_chars = ev.content_chars;
+          } else if (t === "toolcall_start")
             last.tool_calls = [
               ...last.tool_calls,
               { id: ev.id ?? "", name: ev.toolName ?? "", arguments: {} },
@@ -429,15 +588,21 @@ export default function Chat() {
           } else if (t === "toolcall_end" && last.tool_calls.length) {
             const tc = [...last.tool_calls];
             const j = tc.length - 1;
+            const full = ev.toolCall ?? {};
             tc[j] = {
-              id: ev.toolCall?.id ?? tc[j].id,
-              name: ev.toolCall?.name ?? tc[j].name,
-              arguments: ev.toolCall?.arguments ?? tc[j].arguments,
+              id: full.id ?? tc[j].id,
+              name: full.name ?? tc[j].name,
+              // a projected toolCall carries {} plus its size: never let it
+              // overwrite the args accumulated from deltas
+              arguments: Object.keys(full.arguments ?? {}).length
+                ? full.arguments
+                : tc[j].arguments,
+              arguments_chars: full.arguments_chars,
+              arguments_omitted: full.arguments_omitted,
             };
             last.tool_calls = tc;
           }
           if (usage) last.usage = usage;
-          const next = [...cur];
           next[i] = last;
           return next;
         });
@@ -450,15 +615,57 @@ export default function Chat() {
             const nm = mapMessage({ id: `live-end-${nextSeq()}`, message: m });
             if (!nm) return cur;
             // replace the trailing partial assistant slot (if any), else
-            // append; dedup against the snapshot
+            // append; dedup against the snapshot — a hit means the
+            // complete form is already in the list (a redelivery racing
+            // the snapshot's own copy), so the trailing partial goes
+            // with it: returning cur would leave the slot as a duplicate
             let arr = [...cur];
             if (arr.length && arr[arr.length - 1].role === "assistant" && arr[arr.length - 1].id.startsWith("live-a-")) {
               arr = arr.slice(0, -1);
             }
-            if (arr.some((x) => fp(x) === fp(nm))) return cur;
+            if (arr.some((x) => fp(x) === fp(nm))) return arr;
             return [...arr, nm];
           });
         }
+        break;
+      }
+      case "compaction_end": {
+        const r = d.result;
+        if (!r) break; // aborted/failed: no entry was written, no row
+        setMsgs((cur) => {
+          const nm: Msg = {
+            id: `live-c-${nextSeq()}`,
+            parent_id: null,
+            timestamp: null,
+            role: "compaction",
+            text: "",
+            thinking: "",
+            thinking_signature: "",
+            tool_calls: [],
+            summary: typeof r.summary === "string" ? r.summary : "",
+            summary_chars:
+              typeof r.summary_chars === "number" ? r.summary_chars : undefined,
+            summary_omitted: r.summary_omitted === true ? true : undefined,
+            tokens_before:
+              typeof r.tokensBefore === "number" ? r.tokensBefore : undefined,
+          };
+          // a redelivery racing the snapshot's own row: the event carries
+          // no entry id, so identity is the body itself — its text when
+          // this subscriber received it, its size when it was withheld
+          // (two withheld same-sized summaries would dedup against each
+          // other until the next attach re-fetches both)
+          if (
+            cur.some(
+              (x) =>
+                x.role === "compaction" &&
+                (nm.summary
+                  ? x.summary === nm.summary
+                  : x.summary_chars === nm.summary_chars),
+            )
+          )
+            return cur;
+          return [...cur, nm];
+        });
         break;
       }
       case "tool_execution_start":
@@ -468,6 +675,8 @@ export default function Chat() {
             toolCallId: d.toolCallId,
             name: d.toolName,
             args: d.args ?? {},
+            args_chars: d.args_chars,
+            args_omitted: d.args_omitted,
             status: "running",
           },
         ]);
@@ -489,6 +698,8 @@ export default function Chat() {
                   ...t,
                   status: d.isError ? "error" : "done",
                   result: resultText(d.result),
+                  result_chars: d.result_chars,
+                  result_omitted: d.result_omitted,
                   durationMs: d.durationMs,
                 }
               : t,
@@ -606,26 +817,118 @@ export default function Chat() {
     }, Math.max(0, settingsRef.current.coalesce));
   }, [applyEvent]);
 
+  // ---- the live stream ----------------------------------------------
+  // The projection comes from wantRef, never a captured `want`: a changed
+  // projection opens a NEW stream (the browser reconnects to the url it
+  // was given, projection included), it does not rebind this one.
+  const attachRef = useRef<((keepScroll?: boolean) => Promise<void>) | null>(
+    null,
+  );
+  const openStream = useCallback(
+    (s: string, after: number) => {
+      unsubRef.current?.();
+      cursorRef.current = after;
+      const w = wantRef.current;
+      streamWantRef.current = w;
+      unsubRef.current = api.subscribeEvents(
+        s,
+        after,
+        w,
+        (name, data, id) => {
+          if (id) cursorRef.current = id;
+          queue.current.push({ name, data });
+          scheduleFlush();
+        },
+        () => {
+          // the ring evicted past our position: re-fetch + re-attach
+          // (never partial data) — and revalidate the file listing: its
+          // deltas were in the evicted window and will not be re-published.
+          // A restart may show itself here (a hub that never issued our
+          // cursor) or as a gapless reconnect (a fresh hub passes the stale
+          // cursor before we are back): the frames ask re-tells on both
+          // edges
+          flushPersist();
+          void attachRef.current?.();
+          setFileEv((c) => ({ seq: (c?.seq ?? 0) + 1, delta: null }));
+          setStreamGen((c) => c + 1);
+        },
+        () => {
+          // the stream dropped and came back (a hidden tab instead closes
+          // its stream and re-attaches, so this is a visible tab only): a
+          // restart can hide behind the drop and resume with no gap, and
+          // the resume is continuous over the hole — only this edge knows
+          // the server's memory of the frames ask may be gone: re-tell on
+          // it
+          setStreamGen((c) => c + 1);
+        },
+      );
+    },
+    [scheduleFlush, flushPersist],
+  );
+
   // ---- attach: fetch (authoritative base) then follow the live tail ----
   // generation of the latest attach call: a re-attach (gap, visibility,
   // fork, sid change) supersedes an older one still in flight — a stale
   // fetch must not re-apply its snapshot or open a second stream for the
   // same session (events would apply twice, and tool starts have no dedup)
   const attachGen = useRef(0);
-  const attach = useCallback(async () => {
+  // `keepScroll` marks the projection change: the same transcript is
+  // arriving with more of its bodies, so the viewport stays put —
+  // restoring the saved position would move the human away from the panel
+  // they just opened. Every other attach is a new view and earns the
+  // restore.
+  const attach = useCallback(
+    async (keepScroll = false, carryInFlight = true) => {
     if (!idRef.current) return;
     const s = idRef.current;
     const gen = ++attachGen.current;
     unsubRef.current?.();
-    // a re-attach (gap re-sync, fork) replaces the transcript wholesale:
-    // drop the old stream's queued events, else a pending flush applies
-    // them on top of the fresh snapshot
-    queue.current = [];
     try {
-      const m = await api.getMessages(s);
+      const fetchedWant = wantRef.current;
+      const m = await api.getMessages(s, fetchedWant);
       if (gen !== attachGen.current) return; // superseded by a newer attach
       if (idRef.current !== s) return; // navigated away
-      setMsgs(m.messages);
+      // a projection grew while the fetch was in flight: the snapshot
+      // came back leaner than the screen now asks for — refetch before
+      // anything lands (opening the stream now would strand the
+      // newly-wanted bodies in a snapshot that withheld them). The carry
+      // flag rides the recursion: a fork's fetch must not carry the
+      // abandoned branch's slot either
+      if (wantRef.current.some((c) => !fetchedWant.includes(c))) {
+        void attach(true, carryInFlight);
+        return;
+      }
+      // the in-flight assistant (the tail's live slot): pi persists the
+      // message only on completion, so the snapshot cannot carry it —
+      // carry it across the swap; redelivered frames keep building on
+      // it (text, thinking, and the tool lines already started), and
+      // message_end replaces it with the complete form. The count says
+      // whether it settled while the fetch was in flight (persisted
+      // after the entries read: the snapshot already has it, and the
+      // carry would render it twice)
+      const pre = msgsRef.current;
+      const preTail = pre[pre.length - 1];
+      const inFlight =
+        carryInFlight && preTail && preTail.id.startsWith("live-a-")
+          ? preTail
+          : null;
+      const settledWhileFetching =
+        inFlight !== null &&
+        m.messages.filter((x) => x.role === "assistant").length >=
+          pre.filter((x) => x.role === "assistant").length;
+      // a re-attach (gap re-sync, fork) replaces the transcript wholesale:
+      // drop the old stream's queued events, else a pending flush applies
+      // them on top of the fresh snapshot. The clear sits here, not at the
+      // top, and is synchronous with setMsgs: a SUPERSEDED attach (a retune
+      // re-opening the stream at the cursor, or the next attach) must not
+      // drop the queue — its snapshot never lands, and the queue (events at
+      // or below the cursor the new stream resumes from) is the only copy
+      queue.current = [];
+      setMsgs(
+        inFlight && !settledWhileFetching
+          ? [...m.messages, { ...inFlight, id: `live-a-${nextSeq()}` }]
+          : m.messages
+      );
       // the branch's model; null = never switched (the config default runs)
       setMsgModel(m.model ?? null);
       // the snapshot renders completed tool results as rows: a live entry
@@ -639,7 +942,7 @@ export default function Chat() {
       setTools((cur) => cur.filter((t) => !settled.has(t.toolCallId)));
       // a full snapshot is the restore point: put the human back where the
       // tab last left them (or at the latest, the default)
-      restoreRef.current = loadScrollPos(s);
+      if (!keepScroll) restoreRef.current = loadScrollPos(s);
       const r = await api.getSession(s);
       if (gen !== attachGen.current) return; // superseded by a newer attach
       if (idRef.current !== s) return; // navigated away during fetch
@@ -658,41 +961,27 @@ export default function Chat() {
         .catch(() => {});
       // a returning client is re-offered any still-pending dialog
       void refreshDialogs();
-      unsubRef.current = api.subscribeEvents(
-        s,
-        m.cursor,
-        (name, data) => {
-          queue.current.push({ name, data });
-          scheduleFlush();
-        },
-        () => {
-          // the ring evicted past our position: re-fetch + re-attach
-          // (never partial data) — and revalidate the file listing: its
-          // deltas were in the evicted window and will not be re-published.
-          // A restart may show itself here (a hub that never issued our
-          // cursor) or as a gapless reconnect (a fresh hub passes the stale
-          // cursor before we are back): the frames ask re-tells on both
-          // edges
-          flushPersist();
-          void attach();
-          setFileEv((c) => ({ seq: (c?.seq ?? 0) + 1, delta: null }));
-          setStreamGen((c) => c + 1);
-        },
-        () => {
-          // the stream dropped and came back (a hidden tab instead closes
-          // its stream and re-attaches, so this is a visible tab only): a
-          // restart can hide behind the drop and resume with no gap, and
-          // the resume is continuous over the hole — only this edge knows
-          // the server's memory of the frames ask may be gone: re-tell on
-          // it
-          setStreamGen((c) => c + 1);
-        },
-      );
+      openStream(s, m.cursor);
     } catch (e) {
       if (gen !== attachGen.current) return; // superseded: the newer attach owns the error
       setBanner(String(e));
     }
-  }, [scheduleFlush, flushPersist]);
+    },
+    [openStream],
+  );
+
+  // Re-open the stream with the new projection and no refetch: the
+  // messages on screen already hold every body this client asked for. The
+  // queue is kept — its events are at or below the cursor the new stream
+  // resumes from, so dropping them would simply lose them.
+  const retune = useCallback(() => {
+    const s = idRef.current;
+    if (!s) return;
+    attachGen.current++; // supersede an attach still in flight
+    openStream(s, cursorRef.current);
+  }, [openStream]);
+
+  attachRef.current = attach;
 
   useEffect(() => {
     void attach();
@@ -703,6 +992,24 @@ export default function Chat() {
       // open a stream no cleanup will ever close
       attachGen.current++;
       unsubRef.current?.();
+      // the panel open-state and the stream position are session-scoped
+      // too: a stale map would put the PREVIOUS session's content on this
+      // session's wire (want is computed from it). Settle the projection
+      // to the checkbox-only value NOW — before this sid's first attach
+      // fetches — drop the stream projection (the maps clear one render
+      // later; the wire effect must see NO stream, not the previous
+      // session's), and clear the position
+      const s = settingsRef.current;
+      wantRef.current = [
+        ...(s.expand_thinking ? (["thinking"] as api.Want[]) : []),
+        ...(s.expand_tools ? (["tools"] as api.Want[]) : []),
+      ];
+      streamWantRef.current = null;
+      cursorRef.current = 0;
+      setOpenThinking(new Map());
+      setOpenTool(new Map());
+      setOpenCompaction(new Map());
+      prevTailRef.current = null;
       if (flushTimer.current !== null) {
         // null it as well: a cleared-but-recorded id would trip
         // scheduleFlush's pending guard forever
@@ -719,6 +1026,116 @@ export default function Chat() {
       flushPersist(sid);
     };
   }, [attach, sid, flushPersist]);
+
+  // The wire follows the screen: a category is on it while any panel of
+  // its kind is open (or its box is checked), off when none is. Growing
+  // re-attaches (the lean snapshot never carried the new bodies, and the
+  // re-attach switches the live tail's projection too); shrinking
+  // re-opens the stream only. The comparison is against the projection
+  // the OPEN stream was minted with (streamWantRef): a delta between
+  // consecutive want values reads the previous session's state across a
+  // sid change (the maps clear one render later) and would fire a
+  // spurious grow-attach, then a spurious retune that orphans the new
+  // session's first snapshot. No stream yet (null): nothing to act on —
+  // the pending attach opens the stream with the current want.
+  useEffect(() => {
+    const streamWant = streamWantRef.current;
+    if (streamWant === null) return;
+    const grew = want.some((c) => !streamWant.includes(c));
+    if (grew) {
+      void attach(true);
+      return;
+    }
+    if (streamWant.some((c) => !want.includes(c))) retune();
+  }, [want, attach, retune]);
+
+  // The tail's thinking-panel state lives under "__tail__" while its text
+  // is still growing (a content key would change on every delta). When the
+  // tail changes, carry the human's choice to the message's content key —
+  // else the panel they opened collapses the moment the next message
+  // lands, and an orphaned "__tail__" entry keeps the category on the wire
+  // for panels that no longer exist
+  const prevTailRef = useRef<{ id: string; ord: number } | null>(null);
+  useEffect(() => {
+    const last = msgs[msgs.length - 1];
+    const tailId = last && last.role === "assistant" ? last.id : null;
+    const prev = prevTailRef.current;
+    if (prev && prev.id !== tailId) {
+      const open = openThinking.get("__tail__");
+      if (open !== undefined) {
+        // A new tail at the OLD tail's own ordinal is the same message
+        // re-identified (a re-attach hands it the transcript's id): its
+        // state already rides "__tail__" — nothing to carry. Otherwise the
+        // old tail settled or is gone. A content fingerprint cannot
+        // re-identify it: it changes when the final deltas or a projection
+        // change land in the same render as the tail swap. Position can —
+        // nothing is ever inserted before a settled message, so the old
+        // tail is the last assistant other than the new tail (by id first,
+        // the common case where the settle kept the transcript's id)
+        const ords = roleOrdinals(msgs);
+        const tailIdx =
+          tailId === null ? -1 : msgs.findIndex((x) => x.id === tailId);
+        const tailOrd = tailIdx >= 0 ? ords[tailIdx] : -1;
+        if (prev.id.startsWith("live-a-")) {
+          // the old tail was IN FLIGHT: a re-fetch cannot contain it, so
+          // nothing of it is in this list and there is no predecessor to
+          // carry to (that message is a different one the human never
+          // touched). It returns at its own ordinal — carried slot,
+          // re-minted slot, or the settled row once pi persists it — so
+          // keep its state under "__tail__". A tail at a HIGHER ordinal
+          // means it never came back (its end was lost in the fetch
+          // window): drop the state, or it would land on the NEXT
+          // message's panel
+          if (tailOrd > prev.ord) {
+            setOpenThinking((cur) => {
+              const next = new Map(cur);
+              next.delete("__tail__");
+              return next;
+            });
+          }
+        } else if (tailOrd !== prev.ord) {
+          let target = msgs.findIndex((x) => x.id === prev.id);
+          if (target < 0)
+            for (let i = msgs.length - 1; i >= 0; i--)
+              if (msgs[i].role === "assistant" && msgs[i].id !== tailId) {
+                target = i;
+                break;
+              }
+          if (target >= 0) {
+            const key = panelKey(msgs[target], ords[target], false);
+            setOpenThinking((cur) => {
+              const next = new Map(cur);
+              if (next.get(key) === undefined) next.set(key, open);
+              next.delete("__tail__");
+              return next;
+            });
+          } else {
+            // the old tail is not in the list (a compaction removed it):
+            // drop the state, or it keeps the category on the wire for a
+            // panel that no longer exists
+            setOpenThinking((cur) => {
+              const next = new Map(cur);
+              next.delete("__tail__");
+              return next;
+            });
+          }
+        }
+        // else the new tail is the old tail re-identified (a re-attach
+        // hands it the transcript's id, ordinal unchanged): its state
+        // already rides "__tail__" — nothing to carry, nothing to drop
+      }
+    }
+    prevTailRef.current =
+      tailId !== null
+        ? { id: tailId, ord: roleOrdinals(msgs)[msgs.length - 1] }
+        : // the in-flight tail is absent from a re-fetch's snapshot but
+          // not gone: hold the prev so its successor (arriving at its
+          // own ordinal) is judged by the ordinal rule, not dropped at
+          // the user-tail seam
+          prev && prev.id.startsWith("live-a-")
+          ? prev
+          : null;
+  }, [msgs, openThinking]);
 
   // A hidden tab holds its socket open (and the radio with it) — the cost
   // that matters. Close the stream when hidden; on show, re-attach from the
@@ -1179,7 +1596,12 @@ export default function Chat() {
       setBanner(null);
       // a fork swaps the branch: the old pin points into a transcript
       // that is half gone. forceTail also catches scrolls captured in the
-      // re-attach window — they point at the old branch
+      // re-attach window — they point at the old branch. The panel
+      // open-state goes with it: it keys the message's content, and the
+      // "__tail__" entry would land on the new branch's tail
+      setOpenThinking(new Map());
+      setOpenTool(new Map());
+      setOpenCompaction(new Map());
       posRef.current = { mode: "tail" };
       stickRef.current = true;
       setAtBottom(true);
@@ -1190,7 +1612,9 @@ export default function Chat() {
       if (forkTimer.current !== null) window.clearTimeout(forkTimer.current);
       forkTimer.current = window.setTimeout(() => {
         forkTimer.current = null;
-        if (idRef.current === sid) void attach();
+        // no in-flight carry: a live slot left behind belongs to the
+        // branch being abandoned
+        if (idRef.current === sid) void attach(false, false);
       }, 500);
     } catch (e) {
       setBanner(String(e));
@@ -1286,10 +1710,29 @@ export default function Chat() {
   }
 
   if (!sid) return null;
-  const showThinking = settings.show_thinking;
+  // the panel truth: the human's tap on this panel wins, else the
+  // checkbox's default
+  const thinkingShown = (key: string) =>
+    openThinking.get(key) ?? settings.expand_thinking;
+  const toolShown = (key: string) => openTool.get(key) ?? settings.expand_tools;
+  const setThinkingShown = (key: string, open: boolean) =>
+    setOpenThinking((cur) => new Map(cur).set(key, open));
+  const setToolShown = (key: string, open: boolean) =>
+    setOpenTool((cur) => new Map(cur).set(key, open));
+
+  function patchSettings(p: Partial<Settings>) {
+    const n = { ...settings, ...p };
+    try {
+      localStorage.setItem("servitor.settings", JSON.stringify(n));
+    } catch {
+      /* private mode */
+    }
+    setSettings(n);
+  }
   // the last user message is the current position — forking from it is a
   // no-op, so its context menu offers no "edit + go from here"
   const lastUserId = [...msgs].reverse().find((m) => m.role === "user")?.id;
+  const ordinals = roleOrdinals(msgs);
   const lastAssistant = [...msgs].reverse().find((m) => m.role === "assistant");
   void lastAssistant;
 
@@ -1397,6 +1840,23 @@ export default function Chat() {
           <div className="chat-body">
             <div className="messages" ref={listRef} onScroll={onScroll}>
               {msgs.map((m, i) => {
+                const key = panelKey(
+                  m,
+                  ordinals[i],
+                  i === msgs.length - 1 && m.role === "assistant",
+                );
+                if (m.role === "compaction") {
+                  return (
+                    <CompactionRow
+                      key={m.id}
+                      m={m}
+                      open={openCompaction.get(key) ?? false}
+                      onOpen={(o) =>
+                        setOpenCompaction((cur) => new Map(cur).set(key, o))
+                      }
+                    />
+                  );
+                }
                 const tool =
                   m.role === "assistant"
                     ? tools.filter((t) =>
@@ -1407,7 +1867,10 @@ export default function Chat() {
                   <Message
                     key={m.id}
                     m={m}
-                    showThinking={showThinking}
+                    thinkingOpen={thinkingShown(key)}
+                    onToggleThinking={(o) => setThinkingShown(key, o)}
+                    toolOpen={toolShown}
+                    onToggleTool={setToolShown}
                     tools={tool}
                     streaming={
                       i === msgs.length - 1 && m.role === "assistant" && running
@@ -1525,30 +1988,32 @@ export default function Chat() {
               </div>
             )}
             <div className="row settings-row">
-              <label className="mini">
+              <label className="mini" title="expanded by default: reasoning is streamed as it happens">
                 <input
                   type="checkbox"
-                  checked={settings.show_thinking}
-                  onChange={(e) => {
-                    const n = { ...settings, show_thinking: e.target.checked };
-                    try {
-                      localStorage.setItem("servitor.settings", JSON.stringify(n));
-                    } catch { /* private mode */ }
-                    setSettings(n);
-                  }}
+                  checked={settings.expand_thinking}
+                  onChange={(e) =>
+                    patchSettings({ expand_thinking: e.target.checked })
+                  }
                 />
                 thinking
+              </label>
+              <label className="mini" title="expanded by default: tool arguments and output are streamed as they happen">
+                <input
+                  type="checkbox"
+                  checked={settings.expand_tools}
+                  onChange={(e) =>
+                    patchSettings({ expand_tools: e.target.checked })
+                  }
+                />
+                tools
               </label>
               <label className="mini">
                 coalesce{" "}
                 <select
                   value={settings.coalesce}
                   onChange={(e) => {
-                    const n = { ...settings, coalesce: Number(e.target.value) };
-                    try {
-                      localStorage.setItem("servitor.settings", JSON.stringify(n));
-                    } catch { /* private mode */ }
-                    setSettings(n);
+                    patchSettings({ coalesce: Number(e.target.value) });
                   }}
                 >
                   {[0, 50, 150, 300].map((v) => (
@@ -1753,15 +2218,26 @@ function mapMessage(entry: { id: string; message: any }): Msg | null {
   const content = m.content;
   let text = "";
   let thinking = "";
+  let thinking_chars = 0;
+  let thinking_omitted = false;
   const tool_calls: ToolCall[] = [];
   if (typeof content === "string") text = content;
   else if (Array.isArray(content)) {
     for (const p of content) {
       if (!p) continue;
       if (p.type === "text") text += p.text ?? "";
-      else if (p.type === "thinking") thinking += p.thinking ?? "";
-      else if (p.type === "toolCall")
-        tool_calls.push({ id: p.id ?? "", name: p.name ?? "", arguments: p.arguments ?? {} });
+      else if (p.type === "thinking") {
+        thinking += p.thinking ?? "";
+        thinking_chars += p.thinking_chars ?? 0;
+        if (p.thinking_omitted) thinking_omitted = true;
+      } else if (p.type === "toolCall")
+        tool_calls.push({
+          id: p.id ?? "",
+          name: p.name ?? "",
+          arguments: p.arguments ?? {},
+          arguments_chars: p.arguments_chars,
+          arguments_omitted: p.arguments_omitted,
+        });
     }
   }
   return {
@@ -1772,6 +2248,8 @@ function mapMessage(entry: { id: string; message: any }): Msg | null {
     text,
     thinking,
     thinking_signature: "",
+    thinking_chars: thinking_chars || undefined,
+    thinking_omitted: thinking_omitted || undefined,
     tool_calls,
   };
 }

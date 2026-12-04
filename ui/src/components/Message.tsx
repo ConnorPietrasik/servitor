@@ -1,23 +1,36 @@
 import { useEffect, useState } from "react";
 import type { MouseEvent as RMouseEvent } from "react";
 import type { Msg, ToolCall } from "../types";
+import { charCount } from "../format";
 
 interface Props {
   m: Msg;
-  showThinking: boolean;
-  tools: { toolCallId: string; name: string; args: Record<string, unknown>; status: string; result?: string; durationMs?: number }[];
+  // the parent owns every panel's open state: whether a panel is open
+  // decides what the server sends for it, so the truth cannot live here
+  thinkingOpen: boolean;
+  onToggleThinking: (open: boolean) => void;
+  toolOpen: (key: string) => boolean;
+  onToggleTool: (key: string, open: boolean) => void;
+  tools: { toolCallId: string; name: string; args: Record<string, unknown>; status: string; result?: string; durationMs?: number; result_chars?: number; result_omitted?: boolean; args_chars?: number; args_omitted?: boolean }[];
   streaming: boolean;
   // "edit + go from here" — set only for older user messages (the last
   // one is the current position; forking from it is a no-op)
   onEdit?: (m: Msg) => void;
 }
 
-// one message bubble. thinking: client mode (hidden unless enabled,
-// collapsed by default); tool status lines collapsed, tool results lazy
-// (expanded on tap, first 4KB preview). User bubbles carry a context
+// one message bubble: bodies are whatever the wire delivered (a
+// withheld body shows only its size). User bubbles carry a context
 // menu (right-click / long-press): copy, and fork from here.
-export default function Message({ m, showThinking, tools, streaming, onEdit }: Props) {
-  const [thinkingOpen, setThinkingOpen] = useState(false);
+export default function Message({
+  m,
+  thinkingOpen,
+  onToggleThinking,
+  toolOpen,
+  onToggleTool,
+  tools,
+  streaming,
+  onEdit,
+}: Props) {
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
 
   // Escape closes the context menu
@@ -34,7 +47,7 @@ export default function Message({ m, showThinking, tools, streaming, onEdit }: P
     e.preventDefault(); // suppress the browser's own (text-select) menu
     setMenu({
       x: Math.max(4, Math.min(e.clientX, window.innerWidth - 200)),
-      y: Math.max(4, Math.min(e.clientY, window.innerHeight - 110)),
+      y: Math.min(Math.max(e.clientY, 4), window.innerHeight - 110),
     });
   }
 
@@ -48,6 +61,8 @@ export default function Message({ m, showThinking, tools, streaming, onEdit }: P
   }
 
   const isUser = m.role === "user";
+  // body withheld by the server: the marker says one existed
+  const thinkingAbsent = !m.thinking && !!m.thinking_omitted;
   return (
     <div className={`msg ${m.role}`}>
       {m.role === "assistant" && m.tool_calls.length > 0 && (
@@ -57,6 +72,12 @@ export default function Message({ m, showThinking, tools, streaming, onEdit }: P
               key={tc.id || tc.name}
               tc={tc}
               live={tools.find((t) => t.toolCallId === tc.id)}
+              streaming={streaming}
+              // namespaced keys ("t:" / "r:"): the args panel and the
+              // result panel are separate panels on different rows —
+              // sharing the bare tool id would open both at once
+              open={toolOpen(`t:${tc.id || tc.name}`)}
+              onOpen={(o) => onToggleTool(`t:${tc.id || tc.name}`, o)}
             />
           ))}
         </div>
@@ -65,17 +86,33 @@ export default function Message({ m, showThinking, tools, streaming, onEdit }: P
         <ToolResult
           name={m.tool_name ?? "tool"}
           text={m.result ?? ""}
+          chars={m.result_chars ?? (m.result_omitted ? -1 : undefined)}
           is_error={!!m.is_error}
+          streaming={streaming}
+          open={toolOpen(`r:${m.tool_call_id || m.id}`)}
+          onOpen={(o) => onToggleTool(`r:${m.tool_call_id || m.id}`, o)}
         />
       )}
-      {m.role === "assistant" && m.thinking && showThinking && (
+      {m.role === "assistant" && (m.thinking || thinkingAbsent) && (
         <div className="thinking">
-          <button className="mini-btn" onClick={() => setThinkingOpen((o) => !o)}>
+          <button className="mini-btn" onClick={() => onToggleThinking(!thinkingOpen)}>
             {thinkingOpen ? "▾" : "▸"} thinking
+            {thinkingAbsent && m.thinking_chars
+              ? ` · ${m.thinking_chars} chars`
+              : ""}
           </button>
-          {thinkingOpen && (
-            <pre className="thinking-body">{m.thinking}</pre>
-          )}
+          {thinkingOpen &&
+            (m.thinking ? (
+              <pre className="thinking-body">{m.thinking}</pre>
+            ) : (
+              <div className="muted sm thinking-body">
+                {m.thinking_chars
+                  ? `${m.thinking_chars} chars — ${withheldNote(streaming)}`
+                  : streaming
+                    ? "arrives when the message completes"
+                    : "loading thinking…"}
+              </div>
+            ))}
         </div>
       )}
       {(m.role === "user" || (m.role === "assistant" && m.text)) && (
@@ -125,20 +162,34 @@ export default function Message({ m, showThinking, tools, streaming, onEdit }: P
 function ToolLine({
   tc,
   live,
+  streaming,
+  open,
+  onOpen,
 }: {
   tc: ToolCall;
-  live?: { status: string; result?: string; durationMs?: number };
+  live?: {
+    status: string;
+    result?: string;
+    durationMs?: number;
+    args_chars?: number;
+    args_omitted?: boolean;
+  };
+  streaming: boolean;
+  open: boolean;
+  onOpen: (open: boolean) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const argsOmitted = !!(tc.arguments_omitted ?? live?.args_omitted);
+  const argChars = tc.arguments_chars ?? live?.args_chars ?? 0;
   const args = Object.entries(tc.arguments ?? {})
     .filter(([k]) => k !== "_raw")
     .map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`)
     .join(" ");
   const raw = (tc.arguments as any)._raw;
+  const shown = args || (typeof raw === "string" ? raw : "");
   const status = live?.status ?? "done";
   return (
     <div className="tool-line">
-      <button className="mini-btn" onClick={() => setOpen((o) => !o)}>
+      <button className="mini-btn" onClick={() => onOpen(!open)}>
         {open ? "▾" : "▸"} ⚙ {tc.name}{" "}
         <span className={`tst ${status}`}>
           {status === "running" ? "…" : status === "error" ? "!" : "✓"}
@@ -147,7 +198,12 @@ function ToolLine({
       </button>
       {open && (
         <pre className="tool-args">
-          {args || (typeof raw === "string" ? raw : "") || "(no args)"}
+          {shown ||
+            (argsOmitted
+              ? `args (${argChars} chars) — ${withheldNote(
+                  streaming && live?.status !== "running",
+                )}`
+              : "(no args)")}
         </pre>
       )}
       {live?.status === "running" && live.result ? (
@@ -157,19 +213,91 @@ function ToolLine({
   );
 }
 
-function ToolResult({ name, text, is_error }: { name: string; text: string; is_error: boolean }) {
-  const [open, setOpen] = useState(false);
-  const preview = text.slice(0, 4096);
+function ToolResult({
+  name,
+  text,
+  chars,
+  is_error,
+  streaming,
+  open,
+  onOpen,
+}: {
+  name: string;
+  text: string;
+  // the size of a result this subscriber never received (undefined: the
+  // body is here, or was empty; -1: omitted, size unknown)
+  chars?: number;
+  is_error: boolean;
+  streaming: boolean;
+  open: boolean;
+  onOpen: (open: boolean) => void;
+}) {
+  const absent = !text && chars !== undefined;
+  const size = chars && chars > 0 ? chars : charCount(text);
   return (
     <div className={`tool-result ${is_error ? "err" : ""}`}>
-      <button className="mini-btn" onClick={() => setOpen((o) => !o)}>
-        {open ? "▾" : "▸"} {name}: {is_error ? "error" : `${text.length} chars`}
+      <button className="mini-btn" onClick={() => onOpen(!open)}>
+        {open ? "▾" : "▸"} {name}:{" "}
+        {is_error
+          ? "error"
+          : absent
+            ? `${size} chars (not streamed)`
+            : `${charCount(text)} chars`}
       </button>
-      {(open || text.length <= 4096) && <pre className="tool-body">{open ? text : preview}</pre>}
-      {text.length > 4096 && open && null}
-      {text.length > 4096 && !open && (
-        <div className="muted sm">… (tap to expand {text.length} chars)</div>
+      {open && (
+        <pre className="tool-body">
+          {text}
+          {absent && `${size} chars — ${withheldNote(streaming)}`}
+        </pre>
       )}
+      {!open && !absent && text.length > 0 && (
+        <div className="muted sm">… (tap to expand {charCount(text)} chars)</div>
+      )}
+    </div>
+  );
+}
+
+// the body was withheld by the server: when does it arrive? A settled
+// message loads on the re-attach the expand triggers; the in-flight tail
+// cannot ride that fetch — pi persists it on completion, so its body
+// arrives when the message does (or live, if its block is still open)
+const withheldNote = (streaming: boolean) =>
+  streaming
+    ? "arrives when the message completes"
+    : "not streamed to a collapsed panel; loading them now…";
+
+// a compaction marker row: the branch's position marker in the
+// transcript. The summary is always hidden — no checkbox; the wire
+// carries it only while this panel is open. A compaction is always
+// settled (pi persists the entry before the event), so a withheld body
+// loads on the re-attach the expand triggers
+export function CompactionRow({
+  m,
+  open,
+  onOpen,
+}: {
+  m: Msg;
+  open: boolean;
+  onOpen: (open: boolean) => void;
+}) {
+  const size = m.summary ? charCount(m.summary) : m.summary_chars;
+  return (
+    <div className="msg compaction">
+      <button className="mini-btn" onClick={() => onOpen(!open)}>
+        {open ? "▾" : "▸"} compaction
+        {size ? ` · ${size} chars` : ""}
+        {m.tokens_before
+          ? ` · ~${m.tokens_before.toLocaleString()} tokens summarized`
+          : ""}
+      </button>
+      {open &&
+        (m.summary ? (
+          <pre className="compaction-body">{m.summary}</pre>
+        ) : (
+          <div className="muted sm compaction-body">
+            {size ? `${size} chars — loading them now…` : "loading summary…"}
+          </div>
+        ))}
     </div>
   );
 }

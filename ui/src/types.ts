@@ -81,21 +81,37 @@ export interface ToolCall {
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  // projected away by the server (this subscriber did not ask for the
+  // body): the size is here, the body is one expand away
+  arguments_chars?: number;
+  arguments_omitted?: boolean;
 }
 
 export interface Msg {
   id: string;
   parent_id: string | null;
   timestamp: string | null;
-  role: "user" | "assistant" | "tool_result";
+  role: "user" | "assistant" | "tool_result" | "compaction";
   text: string;
   thinking: string;
   thinking_signature: string;
+  // empty with *_omitted set = the body was not streamed to this
+  // subscriber; *_chars is its size
+  thinking_chars?: number;
+  thinking_omitted?: boolean;
   tool_calls: ToolCall[];
   tool_call_id?: string;
   tool_name?: string;
   is_error?: boolean;
   result?: string;
+  result_chars?: number;
+  result_omitted?: boolean;
+  // a compaction row: the branch's position marker, summary withheld
+  // unless the subscriber asked (it has no checkbox — click only)
+  summary?: string;
+  summary_chars?: number;
+  summary_omitted?: boolean;
+  tokens_before?: number;
   model?: string;
   usage?: Record<string, unknown>;
 }

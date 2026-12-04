@@ -25,6 +25,7 @@ from app.iso.screencast import Screencast
 from app.iso.spawn import SpawnError, slot_identity
 from app.iso.sweep import kill_pids_of_uid, kill_strays_by_uid
 from app.iso.release import ReleaseOutcome, area_footprint, pinned_versions, release_session
+from app.api.content import CONTENT, project_message
 from app.api.sse import SseHub
 from app.api.transcript import (
     active_branch,
@@ -335,7 +336,9 @@ class Lifecycle:
         row = self.cfg.registry.get(session_id)
         if row is None or row.state not in (ALLOCATED, LIVE):
             return None
-        h = SseHub(session_id, cap_bytes=self.cfg.sse_ring_bytes)
+        h = SseHub(
+            session_id, cap_bytes=self.cfg.sse_ring_bytes, projection=CONTENT
+        )
         self._hubs[session_id] = h
         return h
 
@@ -2299,20 +2302,47 @@ class Lifecycle:
         return branch if branch is not None else []
 
     @staticmethod
-    def _branch_messages(branch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _branch_messages(
+        branch: list[dict[str, Any]], want: frozenset[str] = frozenset()
+    ) -> list[dict[str, Any]]:
         out = []
         for e in branch:
-            m = entry_to_message(e)
+            if e.get("type") == "compaction":
+                # a row, not a message: the branch's position marker for the
+                # compaction, carrying its summary (projected like the other
+                # bodies). entry_to_message's message-only contract stays
+                # untouched
+                m: dict[str, Any] | None = {
+                    "id": e["id"],
+                    "parent_id": e.get("parentId"),
+                    "timestamp": e.get("timestamp"),
+                    "role": "compaction",
+                    "text": "",
+                    "thinking": "",
+                    "thinking_signature": "",
+                    "tool_calls": [],
+                    "summary": str(e.get("summary") or ""),
+                }
+                if e.get("tokensBefore") is not None:
+                    m["tokens_before"] = e["tokensBefore"]
+            else:
+                m = entry_to_message(e)
             if m is not None:
-                out.append(m)
+                out.append(project_message(m, want))
         return out
 
-    async def fetch_messages(self, session_id: str) -> dict[str, Any]:
+    async def fetch_messages(
+        self, session_id: str, want: frozenset[str] = frozenset()
+    ) -> dict[str, Any]:
         """Authoritative active-branch messages (the UI's reattach base):
         pi RPC get_entries with a live process, the session file on disk
         otherwise. Returns {leaf_id, cursor, messages, model} — the model is
         the live process's own, else the branch's last model_change; it rides
-        the snapshot, so nothing polls it."""
+        the snapshot, so nothing polls it.
+
+        ``want`` projects the bodies out of the message rows (an empty set
+        is the lean snapshot); branch and cursor are unaffected —
+        projection changes rendering, never position."""
         row = self.cfg.registry.get(session_id)
         if row is None:
             raise KeyError(session_id)
@@ -2360,14 +2390,14 @@ class Lifecycle:
             return {
                 "leaf_id": leaf_id,
                 "cursor": cursor,
-                "messages": self._branch_messages(branch),
+                "messages": self._branch_messages(branch, want),
                 "model": model,
             }
         branch = await self._disk_branch_for(session_id)
         return {
             "leaf_id": branch[-1]["id"] if branch else None,
             "cursor": cursor,
-            "messages": self._branch_messages(branch),
+            "messages": self._branch_messages(branch, want),
             "model": self._branch_model(branch),
         }
 

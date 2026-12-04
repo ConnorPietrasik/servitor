@@ -13,18 +13,29 @@ hub never issued — an app restart mints fresh hubs with ids from 1, and
 a pre-restart position must re-sync, not wait for the new hub to
 re-issue those ids. The producer never awaits a client — a dropped or
 slow connection never cancels, slows, or stalls a run. Memory is bounded
-(cap + one in-flight event); the transcript on disk is never touched.
+(cap + one in-flight event; a delivery projection is cached per event per
+``want`` and is always smaller than the full body); the transcript on
+disk is never touched.
 
 The cap is a memory policy knob (``SERVITOR_SSE_RING_BYTES``, default
 50 MB) — it sizes the resume window, never a capability cap.
+
+The ring stores full events and projects at delivery, per subscriber:
+each consumer names the content bodies it wants (``want``, see
+``app.api.content``); the rest arrive redacted or dropped. The projection
+is cached on the entry, keyed by ``want``, so a second subscriber at the
+same projection pays no recompute.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 from collections import deque
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from app.api.content import ContentProjection
 
 # the per-session replay cap (production default; per-hub configurable via
 # SseHub(cap_bytes=...), from SERVITOR_SSE_RING_BYTES)
@@ -41,6 +52,10 @@ class SseEvent:
     name: str
     data: str  # compact JSON, utf-8
     nbytes: int
+    # (categories, droppable whole) for this event, or None when it carries
+    # no negotiable content (see ContentProjection.heavy_of)
+    heavy: tuple[frozenset[str], bool] | None = None
+    lean: dict[frozenset[str], str] = field(default_factory=dict)
 
 
 def ring_cap(cap_bytes: int | None) -> int:
@@ -59,9 +74,18 @@ class SseHub:
     synchronous by design — it runs inside the driver's gated dispatch).
     """
 
-    def __init__(self, session_id: str, cap_bytes: int | None = None) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        cap_bytes: int | None = None,
+        projection: "ContentProjection | None" = None,
+    ) -> None:
+        """``projection`` is this hub's content policy; with none every
+        subscriber gets every body (the app-wide stream carries lifecycle
+        kinds, which have no negotiable content)."""
         self.session_id = session_id
         self.cap = ring_cap(cap_bytes)
+        self.projection = projection
         self._next_id = 1
         self._ring: deque[SseEvent] = deque()
         self._bytes = 0
@@ -87,6 +111,9 @@ class SseHub:
     def publish(self, name: str, data: dict[str, Any] | str) -> int:
         """Append one event; return its id. Synchronous. Never blocks on a
         consumer — eviction is unconditional (the gap contract)."""
+        heavy = (
+            self.projection.heavy_of(data) if self.projection else None
+        )
         if isinstance(data, str):
             data_str = data
         else:
@@ -96,6 +123,7 @@ class SseHub:
             name=name,
             data=data_str,
             nbytes=len(data_str.encode("utf-8")) + 48,  # framing overhead
+            heavy=heavy,
         )
         self._next_id += 1
         self._latest_id = ev.id
@@ -164,6 +192,26 @@ class SseHub:
 
     def events_after(self, cursor: int) -> list[SseEvent]:
         return [e for e in self._ring if e.id > cursor]
+
+    def body(self, ev: SseEvent, want: frozenset[str]) -> str | None:
+        """The body this subscriber receives for ``ev``: full when it asked
+        for everything the event carries, a projection otherwise, or None
+        when the frame's only payload was a body it did not ask for (the
+        caller still advances the cursor)."""
+        if ev.heavy is None or ev.heavy[0] <= want:
+            return ev.data
+        if ev.heavy[1]:
+            return None
+        cached = ev.lean.get(want)
+        if cached is None:
+            assert self.projection is not None  # heavy implies a projection
+            cached = json.dumps(
+                self.projection.redact(json.loads(ev.data), want),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            ev.lean[want] = cached
+        return cached
 
     def consume(self, sub_id: int, up_to_id: int) -> None:
         """A consumer reports it has received events through up_to_id."""
@@ -259,6 +307,7 @@ async def stream_events(
     is_disconnected,
     heartbeat_secs: float,
     kinds: frozenset[str] | None = None,
+    want: frozenset[str] = frozenset(),
 ):
     """The live SSE tail for one subscription — the endpoint's streaming
     body. Yields ``(name, data, id_or_None)`` tuples; the endpoint formats
@@ -280,6 +329,11 @@ async def stream_events(
     behind events it will never read, and position (hence gap detection and
     Last-Event-ID resume) counts every event, filtered or not. ``gap`` and
     the heartbeat are the stream's own frames, not ring events.
+
+    ``want`` shapes the body the same way ``kinds`` filters names:
+    per-subscription, and it never moves the cursor — a dropped frame is
+    consumed exactly like a filtered one, so lean and verbose subscribers
+    resume from the same place.
     """
     if gap:
         # the requested position was evicted: the client must re-sync from the API
@@ -292,7 +346,9 @@ async def stream_events(
             if await is_disconnected():
                 return
             if kinds is None or e.name in kinds:
-                yield (e.name, e.data, e.id)
+                body = hub.body(e, want)
+                if body is not None:
+                    yield (e.name, body, e.id)
             cursor = e.id
         hub.consume(sub_id, cursor)
     while True:
@@ -321,7 +377,9 @@ async def stream_events(
             if await is_disconnected():
                 return
             if kinds is None or e.name in kinds:
-                yield (e.name, e.data, e.id)
+                body = hub.body(e, want)
+                if body is not None:
+                    yield (e.name, body, e.id)
         if batch:
             hub.consume(sub_id, batch[-1].id)
             cursor = batch[-1].id

@@ -125,13 +125,19 @@ def test_the_background_sha_filling_in_is_a_change(tmp_path, monkeypatch):
     first, _ = watch.sweep("s1", sf)
     assert first[0]["sha256"] is None
 
-    for _ in range(400):  # the hash is a background thread: wait for it
-        if store._SHA_CACHE:
+    # the hash pool is process-wide: a late worker from an earlier test
+    # can fill the (just-replaced) cache with ANOTHER key before this
+    # file's own pass runs, so wait for the sha in THIS listing — not for
+    # the cache to become non-empty. The sweep that lands it is also the
+    # delta under test: it must publish exactly this change.
+    row, delta = first[0], None
+    for _ in range(1000):
+        if row["sha256"]:
             break
+        entries, delta = watch.sweep("s1", sf)
+        row = entries[0]
         time.sleep(0.01)
-    assert store._SHA_CACHE, "background hash never ran"
-
-    _e, delta = watch.sweep("s1", sf)
+    assert row["sha256"], "the background hash never landed in the listing"
     assert delta is not None and [c["path"] for c in delta["changed"]] == ["big.bin"]
     assert delta["changed"][0]["sha256"]
 

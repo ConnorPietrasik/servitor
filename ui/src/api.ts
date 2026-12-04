@@ -145,8 +145,14 @@ export const abort = (sid: string) =>
   jpost<{ ok: boolean }>(`/api/v1/sessions/${sid}/abort`);
 
 // ---- transcript fetch (reattach: fetch, never replay) ----
-export const getMessages = (sid: string) =>
-  jget<MessagesResp>(`/api/v1/sessions/${sid}/messages`);
+// the content categories the server can project out of a delivery
+// (app/api/content.py); none are sent until a subscriber asks
+export type Want = "thinking" | "tools" | "compaction";
+const wantQs = (want: Want[], first: boolean) =>
+  want.length ? `${first ? "?" : "&"}want=${want.join(",")}` : "";
+
+export const getMessages = (sid: string, want: Want[] = []) =>
+  jget<MessagesResp>(`/api/v1/sessions/${sid}/messages${wantQs(want, true)}`);
 export const fork = (sid: string, entryId: string) =>
   jpost<{ forked: boolean; cancelled?: boolean; text: string }>(
     `/api/v1/sessions/${sid}/fork`,
@@ -785,11 +791,16 @@ function _bind(
 export function subscribeEvents(
   sid: string,
   after: number,
+  want: Want[],
   onEvent: SseHandler,
   onGap: () => void,
   onReopen?: () => void,
 ): () => void {
-  const es = new EventSource(`/api/v1/sessions/${sid}/events?after=${after}`);
+  // the browser reconnects to THIS url, so the projection survives a
+  // dropped connection; a changed projection opens a new EventSource
+  const es = new EventSource(
+    `/api/v1/sessions/${sid}/events?after=${after}${wantQs(want, false)}`,
+  );
   const names: (string)[] = [
     "agent_start",
     "agent_end",
@@ -818,6 +829,7 @@ export function subscribeEvents(
     "browser_handoff",
     "browser_frame",
     "browser_frame_off",
+    "compaction_end",
     "file_uploaded",
     "file_kept",
     "lib_saved",
