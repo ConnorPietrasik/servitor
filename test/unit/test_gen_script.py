@@ -283,7 +283,9 @@ def run_gen(world, *args: str, tmp_path: Path, key: str = KEY, base_url: str | N
     # script's grandparent (tmp_path here), never the cwd
     gen = tmp_path / "bin" / "gen"
     gen.parent.mkdir(parents=True, exist_ok=True)
-    gen.write_text(GEN.read_text())
+    src = GEN.read_text()
+    assert src.count("POLL_SECS = 5.0") == 1
+    gen.write_text(src.replace("POLL_SECS = 5.0", "POLL_SECS = 0.05"))
     gen.chmod(0o755)
     env = {
         # the spawn line's shape: an explicit allowlist, never the test's
