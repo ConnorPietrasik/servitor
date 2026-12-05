@@ -1,10 +1,22 @@
-"""The launch line and env allowlist — ONE constant surface.
+"""The launch line and env allowlist — ONE constant surface per process
+class.
 
 CI asserts the exact argv by this builder's golden output, plus the
 conformance sentinel tests as a standing regression (an argv check alone
 would not catch a future pi default change).
 
-Hard rules encoded here:
+Two closed builders live here, and nothing else may mint a pi argv:
+
+- ``build_launch`` — a SESSION's line (spawn/respawn/probe), the surface
+  the agent runs on.
+- ``build_namer_launch`` — the title namer (naming.py): a fork of the
+  agent, not the session itself — ephemeral (``--no-session``),
+  tool-less, extension-less. The session-line rules below (baseline
+  extensions, the new-extension warning, the search env) exist to keep a
+  SESSION whole; the namer is never whole and never persists, so its
+  line is deliberately closed the other way: nothing loads, nothing warns.
+
+Hard rules encoded here (session line):
 - ``--no-approve`` always; ``--approve`` NEVER appears.
 - ``--no-context-files`` always.
 - exactly one session-dir mechanism: ``--session-dir``, identically at
@@ -74,8 +86,9 @@ ENV_ALLOWLIST: tuple[str, ...] = (
     "SERVITOR_BROWSER_CDP_URL",  # this session's own browser (loopback CDP); absent = no browser
 )
 
-#: Values that must never appear in argv (audit helpers for the gates).
-FORBIDDEN_ARGV: tuple[str, ...] = (
+#: Values that must never appear in a SESSION's argv (audit helpers for
+#: the gates).
+SESSION_FORBIDDEN_ARGV: tuple[str, ...] = (
     "--approve",
     "--api-key",
     "--no-extensions",
@@ -85,6 +98,68 @@ FORBIDDEN_ARGV: tuple[str, ...] = (
 FORBIDDEN_ENV: tuple[str, ...] = (
     "PI_CODING_AGENT_SESSION_DIR",
     "PI_OFFLINE",
+)
+
+#: The namer's fixed flags, in order — its own golden. The namer runs in
+#: RPC mode and STAYS OPEN across corrective turns (naming.py sends a
+#: complaint back when a reply breaks the title contract); no session
+#: file is ever written (``--no-session``), so the naming task can never
+#: land in a transcript, and no tool, MCP server, extension, skill,
+#: prompt template or context file loads — the process is a model call
+#: and nothing else (its system prompt is ``NAMER_SYSTEM_PROMPT``,
+#: appended after these flags, replacing whatever SYSTEM.md the config
+#: lower carries).
+NAMER_FLAGS: tuple[str, ...] = (
+    "--mode",
+    "rpc",
+    "--no-session",
+    "--no-tools",
+    "--no-extensions",
+    "--no-context-files",
+    "--no-mcp",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-approve",
+)
+
+#: The word ceiling of the title contract — judge_title enforces the same
+#: number, so the prompt and the judge cannot drift.
+NAMER_MAX_WORDS = 7
+
+#: The title contract — the ONE statement of what a name must look like.
+#: The system prompt below and the per-call prompt (naming.build_prompt)
+#: are BOTH built from it, so the two can never drift: a reply that
+#: satisfies one satisfies the other.
+NAMER_TITLE_RULES = (
+    f"at most {NAMER_MAX_WORDS} words on a single line, no quotes, no trailing "
+    "punctuation, in the conversation's language"
+)
+
+#: The namer's system prompt, delivered by ``--system-prompt`` — which
+#: REPLACES the agent-dir SYSTEM.md entirely (pi reads one or the file,
+#: never both). Without it the namer would run as the full Servitor agent
+#: (the config lower it boots from carries SYSTEM.md), and "a model call
+#: and nothing else" would be false: the naming model would carry the
+#: inbox/outbox/gen instructions and every path they name. This text is
+#: the whole system prompt: nothing else rides the call.
+NAMER_SYSTEM_PROMPT = (
+    "You name chat sessions. You are given the opening of one conversation "
+    "and you reply with ONLY a short title for it: "
+    f"{NAMER_TITLE_RULES}. You "
+    "have no tools and take no actions; you never explain, never use "
+    "markdown, and reply with nothing but the title."
+)
+
+#: The namer's env: the session allowlist minus everything a tool-less
+#: model call cannot use (no search key, no web cache, no gen surface, no
+#: browser). Closed like the session line — nothing else, ever.
+NAMER_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "PI_CODING_AGENT_DIR",
+    "OMNISSIAH_API_KEY",
 )
 
 
@@ -196,7 +271,47 @@ def build_launch(
     assert not (set(keys) & set(FORBIDDEN_ENV)), set(keys) & set(FORBIDDEN_ENV)
     if strict:
         assert not (set(keys) & set(STRICT_ENV_DROPS)), keys
-    for forbidden in FORBIDDEN_ARGV:
+    for forbidden in SESSION_FORBIDDEN_ARGV:
         assert forbidden not in argv, forbidden
 
+    return Launch(argv=tuple(argv), env=tuple(env))
+
+
+def build_namer_launch(
+    *,
+    node_bin: str,
+    cli_js: str,
+    home: str,
+    user: str,
+    agent_dir: str,
+    omnissiah_api_key: str,
+    path: str = DEFAULT_PATH,
+    lang: str = "C.UTF-8",
+) -> Launch:
+    """The namer's line: ``NAMER_FLAGS`` + the namer's own
+    ``--system-prompt`` (the config lower's SYSTEM.md never rides the call)
+    + the closed env set, the key env-only like every pi process.
+    ``agent_dir`` is the named session's OWN agent dir — the writable
+    overlay its process lives in. The namer must get that, never the
+    config lower: pi needs a WRITABLE agent dir (the settings lock, the
+    catalog-refresh state), and the lower is read-only — pointed at it,
+    the models file errors out and the call dies with "no models"."""
+    argv: list[str] = [node_bin, cli_js, *NAMER_FLAGS, "--system-prompt", NAMER_SYSTEM_PROMPT]
+    # the closed set IS NAMER_ENV_KEYS — the constant names the keys and
+    # their order, this mapping only supplies the values; drift between the
+    # two is an assert, not a test-only discovery
+    values = {
+        "PATH": path,
+        "HOME": home,
+        "USER": user,
+        "LANG": lang,
+        "PI_CODING_AGENT_DIR": agent_dir,
+        "OMNISSIAH_API_KEY": omnissiah_api_key,
+    }
+    assert set(values) == set(NAMER_ENV_KEYS), set(values) ^ set(NAMER_ENV_KEYS)
+    env: list[tuple[str, str]] = [(k, values[k]) for k in NAMER_ENV_KEYS]
+    keys = [k for k, _ in env]
+    assert all(k in ENV_ALLOWLIST for k in keys), keys
+    assert not (set(keys) & set(FORBIDDEN_ENV)), set(keys) & set(FORBIDDEN_ENV)
+    assert "--api-key" not in argv
     return Launch(argv=tuple(argv), env=tuple(env))

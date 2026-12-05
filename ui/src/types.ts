@@ -3,6 +3,10 @@
 export interface SessionRow {
   id: string;
   display_name: string | null;
+  // the display name is settled (a human's at create/rename, or the one the
+  // server's forked namer landed): the namer names an unnamed session once,
+  // and never again after that
+  named: boolean;
   slot: string; // the static slot this session pins
   state: string; // allocated | live | draining | cleaning | free
   busy: boolean; // a run is in flight (server: driver.run_active)

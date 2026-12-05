@@ -105,6 +105,32 @@ a {
   font-weight: 600;
 }
 
+/* the session name doubles as its rename control: a tap opens the inline
+   editor. Reset the button chrome so it reads as the title it is */
+.title button.name {
+  display: block;
+  min-width: 0;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.title .name-input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px 8px;
+}
+
 .actions {
   display: flex;
   gap: 6px;

@@ -27,7 +27,7 @@ SID = "11111111-2222-3333-4444-555555555555"
 
 def _row(browser: bool = False, handoff: str | None = None):
     return SimpleNamespace(
-        id=SID, display_name="s", slot="slot1", state=ALLOCATED, busy=False,
+        id=SID, display_name="s", named=False, slot="slot1", state=ALLOCATED, busy=False,
         stable=False, strict=False, browser=browser, browser_handoff=handoff,
         interrupted=False, session_file=None, config_version="v1",
         update_waiting=False, new_extensions=[], last_activity=0.0,

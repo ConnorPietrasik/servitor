@@ -50,6 +50,21 @@ export const createSession = (display_name?: string, strict = false, browser = f
     browser,
   });
 
+/** The human's name — final: the server marks the row named and its forked
+    namer never overrides it. */
+export const renameSession = (sid: string, name: string) =>
+  jpost<{ display_name: string; named: boolean }>(`/api/v1/sessions/${sid}/name`, { name });
+
+/** Leaving an unnamed session: ask the app's forked namer to name it from the
+    transcript's opening. Fire-and-forget — keepalive so a tab close still
+    delivers it, and a failure is nobody's to see (the name is a convenience). */
+export function requestAutoName(sid: string): void {
+  void fetch(`/api/v1/sessions/${sid}/autoname`, {
+    method: "POST",
+    keepalive: true,
+  }).catch(() => {});
+}
+
 // ---- browser (this session's own chromium) ----
 // Status is a fetch on open and one per browser SSE event; the viewer is a
 // single websocket that lives as long as the panel. No interval anywhere.
@@ -722,6 +737,7 @@ export function subscribeGlobal(
     "file_deleted",
     "file_renamed",
     "keep_deleted",
+    "session_renamed",
     "update_applying",
     "update_restarted",
     "gap",
@@ -836,6 +852,7 @@ export function subscribeEvents(
     "files_changed",
     "file_deleted",
     "file_renamed",
+    "session_renamed",
     "gap",
   ];
   return _bind(es, names, onEvent, onGap, onReopen);

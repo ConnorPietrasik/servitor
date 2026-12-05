@@ -18,7 +18,7 @@ from app.env import optional_env
 from app.iso.configswap import active_dir as config_active_dir
 from app.iso.configswap import prune as prune_config_versions
 from app.iso.configswap import require_active_dir
-from app.iso.layout import SessionMountPaths, StatePaths
+from app.iso.layout import SLOT_HOME, SessionMountPaths, StatePaths
 from app.iso.models import Catalog, ModelRef, read_catalog
 from app.iso.slots import NoFreeSlot, SlotOutsidePool, SlotPool
 from app.iso.screencast import Screencast
@@ -34,6 +34,7 @@ from app.api.transcript import (
 )
 from app.delivery.usage import UsageMeter
 from app.delivery.watch import FileWatch
+from app import naming
 from app.registry import (
     ALLOCATED,
     CLEANING,
@@ -43,7 +44,7 @@ from app.registry import (
     Registry,
     SessionRow,
 )
-from app.rpc.launch import STRICT_SYSTEM_NAME, build_launch
+from app.rpc.launch import STRICT_SYSTEM_NAME, build_launch, build_namer_launch
 from app.rpc.session import PiSession, SpawnFailure
 
 if TYPE_CHECKING:  # annotation-only forward reference (no runtime import)
@@ -100,6 +101,7 @@ GLOBAL_EVENTS = (
     "file_deleted",
     "file_renamed",
     "keep_deleted",
+    "session_renamed",
     "update_applying",
     "update_restarted",
 )
@@ -315,6 +317,13 @@ class Lifecycle:
         self._cast_graveyard: set[Screencast] = set()
         # fire-and-forget browser raises (a respawn never waits on chromium)
         self._browser_raises: set[asyncio.Task] = set()
+        # one-shot naming runs: the pump works a queue ONE at a time,
+        # globally; the attempt is the in-flight run the pump awaits (so a
+        # release cancels the run without killing the pump's queue)
+        self._namer: Optional[asyncio.Task] = None
+        self._namer_attempt: Optional[asyncio.Task] = None
+        self._namer_sid: Optional[str] = None
+        self._namer_queue: dict[str, None] = {}  # sids awaiting a run (insertion-ordered)
         self.shutting_down = False
         self._gc_task: Optional[asyncio.Task] = None
         self._idle_kill_task: Optional[asyncio.Task] = None
@@ -955,6 +964,12 @@ class Lifecycle:
             raise RuntimeError("app is shutting down")
         if strict and browser:
             raise ValueError("a strict session gets no browser — it is read-only by design")
+        if display_name is not None:
+            # the create-time name settles on the rename path's rules — the
+            # same shape and the same length gate. An explicitly empty name
+            # is an error, not an unnamed session: None is how a caller says
+            # "no name".
+            display_name = naming.settled_name(display_name)
         session_id = _new_session_id()
         # the row exists before side effects
         slot = None
@@ -1681,6 +1696,10 @@ class Lifecycle:
         """
         self.shutting_down = True
         self.close_streams()
+        if self._namer is not None:
+            self._namer.cancel()  # a naming run dies with the app; its child goes with it
+        if self._namer_attempt is not None:
+            self._namer_attempt.cancel()  # the pump's cancel does NOT reach the attempt
         if self._gc_task is not None:
             self._gc_task.cancel()
             self._gc_task = None
@@ -2550,6 +2569,148 @@ class Lifecycle:
             await self._sync_session_file(session_id, driver)
         return out
 
+    # ------------------------------------------------------------------ #
+    # naming (the human's word, or a fork that names it)                  #
+    # ------------------------------------------------------------------ #
+
+    def set_display_name(self, session_id: str, name: str) -> dict[str, Any]:
+        """The human names the session: the registry marks the row named
+        (the auto-namer never overrides a human's word) and the stream
+        carries the change — no polling anywhere."""
+        row = self.cfg.registry.get(session_id)
+        if row is None or row.state == FREE:
+            raise KeyError(session_id)
+        # the human's word settles on the same shape and size a create-time
+        # name must (naming.settled_name); the registry normalizes on write
+        # too, so what the checks saw and the event carries is what lands
+        name = naming.settled_name(name)
+        self.cfg.registry.set_display_name(session_id, name, user=True)
+        self.events.add(session_id, "session_renamed", name)
+        return {"display_name": name, "named": True}
+
+    async def request_autoname(self, session_id: str) -> dict[str, Any]:
+        """The user has left a session they never named: a forked, ephemeral
+        agent (naming.py) names it from the transcript's opening — the task
+        never rides the session's own process. Advisory and idempotent: the
+        row's named flag (the auto-namer settles it, so a session is named
+        once) dedupes the ask, and asks that arrive while the pump is busy
+        QUEUE — a busy namer delays a naming, it never drops one. A failure
+        is a log line, never an error the caller sees."""
+        if self.shutting_down:
+            # the pump would exit on its own guard and clear the queue: an
+            # ask answered "scheduled" here is work scheduled to be dropped
+            raise RuntimeError("app is shutting down")
+        row = self.cfg.registry.get(session_id)
+        if row is None or row.state not in (ALLOCATED, LIVE):
+            # anything past LIVE is on its way out (release is the one cleanup
+            # path): the ask answers 404 rather than scheduling work that the
+            # state guard in the pump would silently drop
+            raise KeyError(session_id)
+        if row.named:
+            return {"scheduled": False, "named": True}
+        scheduled = False
+        if session_id not in self._namer_queue and self._namer_sid != session_id:
+            self._namer_queue[session_id] = None
+            scheduled = True
+        if self._namer is None or self._namer.done():
+            self._namer = asyncio.create_task(self._autoname_pump())
+        return {"scheduled": scheduled, "named": False}
+
+    async def _autoname_pump(self) -> None:
+        """The naming queue's single worker: one run at a time, in ask order,
+        until the queue drains. A failed run is re-queued — a transient
+        router failure names the session on the retry instead of losing the
+        ask. The pump survives the cancel of ITS attempt (a release killing
+        the in-flight run) AND a pump-side fault: a fault counts as that
+        run's failure and the loop keeps working. The queue is cleared
+        whenever the pump ends — on a normal drain it is already empty; the
+        only exit that can strand asks is shutdown cancellation, and
+        shutdown refuses new asks first."""
+        try:
+            while self._namer_queue and not self.shutting_down:
+                sid = next(iter(self._namer_queue))  # oldest ask first
+                self._namer_queue.pop(sid)
+                self._namer_sid = sid
+                attempt: Optional[asyncio.Task] = None
+                try:
+                    attempt = asyncio.create_task(self._autoname_attempt(sid))
+                    self._namer_attempt = attempt
+                    outcome = await attempt
+                except asyncio.CancelledError:
+                    if attempt is None or not attempt.cancelled():
+                        raise  # the pump's own cancellation (shutdown)
+                    outcome = "cancelled"  # the attempt died (release): move on
+                except Exception:
+                    # the attempt catches Exception itself — what reaches
+                    # here is a pump-side fault. Count it as the run's
+                    # failure and keep the pump alive: the queue outlives
+                    # every death but its own.
+                    log.warning("autoname step failed for %s", sid, exc_info=True)
+                    outcome = "failed"
+                finally:
+                    self._namer_attempt = None
+                if outcome == "failed" and sid not in self._namer_queue:
+                    self._namer_queue[sid] = None
+        finally:
+            # a normal drain reaches here with an empty queue; the only
+            # non-empty clear is shutdown cancellation (asks are refused
+            # from that point on, so nothing is stranded)
+            self._namer = None
+            self._namer_sid = None
+            self._namer_queue.clear()
+
+    async def _autoname_attempt(self, session_id: str) -> str:
+        """One naming run: the excerpt from the transcript's own authority
+        (the live process while it lives, the file when it is dead), one
+        namer conversation against the session's OWN agent dir, and
+        the name applied only while the row is still unnamed — a human may
+        have named it while the model answered. Returns the run's outcome
+        for the pump: "named", "failed" (retry-worthy), "skipped" (the row
+        moved on or got its name — never retried), or "no_exchange" (nothing
+        to name YET — the next ask retries)."""
+        try:
+            row = self.cfg.registry.get(session_id)
+            if row is None or row.state not in (ALLOCATED, LIVE) or row.named:
+                return "skipped"
+            messages = (await self.fetch_messages(session_id)).get("messages", [])
+            excerpt = naming.build_excerpt(messages)
+            if excerpt is None:
+                return "no_exchange"  # nothing to name yet; the next ask retries
+            row = self.cfg.registry.get(session_id)
+            if row is None or row.state not in (ALLOCATED, LIVE) or row.named:
+                return "skipped"
+            sp = SessionMountPaths.for_session(session_id, str(self.cfg.state.scratch))
+            home = SLOT_HOME.format(slot=row.slot)
+            launch = build_namer_launch(
+                node_bin=self.cfg.pi.node_bin,
+                cli_js=str(self.cfg.pi.cli_js),
+                home=home,
+                user=row.slot,
+                # the session's OWN agent dir — the writable overlay its
+                # process lives in, NEVER the config lower: pi needs a
+                # writable agent dir (settings lock, catalog-refresh state)
+                # and the lower is read-only — pointed at it, the models
+                # file errors out and every naming dies with "no models"
+                agent_dir=sp.agent_dir,
+                omnissiah_api_key=self.cfg.api_key,  # env-only, like every line
+            )
+            title = await naming.run_namer(
+                launch,
+                naming.build_prompt(excerpt),
+                ident=slot_identity(row.slot),
+                cwd=home,
+            )
+            if title is None:
+                return "failed"
+            if self.cfg.registry.set_display_name(session_id, title, user=False):
+                self.events.add(session_id, "session_renamed", title)
+                log.info("session %s: auto-named %r", session_id, title)
+                return "named"
+            return "skipped"  # a human named it mid-run: the ask is done
+        except Exception:
+            log.warning("autoname failed for %s", session_id, exc_info=True)
+            return "failed"
+
     def _eviction_order(self, rows: list[SessionRow]) -> list[tuple[SessionRow, tuple[int, int]]]:
         """Candidates sorted by what releasing them would free (largest
         first), least recently active among equals.
@@ -2670,6 +2831,14 @@ class Lifecycle:
                 log.error("release %s failed: %r", session_id, exc)
 
     async def _release(self, session_id: str, *, reason: str = "user close") -> Any:
+        # a naming run in flight for THIS session dies with it (release is
+        # the one cleanup path: the attempt's cancel kills the child instead
+        # of the run outliving the sweep of its slot). Only the attempt dies
+        # — the pump keeps the queue for the sessions still waiting. A queued
+        # ask for the released session is dropped: its row will never name.
+        if self._namer_sid == session_id and self._namer_attempt is not None:
+            self._namer_attempt.cancel()
+        self._namer_queue.pop(session_id, None)
         row = self.cfg.registry.get(session_id)
         if row is None:
             raise KeyError(session_id)

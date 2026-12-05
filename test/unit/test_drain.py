@@ -180,6 +180,10 @@ def _lc(tmp_path, grace: float, events: list | None = None) -> Lifecycle:
     lc.global_hub = SseHub("*")
     lc._files_task = None
     lc._idle_kill_task = None
+    lc._namer = None
+    lc._namer_attempt = None
+    lc._namer_sid = None
+    lc._namer_queue = {}
     lc.files = FileWatch()
     lc.usage = UsageMeter(str(tmp_path))
     return lc

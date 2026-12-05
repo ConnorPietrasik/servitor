@@ -24,6 +24,8 @@ Routes:
     GET    /api/v1/models                          (catalog of the ACTIVE config version; ETag/304)
     GET    /api/v1/sessions/{id}/models            (catalog of THIS session's own config version; ETag/304)
     POST   /api/v1/sessions/{id}/model             (switch model; mid-run allowed)
+    POST   /api/v1/sessions/{id}/name              (the human's name; final — the auto-namer never overrides it)
+    POST   /api/v1/sessions/{id}/autoname          (ask the forked namer for an unnamed session: advisory, idempotent, never blocking)
     GET    /api/v1/sessions/{id}/dialogs
     POST   /api/v1/sessions/{id}/dialogs/{dialog_id}/answer
     POST   /api/v1/sessions/{id}/stable
@@ -291,6 +293,12 @@ class ForkBody(BaseModel):
     entry_id: str
 
 
+class NameBody(BaseModel):
+    # the human's name for the session: the row's named flag goes with it,
+    # and the auto-namer never overrides a human's word.
+    name: str
+
+
 class ModelBody(BaseModel):
     # mirrors pi's set_model fields: the provider + modelId pair.
     provider: str
@@ -342,6 +350,7 @@ def _row_dict(r: SessionRow, lc: Lifecycle) -> dict:
     return {
         "id": r.id,
         "display_name": r.display_name,
+        "named": r.named,
         "slot": r.slot,
         "state": r.state,
         "busy": busy,
@@ -825,6 +834,32 @@ def build_app(app_state, cfg) -> FastAPI:
         _get_row(app_state, sid)
         app_state.registry.set_stable(sid, body.stable)
         return {"ok": True}
+
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/name")
+    async def set_name(sid: str, body: NameBody):
+        """The human's name — final: it marks the row named, and the
+        auto-namer never overrides it."""
+        try:
+            return app_state.lc.set_display_name(sid, body.name)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="no such session")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/autoname")
+    async def autoname(sid: str):
+        """The user left a session they never named: schedule the forked
+        namer. Fire-and-forget by design — the answer says only whether a
+        run was scheduled, and a naming failure is a log line, never an
+        error here."""
+        try:
+            return await app_state.lc.request_autoname(sid)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="no such session")
+        except RuntimeError as e:
+            # the app is shutting down: the ask is refused, never answered
+            # "scheduled" for a pump that would drop it
+            raise HTTPException(status_code=503, detail=str(e))
 
     @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/release")
     async def release(sid: str, body: ReleaseBody):

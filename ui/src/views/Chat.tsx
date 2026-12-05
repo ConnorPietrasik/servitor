@@ -217,6 +217,13 @@ export default function Chat() {
   idRef.current = sid;
 
   const [row, setRow] = useState<SessionRow | null>(null);
+  // the current row for the leaving hooks (unmount, pagehide): state read in
+  // a cleanup must not chase renders
+  const rowRef = useRef(row);
+  rowRef.current = row;
+  // set when close() releases the session ON PURPOSE: a deliberate close is
+  // not a leaving — the namer must not be asked for a session being destroyed
+  const closedRef = useRef(false);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [tools, setTools] = useState<ToolLine[]>([]);
   const [running, setRunning] = useState(false);
@@ -263,6 +270,9 @@ export default function Chat() {
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const [composerPrefill, setComposerPrefill] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
+  // the header name in edit mode (the human's own naming of the session)
+  const [renaming, setRenaming] = useState(false);
+  const [nameDraft, setNameDraft] = useState("");
   const [closing, setClosing] = useState(false);
   const [dialogs, setDialogs] = useState<ExtensionDialog[]>([]);
   // one row per upload in this tab: progress is in LANDED bytes (what the
@@ -461,6 +471,18 @@ export default function Chat() {
       case "agent_start":
         setRunning(true);
         break;
+      case "session_renamed": {
+        // the name is settled server-side — by this tab, another tab, or
+        // the forked namer — and the event carries it: the header follows
+        // the stream, no fetch (and the row is named from here on)
+        const name = typeof d.detail === "string" ? d.detail : "";
+        if (name) {
+          setRow((cur) =>
+            cur ? { ...cur, display_name: name, named: true } : cur,
+          );
+        }
+        break;
+      }
       case "agent_settled":
         setRunning(false);
         break;
@@ -754,6 +776,64 @@ export default function Chat() {
       /* session gone */
     }
   }, []);
+
+  // Leaving this session's view: if the human never named it, let the app's
+  // forked namer do it — the naming task never rides the session itself.
+  // The server's guards (the named flag, a real exchange) do the deciding;
+  // this is only the ask. rowRef still holds the LEAVING session's row here
+  // (state clears one render later), and `sid` is the closure's — idRef has
+  // already moved on by cleanup time. A deliberate close is not a leaving:
+  // the session is being destroyed, never named.
+  const maybeAutoName = useCallback((leaving: string | undefined) => {
+    if (closedRef.current) return;
+    const r = rowRef.current;
+    if (leaving && r && !r.named) api.requestAutoName(leaving);
+  }, []);
+
+  useEffect(() => {
+    return () => maybeAutoName(sid);
+  }, [sid, maybeAutoName]);
+
+  // the tab dies without an unmount (an app kill, a navigation away): the
+  // same leaving ask, delivered by the keepalive fetch inside
+  useEffect(() => {
+    const onPageHide = () => maybeAutoName(idRef.current);
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, [maybeAutoName]);
+
+  // the human's own name for this session: final — the server marks the row
+  // named and its namer never overrides it. On failure the editor REOPENS
+  // with the user's words intact: a rejected name is theirs to fix, not a
+  // discarded draft. The length limit is the server's alone (it counts code
+  // points; a UI maxLength would count UTF-16 units and disagree on emoji).
+  const nameCancel = useRef(false);
+  const commitName = useCallback(async () => {
+    const s = idRef.current;
+    const v = nameDraft.trim();
+    setRenaming(false);
+    if (!s) return;
+    if (!v) {
+      // an empty draft is not a name: say so, instead of closing the
+      // editor as if the rename had settled
+      setBanner("The name cannot be empty");
+      return;
+    }
+    if (v === rowRef.current?.display_name) return;
+    try {
+      const r = await api.renameSession(s, v);
+      if (idRef.current !== s) return; // navigated away during the call
+      setRow((cur) =>
+        cur ? { ...cur, display_name: r.display_name, named: r.named } : cur,
+      );
+    } catch (e) {
+      setBanner(String(e));
+      if (idRef.current === s) {
+        setNameDraft(v);
+        setRenaming(true);
+      }
+    }
+  }, [nameDraft]);
 
   // the live row's value wins while the process runs; with it dead, the
   // snapshot's model (the transcript's last switch). The catalog supplies
@@ -1329,6 +1409,7 @@ export default function Chat() {
     setRunning(false);
     setSending(false);
     setDialogs([]);
+    setRenaming(false);
     // an upload belongs to the session it was started in; the rows go with it
     setJobs([]);
     setPending([]);
@@ -1350,6 +1431,7 @@ export default function Chat() {
     setBanner(null);
     setText("");
     setClosing(false);
+    closedRef.current = false;
     setComposerPrefill(null);
     setFileEv(null);
     // the scroll position is per-session: a stale pin from the previous
@@ -1436,6 +1518,7 @@ export default function Chat() {
         }
       }
       await api.releaseSession(sid);
+      closedRef.current = true; // the unmount cleanup must not ask the namer
       nav("/");
     } catch (e) {
       setBanner(String(e));
@@ -1748,7 +1831,43 @@ export default function Chat() {
           ←
         </Link>
         <div className="title">
-          <span className="name">{row?.display_name || sid.slice(0, 8)}</span>
+          {renaming ? (
+            <input
+              className="name-input"
+              autoFocus
+              value={nameDraft}
+              aria-label="session name"
+              onChange={(e) => setNameDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+                else if (e.key === "Escape") {
+                  nameCancel.current = true;
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+              onBlur={() => {
+                const cancel = nameCancel.current;
+                nameCancel.current = false;
+                if (cancel) setRenaming(false);
+                else void commitName();
+              }}
+            />
+          ) : (
+            <button
+              className="name"
+              title="tap to name this session"
+              onClick={() => {
+                if (!row) return;
+                // an unnamed session's display_name is the minted id prefix,
+                // not a name to edit: the editor opens EMPTY for it, so the
+                // human's first keystroke is their word, not a deletion
+                setNameDraft(row.named ? row.display_name || "" : "");
+                setRenaming(true);
+              }}
+            >
+              {row?.display_name || sid.slice(0, 8)}
+            </button>
+          )}
           {row?.strict && (
             <span className="chip stable" title="strict session: read-only tools, no web">
               🔒

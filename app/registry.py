@@ -20,6 +20,7 @@ recently ran on a slot — until a registry GC deletes it (Lifecycle.gc_tick
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -44,6 +45,18 @@ _ALLOWED: tuple[tuple[str, str], ...] = (
     (LIVE, CLEANING),       # release of a live row whose process is already dead
     (CLEANING, FREE),
 )
+
+
+_NAME_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def normalize_name(name: str) -> str:
+    """A session name's ONE shape: control characters become spaces and
+    whitespace collapses. Every write path goes through it — the human's
+    name and the auto-namer's alike — so neither can settle a name the
+    other would reject, and none can carry a control character into the
+    registry or an SSE event."""
+    return " ".join(_NAME_CONTROL.sub(" ", name).split())
 
 
 class RegistryError(RuntimeError):
@@ -78,6 +91,10 @@ class SessionRow:
     #: the agent's "I need a human" marker (a captcha, a login, an irreversible
     #: submit). None = nothing pending.
     browser_handoff: Optional[str] = None
+    #: the display name is settled: a human's (at create or by a rename) or
+    #: the one the auto-namer landed. False = still on the minted-id default,
+    #: which the auto-namer may name exactly once (naming.py).
+    named: bool = False
 
     def is_running_or_awaiting_release(self) -> bool:
         """'16 slots = 16 live sessions (running OR awaiting release)'."""
@@ -144,6 +161,10 @@ class Registry:
             )
         if "browser_handoff" not in cols:
             self.db.execute("ALTER TABLE sessions ADD COLUMN browser_handoff TEXT")
+        if "named" not in cols:
+            self.db.execute(
+                "ALTER TABLE sessions ADD COLUMN named INTEGER NOT NULL DEFAULT 0"
+            )
         self.db.commit()
 
     # -- version stamps (what the guest actually runs) -----------------
@@ -187,6 +208,7 @@ class Registry:
             strict=bool(r["strict"]),
             browser=bool(r["browser"]),
             browser_handoff=r["browser_handoff"],
+            named=bool(r["named"]),
         )
 
     def upsert_session(
@@ -203,13 +225,14 @@ class Registry:
         now = time.time()
         existing = self.get(session_id)
         if existing is None:
+            name = normalize_name(display_name) if display_name else ""
             self.db.execute(
                 "INSERT INTO sessions (id, display_name, slot, state, created_at,"
-                " updated_at, last_activity, config_version, strict, browser)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                " updated_at, last_activity, config_version, strict, browser, named)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     session_id,
-                    display_name or session_id[:8],
+                    name or session_id[:8],
                     slot,
                     state,
                     now,
@@ -218,6 +241,9 @@ class Registry:
                     config_version,
                     int(strict),
                     int(browser),
+                    # a create-time name is the human's choice: the auto-namer
+                    # never touches it
+                    int(bool(name)),
                 ),
             )
         else:
@@ -335,6 +361,29 @@ class Registry:
             (note, time.time(), session_id),
         )
         self.db.commit()
+
+    def set_display_name(self, session_id: str, name: str, *, user: bool) -> bool:
+        """Set the row's name. ``user=True`` is the human's word — it also
+        marks the row named, and the auto-namer never overrides it. With
+        ``user=False`` (the auto-namer) the write is refused once the row is
+        named, and the name it lands settles the row the same way: the
+        auto-namer names a session exactly once. Returns whether the name
+        landed. The name is normalized (see :func:`normalize_name`) on BOTH
+        paths — a write never stores what a read would have to clean."""
+        name = normalize_name(name)
+        if user:
+            cur = self.db.execute(
+                "UPDATE sessions SET display_name=?, named=1, updated_at=? WHERE id=?",
+                (name, time.time(), session_id),
+            )
+        else:
+            cur = self.db.execute(
+                "UPDATE sessions SET display_name=?, named=1, updated_at=?"
+                " WHERE id=? AND named=0",
+                (name, time.time(), session_id),
+            )
+        self.db.commit()
+        return cur.rowcount > 0
 
     def mark_interrupted(self, session_id: str, interrupted: bool = True) -> None:
         self.db.execute(

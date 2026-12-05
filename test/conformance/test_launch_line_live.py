@@ -81,3 +81,55 @@ async def test_executed_env_is_the_closed_allowlist(harness):
     assert harness.exa_key not in argv
     assert "PATH" in env and harness.config_key not in env["PATH"]
     await harness.release(live)
+
+
+async def test_namer_line_executes_and_answers(harness):
+    """The namer AS EXECUTED in its production shape: a real session's
+    MOUNTED agent dir (the writable overlay the session's own pi lives in
+    — never the read-only config lower: pi needs a writable agent dir or
+    the models file errors out and every naming dies), the spawn as the
+    slot uid, the excerpt riding the RPC prompt on stdin, and the
+    contract-checked title out of the event stream. The model call
+    reached the router."""
+    from app import naming
+    from app.iso.spawn import slot_identity
+    from app.rpc.launch import build_namer_launch
+
+    live = await harness.start_session()
+    try:
+        home = f"/home/{harness.slot_name}"
+        launch = build_namer_launch(
+            node_bin=harness.pi.node_bin,
+            cli_js=str(harness.pi.cli_js),
+            home=home,
+            user=harness.slot_name,
+            agent_dir=live.sp.agent_dir,
+            omnissiah_api_key=harness.config_key,
+        )
+        marker = "NAMER-SENTINEL-EXCERPT"
+        prompt = naming.build_prompt(f"<user>\n{marker}\n\n<assistant>\nack")
+        # the namer's reply is SCRIPTED, not the router's default tail: the
+        # default scenario ends in a tool loop whose final text happens to
+        # parse, which would couple this assertion to the mock's shape. The
+        # first reply is still a tool call (the namer has no tools, so pi
+        # answers "tool not found" and re-asks); the scripted final_text is
+        # what the conversation must settle on as the title.
+        harness.router.set_script({"final_text": "Flaky Test Fix"})
+        title = await naming.run_namer(
+            launch,
+            prompt,
+            ident=slot_identity(harness.slot_name),
+            cwd=home,
+        )
+        assert title == "Flaky Test Fix", (
+            f"the namer conversation did not settle on the scripted title: {title!r}"
+        )
+        reqs = harness.router.requests()
+        assert reqs, "the namer never reached the model"
+        assert any(
+            marker in str(m.get("content"))
+            for r in reqs
+            for m in r["body"].get("messages", [])
+        ), "the stdin excerpt never rode as the prompt"
+    finally:
+        await harness.release(live)

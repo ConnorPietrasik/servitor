@@ -9,7 +9,16 @@ from __future__ import annotations
 
 import pytest
 
-from app.rpc.launch import ENV_ALLOWLIST, FORBIDDEN_ARGV, STRICT_ENV_DROPS, build_launch
+from app.rpc.launch import (
+    ENV_ALLOWLIST,
+    NAMER_ENV_KEYS,
+    NAMER_SYSTEM_PROMPT,
+    NAMER_TITLE_RULES,
+    SESSION_FORBIDDEN_ARGV,
+    STRICT_ENV_DROPS,
+    build_launch,
+    build_namer_launch,
+)
 
 
 def _launch(**kw):
@@ -60,7 +69,7 @@ def test_exactly_one_session_mechanism():
 def test_forbidden_flags_never_appear():
     l = _launch(session_id="abc")
     argv = " ".join(l.argv)
-    for forbidden in FORBIDDEN_ARGV:
+    for forbidden in SESSION_FORBIDDEN_ARGV:
         assert forbidden not in argv, forbidden
     assert "--approve" not in argv  # not even as a substring of anything
     assert "PI_OFFLINE" not in l.env_dict
@@ -234,3 +243,70 @@ def test_strict_refuses_extensions():
         _strict_launch(
             session_id="abc", extension_paths=("/opt/pi-ext/pi-web-access",)
         )
+
+
+# --- the namer's line: a fork of the agent, never the session itself -------
+
+
+def _namer():
+    return build_namer_launch(
+        node_bin="/usr/bin/node",
+        cli_js="/opt/servitor/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+        home="/home/slot1",
+        user="slot1",
+        agent_dir="/var/lib/servitor/config/v3",
+        omnissiah_api_key="key-value",
+    )
+
+
+def test_namer_golden_argv():
+    l = _namer()
+    assert list(l.argv) == [
+        "/usr/bin/node",
+        "/opt/servitor/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+        # RPC mode: the namer STAYS OPEN across corrective turns — a reply
+        # that breaks the title contract goes back with the complaint
+        # instead of being mangled into a name
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--no-tools",
+        "--no-extensions",
+        "--no-context-files",
+        "--no-mcp",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-approve",
+        # the namer's OWN system prompt: it replaces the config lower's
+        # SYSTEM.md entirely, so the Servitor persona never rides the call
+        "--system-prompt",
+        NAMER_SYSTEM_PROMPT,
+    ]
+    # the system prompt is the namer's instruction, not the agent's world:
+    # no paths, no inbox/outbox/gen surface
+    for forbidden in ("inbox", "outbox", "gen ", "/home", "/var"):
+        assert forbidden not in NAMER_SYSTEM_PROMPT
+
+
+def test_namer_title_contract_is_stated_once():
+    """The system prompt and the per-call prompt are BUILT from
+    NAMER_TITLE_RULES: the contract has one statement, so the two can
+    never drift into disagreeing about what a name must look like."""
+    from app.naming import build_prompt
+
+    assert NAMER_TITLE_RULES in NAMER_SYSTEM_PROMPT
+    assert NAMER_TITLE_RULES in build_prompt("<user>\nhi\n\n<assistant>\nho")
+
+
+def test_namer_env_is_closed_and_keyless_on_argv():
+    l = _namer()
+    # the session allowlist minus every tool surface: exact set AND order
+    assert list(l.env_dict.keys()) == list(NAMER_ENV_KEYS)
+    assert all(k in ENV_ALLOWLIST for k in l.env_dict)
+    assert l.env_dict["OMNISSIAH_API_KEY"] == "key-value"
+    assert "key-value" not in " ".join(l.argv)
+    assert "--api-key" not in " ".join(l.argv)
+    # no session mechanism at all: the naming task can never reach a
+    # transcript through the launch line
+    for flag in ("--session", "--session-dir", "--session-id", "--fork"):
+        assert flag not in l.argv, flag

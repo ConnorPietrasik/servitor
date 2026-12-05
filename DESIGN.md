@@ -62,6 +62,15 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   crash signature, the dead-process reattach), and never reconstructs
   compaction state from the file.
 
+- **A name is the human's, or a fork's — never the session's task.** A
+  human's name (create-time or a rename) is final: the row carries the
+  fact and nothing renames over it. An unnamed session left by its
+  viewer is named by a short-lived pi fork (`--no-session`, tool-less,
+  the transcript's opening on the RPC stdin; a reply that breaks the
+  title contract goes back for correction in the same open process) — the
+  naming task never rides the session's own process, so it never enters
+  the context it is naming.
+
 - **A session's files are its own, and root reads them only through that fact.**
   The app is root and CAN read any inode; every list/read/delete path
   requires `st_uid == slot.uid` — or, for a delivered upload
