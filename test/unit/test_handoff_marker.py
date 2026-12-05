@@ -222,15 +222,15 @@ def test_done_stops_the_browser_only_when_the_process_is_gone(tmp_path):
 
     # process reaped while the badge was up: done stops the browser
     lc = _lc(tmp_path, uid=os.getuid())
-    lc.live[SID] = Live(session_id=SID, sp=None, mount_ops=[],
+    lc.live[SID] = Live(session_id=SID, sp=None,
                         driver=_Proc(exited=True), config_version="")
     asyncio.run(lc.browser_handoff(SID, None))
     assert lc.browser_stops == [SID], "no process left: the browser has nowhere to belong"
 
     # process running: the agent keeps the browser
     lc2 = _lc(tmp_path, uid=os.getuid())
-    lc2.live[SID] = Live(session_id=SID, sp=None, mount_ops=[],
-                         driver=_Proc(exited=False), config_version="")
+    lc2.live[SID] = Live(session_id=SID, sp=None,
+                        driver=_Proc(exited=False), config_version="")
     asyncio.run(lc2.browser_handoff(SID, None))
     assert lc2.browser_stops == [], "a running process keeps its browser"
 

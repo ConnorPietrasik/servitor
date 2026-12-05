@@ -125,7 +125,7 @@ def _make_lc(tmp_path, monkeypatch, idle_kill_sec=3600.0) -> Lifecycle:
         config_pruned = []
 
     async def fake_release_session(*, session_id, slot, state, pool, hooks,
-                                   driver=None, mount_ops=None, reason=""):
+                                   sp, driver=None, reason=""):
         hooks.mark_draining(session_id, reason)
         hooks.mark_released(session_id, quarantined=False, detail=f"reason={reason}")
         return Outcome()
@@ -213,7 +213,7 @@ def test_release_drops_hub_and_probe_cache(tmp_path, monkeypatch):
     lc._probe_cache[(sid, "stats")] = (time.time(), {"stats": {}})
 
     driver = FakeDriver()
-    live = Live(session_id=sid, sp=SimpleNamespace(), mount_ops=[], driver=driver,
+    live = Live(session_id=sid, sp=SimpleNamespace(), driver=driver,
                 config_version="v1")
     lc.live[sid] = live
 
@@ -278,7 +278,7 @@ def test_quarantined_release_never_recreates_hub(tmp_path, monkeypatch):
     # the quarantine path of release_session: the REAL hooks in the real
     # order — mark_released(quarantined=True) keeps the row DRAINING
     async def fake_release_session(*, session_id, slot, state, pool, hooks,
-                                   driver=None, mount_ops=None, reason=""):
+                                   sp, driver=None, reason=""):
         hooks.mark_draining(session_id, reason)
         hooks.mark_released(session_id, quarantined=True,
                             detail="; ".join(Outcome.errors))
@@ -320,7 +320,7 @@ def test_abort_start_drops_hub(tmp_path, monkeypatch):
     sid = "s-abort"
     _add_row(lc, sid, state=ALLOCATED)
     hub = lc.hub(sid)  # created by the (failing) spawn path
-    live = Live(session_id=sid, sp=SimpleNamespace(), mount_ops=[], driver=None,
+    live = Live(session_id=sid, sp=SimpleNamespace(), driver=None,
                 config_version="v1")
     lc.live[sid] = live
     _run(lc._abort_start(sid, live, SimpleNamespace(name=SLOT)))
@@ -346,7 +346,7 @@ def test_idle_kill_keeps_hub_for_respawn_reattach(tmp_path, monkeypatch):
     hub = lc.hub(sid)
     hub.publish("message", {"text": "history"})
     driver = FakeDriver()
-    live = Live(session_id=sid, sp=SimpleNamespace(), mount_ops=[], driver=driver,
+    live = Live(session_id=sid, sp=SimpleNamespace(), driver=driver,
                 config_version="v1")
     live.last_settled = time.time() - 2 * 3600  # settled past the threshold
     lc.live[sid] = live
@@ -371,7 +371,7 @@ def test_idle_kill_never_kills_a_watched_session(tmp_path, monkeypatch):
     _add_row(lc, sid, state=LIVE, session_file=str(tmp_path / "t.jsonl"))
     hub = lc.hub(sid)
     driver = FakeDriver()
-    live = Live(session_id=sid, sp=SimpleNamespace(), mount_ops=[], driver=driver,
+    live = Live(session_id=sid, sp=SimpleNamespace(), driver=driver,
                 config_version="v1")
     live.last_settled = time.time() - 2 * 3600  # settled past the threshold
     lc.live[sid] = live
@@ -518,7 +518,7 @@ def _quarantine(lc: Lifecycle, monkeypatch, sid: str):
         config_pruned = []
 
     async def fake_release_session(*, session_id, slot, state, pool, hooks,
-                                   driver=None, mount_ops=None, reason=""):
+                                   sp, driver=None, reason=""):
         hooks.mark_draining(session_id, reason)
         hooks.mark_released(session_id, quarantined=True,
                             detail="; ".join(Outcome.errors))

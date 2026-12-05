@@ -136,7 +136,7 @@ def _row(lc, *, state=LIVE, session_file=f"/x/{SID}.jsonl", config_version=None)
 def _attach(lc: Lifecycle, driver=None, *, config_version="v1", model=None):
     sp = SessionMountPaths.for_session(SID, str(lc.cfg.state.scratch))
     lower = f"{lc.cfg.state.config}/{config_version}"
-    live = Live(session_id=SID, sp=sp, mount_ops=[], driver=driver,
+    live = Live(session_id=SID, sp=sp, driver=driver,
                 config_version=config_version, config_lower=lower)
     live.model = model
     lc.live[SID] = live

@@ -10,7 +10,11 @@ goes through this one function. Steps, in order:
 2. Kill the subprocess (the ladder) if alive. Pressure/GC never releases
    a session with a live run (the caller skips and reports).
 3. Kill strays by uid (crash-orphans).
-4. Unmount (reverse mount order).
+4. Unmount, reverse order. The mount table under ``scratch/<sid>`` IS
+   the teardown record: the session's ops are reconstructed from it
+   (:func:`app.iso.mounts.session_mount_ops`), so a mounted session meets
+   its teardown no matter which process mounted it and whether any
+   in-process record survived.
 5. Sweep by owner: find / -user slotN — home, /tmp, /var/tmp,
    /dev/shm, everything dropped outside scratch/ — and delete. ``keep/`` is
    excluded for completeness: everything in it is the store's root-owned
@@ -49,6 +53,7 @@ import logging
 import os
 import shutil
 import stat
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -56,7 +61,7 @@ from typing import Any, Protocol
 from app.iso import browser as browser_pool
 from app.iso import configswap
 from app.iso import mounts as M
-from app.iso.layout import StatePaths
+from app.iso.layout import SessionMountPaths, StatePaths
 from app.iso.slots import Slot, SlotPool
 from app.iso.sweep import kill_strays_by_uid, sweep_by_owner
 
@@ -159,8 +164,8 @@ async def release_session(
     state: StatePaths,
     pool: SlotPool,
     hooks: ReleaseHooks,
+    sp: SessionMountPaths,  # the session's scratch layout: the mount table under it is the teardown record
     driver: Any | None = None,  # PiSession | None (None = no live process)
-    mount_ops: list[M.MountOp] | None = None,
     reason: str = "user close",
 ) -> ReleaseOutcome:
     """The single cleanup path. See the module docstring for the steps."""
@@ -190,23 +195,31 @@ async def release_session(
 
     outcome.killed = await asyncio.to_thread(kill_strays_by_uid, slot.uid)
 
-    # 4: unmount, reverse order
-    if mount_ops:
+    # 4: unmount, reverse order. The mount table under scratch/<sid> IS the
+    # teardown record — reconstructed here, so a session meets its teardown
+    # no matter which process mounted it. The table read blocks — thread.
+    ops = await asyncio.to_thread(M.session_mount_ops, sp)
+    if ops:
         try:
-            outcome.unmounted = await M.aunmount_all(mount_ops)
+            outcome.unmounted = await M.aunmount_all(ops)
         except M.MountError as exc:
             outcome.errors.append(f"unmount: {exc}")
             # a stuck mount is not fatal to the sweep of files, but the
             # mountpoint will show up as a leftover: force-unmount once
-            for op in reversed(mount_ops):
+            for op in reversed(ops):
                 if op.target not in outcome.unmounted:
                     try:
-                        import subprocess
-
-                        subprocess.run(["umount", "-l", op.target], capture_output=True)
+                        subprocess.run(
+                            ["umount", "-l", op.target], check=True,
+                            capture_output=True,
+                        )
                         outcome.unmounted.append(op.target)
                     except Exception:
-                        pass
+                        # the lazy unmount failed too: the mountpoint is a
+                        # leftover — say so (the sweep decides quarantine)
+                        log.warning("release %s: lazy umount %s failed",
+                                    session_id, op.target)
+                        outcome.errors.append(f"lazy umount {op.target} failed")
 
     # 5: sweep by owner (home contents, /tmp, everything outside the
     # areas below; the home dir itself is kept — the passwd entry). keep/

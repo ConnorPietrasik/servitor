@@ -39,7 +39,7 @@ import pytest
 import app.lifecycle as lcmod
 import app.iso.slots as slotsmod
 from app.api.app import EDGE_KEY_HEADER, build_app
-from app.iso.layout import state_paths
+from app.iso.layout import SessionMountPaths, state_paths
 from app.iso.slots import Slot, SlotPool, SlotQuarantined
 from app.lifecycle import (
     FREE,
@@ -93,7 +93,7 @@ def _install_fake_release(monkeypatch, holder: SimpleNamespace) -> None:
 
     async def fake_release_session(
         *, session_id, slot, state, pool, hooks,
-        driver=None, mount_ops=None, reason="",
+        sp, driver=None, reason="",
     ):
         holder.calls.append((session_id, reason))
         pool.mark_cleaning(session_id)  # step 1: sync, before any await
@@ -294,8 +294,9 @@ def test_release_flags_the_browser_stack_before_the_uid_kill(tmp_path, monkeypat
 
     outcome = _run(release_mod.release_session(
         session_id="s1", slot=lc.cfg.pool.get(SLOT), state=state,
-        pool=lc.cfg.pool, hooks=hooks, driver=None, mount_ops=None,
-        reason="user close",
+        pool=lc.cfg.pool, hooks=hooks,
+        sp=SessionMountPaths.for_session("s1", str(state.scratch)),
+        driver=None, reason="user close",
     ))
     assert outcome.released is True
     assert order == ["forget", "uid_kill", "sweep"]

@@ -1,5 +1,5 @@
+Update models.json
 Improve the job apply learning thing; should be doable via just the UI
 A custom skill library with certain skills selected per session - maybe a full capabilities library with skills as one category, but also including extensions + tools + browser
 Add SearXNG integration
 Maybe a more general memory system?
-Maybe an image-display tool for Servitor to display images to the user? Or hooking into its read image tool to also display for user

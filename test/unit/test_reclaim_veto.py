@@ -137,7 +137,7 @@ def _attach(lc: Lifecycle, sid: str, *, run_active=False, exited=False) -> FakeD
     """The in-memory live entry: what a prompted session looks like."""
     d = FakeDriver(run_active=run_active, exited=exited)
     lc.live[sid] = Live(
-        session_id=sid, sp=SimpleNamespace(), mount_ops=[],
+        session_id=sid, sp=SimpleNamespace(),
         driver=d, config_version="v1",
     )
     return d
@@ -159,7 +159,7 @@ def _install_fake_release(monkeypatch, holder: SimpleNamespace) -> None:
 
     async def fake_release_session(
         *, session_id, slot, state, pool, hooks,
-        driver=None, mount_ops=None, reason="",
+        sp, driver=None, reason="",
     ):
         holder.calls.append((session_id, reason))
         pool.mark_cleaning(session_id)  # step 1: sync, before any await
@@ -269,7 +269,7 @@ def test_idle_kill_never_kills_a_freshly_respawned_process(tmp_path, monkeypatch
     lc.cfg.registry.set_session_file("s1", str(tmp_path / "t.jsonl"))
     sp = SessionMountPaths.for_session("s1", str(lc.cfg.state.scratch))
     old = FakeDriver(exited=True)  # the predecessor, idle-killed
-    live = Live(session_id="s1", sp=sp, mount_ops=[], driver=old,
+    live = Live(session_id="s1", sp=sp, driver=old,
                 config_version="v1")
     live.last_settled = time.time() - 2 * 3600  # past the 1 h threshold
     lc.live["s1"] = live

@@ -119,7 +119,6 @@ class Live:
 
     session_id: str
     sp: SessionMountPaths
-    mount_ops: list[M.MountOp]
     driver: Optional[PiSession]
     config_version: str
     last_settled: Optional[float] = None
@@ -364,7 +363,7 @@ class Lifecycle:
     # boot reconciliation                                                 #
     # ------------------------------------------------------------------ #
 
-    def boot_reconcile(self) -> list[dict]:
+    async def boot_reconcile(self) -> list[dict]:
         """Kill crash-orphans and mark interrupted sessions before any
         spawn/respawn. Signatures: a live slot-uid process (killed via the
         ladder); a transcript whose last run never settled; a
@@ -372,7 +371,10 @@ class Lifecycle:
         which no respawn ever comes, so its slot is quarantined and never
         handed out."""
         out: list[dict] = []
-        mounted = M.mounted_targets()
+        # one mount-table read for the whole pass, in a thread (the repo
+        # convention: proc/table scans never block the loop); every entry
+        # below needs it, so one read serves all
+        mounted = await asyncio.to_thread(M.mounted_targets)
         for slot in self.cfg.pool.slots.values():
             row = self.cfg.registry.session_for_slot(slot.name)
             if row is None or row.state == FREE:
@@ -403,30 +405,20 @@ class Lifecycle:
                     f"; orphan killed: {killed}" if killed else "")
             elif killed or interrupted:
                 log.warning("boot reconcile: slot %s session %s: %s", slot.name, row.id, detail or "killed")
-            # mounts outlive the process: a workdir still mounted has no
-            # library its prompt advertises, and no other pass revisits an
-            # idle session — add the missing bind at boot; its op rides a
-            # driver-less Live so release() unmounts it and a later respawn
-            # reuses the entry. A failed add is loud here and in the doctor;
-            # boot itself continues
+            # mounts outlive the app: a workdir still mounted at boot is a
+            # session whose previous process is gone (a clean shutdown never
+            # unmounts). Nothing to record — the mount table IS the teardown
+            # record, and release reconstructs from it — but a lib bind a
+            # pre-lib plan left missing is added here, where the session is
+            # revisited (no other pass does). A failed add is loud here and
+            # in the doctor; boot itself continues.
             if row.state in (ALLOCATED, LIVE):
                 sp = SessionMountPaths.for_session(row.id, str(self.cfg.state.scratch))
                 if sp.workdir in mounted and not os.path.ismount(f"{sp.workdir}/lib"):
                     try:
-                        bind_ops = M.ensure_lib_bind(sp, self.cfg.state)
+                        M.ensure_lib_bind(sp, self.cfg.state)
                     except M.MountError as e:
                         log.error("boot reconcile: lib bind not added for %s: %s", row.id, e)
-                    else:
-                        # empty = the bind was up already; a live entry is
-                        # never replaced — it carries the op release() needs
-                        if bind_ops and row.id not in self.live:
-                            self.live[row.id] = Live(
-                                session_id=row.id,
-                                sp=sp,
-                                mount_ops=bind_ops,
-                                driver=None,
-                                config_version=row.config_version or "",
-                            )
         # any surviving staging dir is an interrupted upload
         if self.cfg.delivery is not None:
             self.cfg.delivery.gc_boot()
@@ -992,7 +984,7 @@ class Lifecycle:
         # row would pin its slot for the life of the process.
         sp = SessionMountPaths.for_session(session_id, str(self.cfg.state.scratch))
         live = Live(
-            session_id=session_id, sp=sp, mount_ops=[], driver=None,
+            session_id=session_id, sp=sp, driver=None,
             config_version="", config_lower="",
         )
         self.live[session_id] = live
@@ -1005,7 +997,7 @@ class Lifecycle:
             # resolve the SAME lower the session booted from
             self.cfg.registry.set_config_version(session_id, version)
             await asyncio.to_thread(M.ensure_session_dirs, sp, self.cfg.state)
-            live.mount_ops = await asyncio.to_thread(
+            await asyncio.to_thread(
                 M.mount_session, sp, lower, self.cfg.state, slot.uid, slot.gid, self.cfg.toolkit_dir
             )
             self._record_extensions(session_id, sp)
@@ -1050,8 +1042,8 @@ class Lifecycle:
                 state=self.cfg.state,
                 pool=self.cfg.pool,
                 hooks=_AbortStartHooks(self.cfg.registry, self.events),
+                sp=live.sp,
                 driver=live.driver,
-                mount_ops=live.mount_ops,
                 reason="start aborted",
             )
             quarantined = outcome.quarantined
@@ -1216,27 +1208,30 @@ class Lifecycle:
 
         if live is None:
             sp = SessionMountPaths.for_session(session_id, str(self.cfg.state.scratch))
-            # mounts survive the process: re-mount only if needed
+            # mounts survive the process: re-mount only if needed. One
+            # table read for the check (in a thread — the repo convention
+            # is that proc/table scans never block the loop).
             lower = ""
-            ops: list[M.MountOp] = []
-            if sp.workdir not in M.mounted_targets():
+            mounted = await asyncio.to_thread(M.mounted_targets)
+            if sp.workdir not in mounted:
                 lower = (row.config_version and _lower_for_version(str(self.cfg.state.config), row.config_version)) \
                     or require_active_dir(str(self.cfg.state.config))
                 await asyncio.to_thread(M.ensure_session_dirs, sp, self.cfg.state)
-                ops = await asyncio.to_thread(
+                await asyncio.to_thread(
                     M.mount_session, sp, lower, self.cfg.state, ident.uid, ident.gid, self.cfg.toolkit_dir
                 )
             else:
-                # mounts survive the process: a workdir left up has no
-                # library its prompt advertises — add the missing bind
-                # (idempotent) and record the op so release() unmounts it.
+                # mounts survive the process: their teardown record is the
+                # kernel's (release reconstructs from the table) — the only
+                # work left is the lib bind a pre-lib plan left missing
+                # (idempotent: ensure_lib_bind is a no-op when it is up).
                 # A bind that fails to add is loud in the log and in the
                 # doctor; the pickup proceeds (the workdir stays mounted)
                 try:
-                    ops = await asyncio.to_thread(M.ensure_lib_bind, sp, self.cfg.state)
+                    await asyncio.to_thread(M.ensure_lib_bind, sp, self.cfg.state)
                 except M.MountError as e:
                     log.error("respawn %s: lib bind not added: %s", session_id, e)
-            live = Live(session_id=session_id, sp=sp, mount_ops=ops, driver=None,
+            live = Live(session_id=session_id, sp=sp, driver=None,
                         config_version=row.config_version or "", config_lower=lower)
             self.live[session_id] = live
 
@@ -1356,7 +1351,10 @@ class Lifecycle:
         Best effort: an adopting release's targets are already unmounted
         (not mounted anymore, skipped) and its pop is a no-op against
         ours; a stuck mount is loud in the log, never a raise."""
-        ops = [op for op in live.mount_ops if op.target in M.mounted_targets()]
+        # the teardown set, as in release step 4: the mount table under
+        # scratch/<sid> IS the record. A target the table no longer names
+        # is owed no unmount (skipped).
+        ops = await asyncio.to_thread(M.session_mount_ops, live.sp)
         if ops:
             stuck = await asyncio.to_thread(M.aunmount_all_safe, ops)
             if stuck:
@@ -2685,14 +2683,19 @@ class Lifecycle:
             raise SlotOutsidePool(session_id, row.slot)
         live = self.live.get(session_id)
         slot = self.cfg.pool.get(row.slot)
+        # the scratch layout is pure path arithmetic, so a release with NO
+        # live entry still meets every mount the table shows under
+        # scratch/<sid> (the teardown record is the table, not the entry)
+        sp = live.sp if live is not None else SessionMountPaths.for_session(
+            session_id, str(self.cfg.state.scratch))
         outcome = await release_session(
             session_id=session_id,
             slot=slot,
             state=self.cfg.state,
             pool=self.cfg.pool,
             hooks=self.hooks,
+            sp=sp,
             driver=live.driver if live else None,
-            mount_ops=live.mount_ops if live else None,
             reason=reason,
         )
         if live:

@@ -299,8 +299,8 @@ class Harness:
             state=self.state,
             pool=self.pool,
             hooks=hooks,
+            sp=live.sp,
             driver=live.driver,
-            mount_ops=live.mount_ops,
             reason=reason,
         )
         try:

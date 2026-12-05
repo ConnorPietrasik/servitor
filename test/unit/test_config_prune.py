@@ -25,7 +25,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from app.iso import configswap
-from app.iso.layout import state_paths
+from app.iso.layout import SessionMountPaths, state_paths
 from app.iso.slots import SlotPool
 from app.iso.sweep import SweepResult
 from app.registry import ALLOCATED, DRAINING, FREE, LIVE, Registry
@@ -216,7 +216,8 @@ async def test_release_prunes_the_unreferenced_version(tmp_path, monkeypatch):
 
     outcome = await release_mod.release_session(
         session_id="s1", slot=slot, state=state, pool=pool, hooks=hooks,
-        driver=None, mount_ops=None, reason="test",
+        sp=SessionMountPaths.for_session("s1", str(state.scratch)),
+        driver=None, reason="test",
     )
 
     assert outcome.released is True and outcome.quarantined is False
@@ -235,7 +236,8 @@ async def test_release_keeps_a_version_other_sessions_pin(tmp_path, monkeypatch)
 
     outcome = await release_mod.release_session(
         session_id="s1", slot=slot, state=state, pool=pool, hooks=hooks,
-        driver=None, mount_ops=None, reason="test",
+        sp=SessionMountPaths.for_session("s1", str(state.scratch)),
+        driver=None, reason="test",
     )
 
     assert outcome.released is True

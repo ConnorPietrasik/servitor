@@ -40,11 +40,18 @@ class _FakeLifecycle:
 
 
 def _fake_app() -> SimpleNamespace:
-    return SimpleNamespace(
+    app = SimpleNamespace(
         args=SimpleNamespace(state="/tmp/servitor-gc-idle-test"),
         lc=_FakeLifecycle(),
         http_server=None,
     )
+    # run_http opens with the boot reconcile; this test exercises the env
+    # wiring, not the reconcile — stub it to a no-op
+    async def _noop_reconcile() -> None:
+        pass
+
+    app.reconcile = _noop_reconcile
+    return app
 
 
 def _patch_lazy_imports(monkeypatch) -> None:

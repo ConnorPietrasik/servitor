@@ -24,7 +24,7 @@ import pytest
 import app.lifecycle as lcmod
 from app.iso import mounts as M
 from app.iso import release as release_mod
-from app.iso.layout import state_paths
+from app.iso.layout import SessionMountPaths, state_paths
 from app.iso.slots import SlotPool
 from app.iso.sweep import SweepResult
 from app.lifecycle import DRAINING, Lifecycle, LifecycleConfig, PiInstall
@@ -168,9 +168,21 @@ async def test_failed_start_after_spawn_cleans_and_frees(tmp_path, monkeypatch):
     def fake_mount(sp, lower, st, uid, gid, tk):
         ops = [FakeOp(sp.workdir)]
         mounted["ops"] = ops
+        # the table names the target, as the kernel would: release's
+        # teardown set is reconstructed from it — the table IS the record
+        mounted["targets"] = {sp.workdir}
         return ops
 
     monkeypatch.setattr(M, "mount_session", fake_mount)
+    monkeypatch.setattr(
+        M, "mounted_targets", lambda: set(mounted.get("targets", ())))
+    unmounted: list[list[str]] = []
+
+    async def fake_aunmount_all(ops):
+        unmounted.append([op.target for op in ops])
+        return [op.target for op in ops]
+
+    monkeypatch.setattr(M, "aunmount_all", fake_aunmount_all)
     driver = FakeDriver(state_error=TimeoutError("get_state (simulated)"))
     lc._make_driver = lambda sid, sf, live: driver
 
@@ -181,8 +193,10 @@ async def test_failed_start_after_spawn_cleans_and_frees(tmp_path, monkeypatch):
     assert driver.started
     assert driver.shutdown_calls == 1
     assert driver.close_calls == 1
-    # the mounts went down via release (reverse order, reported)
-    assert all(op.unmounted for op in mounted["ops"])
+    # the mounts went down via release (reverse order, reported): the
+    # table named the workdir, so the teardown set carries it
+    sp = SessionMountPaths.for_session(SID, str(state.scratch))
+    assert unmounted == [[sp.workdir]]
     # strays killed for the slot uid; the sweep excluded the areas release
     # deletes itself, plus keep/ (its contents are the store's root-owned
     # blob inodes — a keep links the app's copy, never the session's file —

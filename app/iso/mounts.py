@@ -2,7 +2,10 @@
 
 Mounted at allocate, before any spawn/respawn; live for the SESSION
 lifetime — pi runs a session in its recorded cwd, so idle-kill never
-unmounts; only release does (reverse order).
+unmounts; only release does (reverse order). The teardown record is the
+mount table itself: release reconstructs a session's ops from
+/proc/mounts (:func:`session_mount_ops`), so a record that dies with the
+app costs nothing — the kernel is the record.
 
 The six real mounts:
 
@@ -39,12 +42,15 @@ and models.json binds, a kernel RO remount on top of that.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import stat
 import subprocess
 from dataclasses import dataclass
 
 from app.iso.layout import TOOLKIT_DIR, SessionMountPaths, StatePaths
+
+log = logging.getLogger("servitor.iso.mounts")
 
 
 class MountError(RuntimeError):
@@ -55,7 +61,7 @@ class MountError(RuntimeError):
 class MountOp:
     """One mount, with its exact teardown. Order in the plan matters."""
 
-    kind: str  # "overlay" | "bind" | "ro-bind"
+    kind: str  # "overlay" | "bind" | "ro-bind" | "umount" (reconstructed)
     target: str
     options: str  # the -o string ("" for plain bind)
 
@@ -69,6 +75,10 @@ class MountOp:
             ) from exc
 
     def mount(self) -> None:
+        if self.kind == "umount":
+            # a reconstruction is a teardown record, never a plan: a
+            # remount is a fresh plan's job
+            raise MountError(f"reconstructed op for {self.target} never re-mounts")
         if self.kind == "overlay":
             self._run(
                 ["mount", "-t", "overlay", "overlay", "-o", self.options, self.target]
@@ -354,6 +364,51 @@ def ensure_lib_bind(sp: SessionMountPaths, state: StatePaths) -> list[MountOp]:
 def execute_mounts(ops: list[MountOp]) -> None:
     for op in ops:
         op.mount()
+
+
+def session_mount_ops(
+    sp: SessionMountPaths, mounted: set[str] | None = None
+) -> list[MountOp]:
+    """The teardown record for a session whose process died before it.
+
+    Every session mount target sits under ``scratch/<sid>`` (workdir,
+    agent dir, the inbox/outbox/lib binds under the workdir, models.json
+    under the agent dir), so the mount table filtered to that prefix IS
+    the plan — complete, and structurally unable to reach ``browser/<slot>``
+    or any other session's area. Order is the plan convention: shallowest
+    first (a parent before the mounts beneath it), ties by path — the
+    unmounters reverse it, and a parent is thereby always torn down after
+    everything beneath it. Deterministic: the table's line order is not.
+
+    The ops carry targets only (``kind="umount"``): a reconstructed op is
+    never re-mounted — a remount is a fresh plan's job. A target the
+    table shows but whose scratch path is gone is dropped: a mounted dir
+    cannot be deleted, so the mount is gone too — loudly, because a
+    dropped target that WAS mounted would leak (an escaped path in
+    /proc/mounts, a moved scratch root).
+
+    ``mounted`` is a mount-table snapshot (one read for a whole pass);
+    None reads the table fresh."""
+    if mounted is None:
+        mounted = mounted_targets()
+    prefix = sp.scratch.rstrip("/") + "/"
+    candidates: list[str] = []
+    dropped: list[str] = []
+    for t in mounted:
+        if not t.startswith(prefix):
+            continue
+        if os.path.lexists(t):
+            candidates.append(t)
+        else:
+            dropped.append(t)
+    if dropped:
+        log.warning(
+            "session %s: the mount table names %s but the path is gone — "
+            "dropped from the teardown record",
+            sp.session_id, ", ".join(sorted(dropped)),
+        )
+    candidates.sort(key=lambda t: (t.count("/"), t))
+    return [MountOp(kind="umount", target=t, options="") for t in candidates]
 
 
 def unmount_all(ops: list[MountOp]) -> list[str]:

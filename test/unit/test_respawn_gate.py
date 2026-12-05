@@ -28,6 +28,7 @@ process-shaped bits are faked, per the unit-suite pattern.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -156,7 +157,7 @@ def _make_lc(tmp_path, monkeypatch) -> tuple[Lifecycle, Path]:
     monkeypatch.setattr(M, "ensure_lib_bind", lambda sp_, st: [])
 
     async def fake_release_session(*, session_id, slot, state, pool, hooks,
-                                   driver=None, mount_ops=None, reason=""):
+                                   sp, driver=None, reason=""):
         hooks.mark_draining(session_id, reason)
         hooks.mark_released(session_id, quarantined=False, detail=f"reason={reason}")
         return SimpleNamespace(released=True, quarantined=False,
@@ -194,14 +195,14 @@ async def test_concurrent_prompts_spawn_once_fresh_dict(tmp_path, monkeypatch):
 
 
 async def test_concurrent_prompts_spawn_once_post_boot_live(tmp_path, monkeypatch):
-    """The post-restart state (the common one): boot_reconcile leaves a
-    driver-less Live for every mounted session, so every reconnection
-    races the pickup on a shared Live(driver=None)."""
+    """A driver-less Live already in the map (the state a pickup leaves
+    between spawns): every reconnection races on the shared
+    Live(driver=None) and spawns exactly once."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
     lc._make_driver = lambda sid, sf, live: GateDriver()
     GateDriver.reset(0.05)
     sp = SessionMountPaths.for_session(SID, str(lc.cfg.state.scratch))
-    boot_live = Live(session_id=SID, sp=sp, mount_ops=[], driver=None,
+    boot_live = Live(session_id=SID, sp=sp, driver=None,
                      config_version="v1")
     lc.live[SID] = boot_live
     results = await asyncio.gather(
@@ -263,7 +264,7 @@ async def test_second_pickup_keeps_a_live_run(tmp_path, monkeypatch):
     GateDriver.reset(0.05)
     driver = GateDriver()
     sp = SessionMountPaths.for_session(SID, str(lc.cfg.state.scratch))
-    lc.live[SID] = Live(session_id=SID, sp=sp, mount_ops=[], driver=driver,
+    lc.live[SID] = Live(session_id=SID, sp=sp, driver=driver,
                         config_version="v1")
     await lc._respawn(SID)
     assert driver.close_calls == 0  # the live run is kept
@@ -394,6 +395,9 @@ async def test_release_winning_in_the_kill_window_drops_the_publish(tmp_path, mo
     monkeypatch.setattr(M, "ensure_session_dirs", lambda sp_, st: None)
 
     def fake_mount(sp_, lower, st, uid, gid, toolkit):
+        # a mounted target exists on disk (the reconstruction in
+        # _drop_live_entry filters the table to real paths)
+        os.makedirs(sp_.workdir, exist_ok=True)
         mounted.add(sp_.workdir)
         return [M.MountOp("overlay", sp_.workdir, "lowerdir=/x")]
 

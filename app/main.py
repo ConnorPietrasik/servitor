@@ -163,7 +163,11 @@ class App:
                 doctor_cmd=tuple(c for c in args.doctor_cmd.split(":") if c) if args.doctor_cmd else None,
             )
         )
-        self.boot_report = self.lc.boot_reconcile()
+
+    async def reconcile(self) -> None:
+        # first thing each front door does, inside its loop: the boot
+        # pass blocks (proc scans, table reads) and runs in threads
+        self.boot_report = await self.lc.boot_reconcile()
 
     async def handle(self, cmd: str, args: dict) -> object:
         lc = self.lc
@@ -262,6 +266,7 @@ class App:
         raise ValueError(f"unknown command {cmd}")
 
     async def run(self) -> None:
+        await self.reconcile()
         self.lc.start_gc()
         self.lc.start_update_tick()
         reader = asyncio.StreamReader()
@@ -297,6 +302,7 @@ class App:
         """Front door: uvicorn on SERVITOR_BIND:SERVITOR_PORT
         (env-only, no defaults). The fastapi/uvicorn imports are lazy:
         the stdio front door runs without them."""
+        await self.reconcile()
         import uvicorn
 
         from app.api.app import build_app

@@ -120,7 +120,7 @@ def _add_browser_row(lc, sid="s1", slot="slot1", *, browser=True, handoff=None):
 def _settled(lc, sid="s1", driver=None):
     d = driver or FakeDriver(session_id=sid)
     sp = SessionMountPaths.for_session(sid, str(lc.cfg.state.scratch))
-    live = Live(session_id=sid, sp=sp, mount_ops=[], driver=d, config_version="v1")
+    live = Live(session_id=sid, sp=sp, driver=d, config_version="v1")
     live.last_settled = time.time() - IDLE
     lc.live[sid] = live
     return d
@@ -210,7 +210,7 @@ def test_respawn_raises_the_browser_with_the_new_process(tmp_path, monkeypatch):
     lc.cfg.registry.set_session_file("s1", str(tmp_path / "t.jsonl"))
     sp = SessionMountPaths.for_session("s1", str(lc.cfg.state.scratch))
     old = FakeDriver(session_id="s1", exited=True)
-    lc.live["s1"] = Live(session_id="s1", sp=sp, mount_ops=[], driver=old,
+    lc.live["s1"] = Live(session_id="s1", sp=sp, driver=old,
                          config_version="v1")
     monkeypatch.setattr(lcmod, "slot_identity",
                         lambda name: _SlotUser())

@@ -151,7 +151,7 @@ def test_catalog_follows_the_live_process(tmp_path, monkeypatch):
     lc.cfg.registry.upsert_session(sid, slot="slot1", config_version=old)
     sp = SessionMountPaths.for_session(sid, str(lc.cfg.state.scratch))
     lc.live[sid] = Live(
-        session_id=sid, sp=sp, mount_ops=[], driver=None,
+        session_id=sid, sp=sp, driver=None,
         config_version="v9", config_lower=f"{lc.cfg.state.config}/{old}",
     )
     lower = lc.catalog_lower(sid)

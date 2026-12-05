@@ -99,10 +99,10 @@ def _add_crashed_release(lc: Lifecycle, state: str) -> None:
 
 
 @pytest.mark.parametrize("state", [DRAINING, CLEANING])
-def test_crashed_release_quarantines_the_slot(tmp_path, monkeypatch, state):
+async def test_crashed_release_quarantines_the_slot(tmp_path, monkeypatch, state):
     lc, _ = _make_lc(tmp_path, monkeypatch)
     _add_crashed_release(lc, state)
-    report = lc.boot_reconcile()
+    report = await lc.boot_reconcile()
 
     slot = lc.cfg.pool.get("slot1")
     assert slot.state == "quarantined"
@@ -120,24 +120,24 @@ def test_crashed_release_quarantines_the_slot(tmp_path, monkeypatch, state):
     assert fresh.name == "slot2" and fresh.session_id == NEW
 
 
-def test_boot_reconcile_is_idempotent(tmp_path, monkeypatch):
+async def test_boot_reconcile_is_idempotent(tmp_path, monkeypatch):
     """A double boot must not double-record the quarantine."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
     _add_crashed_release(lc, DRAINING)
-    lc.boot_reconcile()
-    lc.boot_reconcile()
+    await lc.boot_reconcile()
+    await lc.boot_reconcile()
     assert len([e for e in lc.events.items()
                 if e["kind"] == "slot_quarantined"]) == 1
     assert lc.cfg.pool.get("slot1").state == "quarantined"
 
 
-def test_crashed_release_with_orphan_kills_it(tmp_path, monkeypatch):
+async def test_crashed_release_with_orphan_kills_it(tmp_path, monkeypatch):
     """A crash between the registry flip and the release's kill step
     leaves the old session's process alive under the slot uid — it is an
     orphan (nothing respawns a DRAINING row) and gets killed."""
     lc, calls = _make_lc(tmp_path, monkeypatch, pids=[4242], killed=[4242])
     _add_crashed_release(lc, DRAINING)
-    report = lc.boot_reconcile()
+    report = await lc.boot_reconcile()
 
     slot_uid = lc.cfg.pool.get("slot1").uid
     assert calls["killed"] == [slot_uid]
@@ -148,13 +148,13 @@ def test_crashed_release_with_orphan_kills_it(tmp_path, monkeypatch):
     assert lc.cfg.registry.get(OLD).interrupted is False
 
 
-def test_crashed_release_retry_path_works(tmp_path, monkeypatch):
+async def test_crashed_release_retry_path_works(tmp_path, monkeypatch):
     """The retry path: quarantined -> cleaning -> free. After boot
     quarantined the slot (with the session re-attached), a re-run release
     must be able to mark it cleaning and free it."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
     _add_crashed_release(lc, DRAINING)
-    lc.boot_reconcile()
+    await lc.boot_reconcile()
 
     s = lc.cfg.pool.mark_cleaning(OLD)  # the release retry, step 1
     assert s.name == "slot1" and s.state == "cleaning"
@@ -163,13 +163,13 @@ def test_crashed_release_retry_path_works(tmp_path, monkeypatch):
     assert lc.cfg.pool.get("slot1").session_id is None
 
 
-def test_live_row_still_rebuilt(tmp_path, monkeypatch):
+async def test_live_row_still_rebuilt(tmp_path, monkeypatch):
     """Regression: the stage2 crash-drill shape (a LIVE row — the app
     died mid-run, not mid-release) is unchanged: the slot is re-attached
     for respawn, no quarantine, and the untouched slot stays free."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
     lc.cfg.registry.upsert_session("live-sess", slot="slot1", state=LIVE)
-    lc.boot_reconcile()
+    await lc.boot_reconcile()
 
     s1 = lc.cfg.pool.get("slot1")
     assert s1.state == "allocated" and s1.session_id == "live-sess"
@@ -179,12 +179,12 @@ def test_live_row_still_rebuilt(tmp_path, monkeypatch):
     assert lc.cfg.registry.get("live-sess").interrupted is False
 
 
-def test_released_slot_stays_free(tmp_path, monkeypatch):
+async def test_released_slot_stays_free(tmp_path, monkeypatch):
     """A completed release (FREE row) leaves its slot free and unowned —
     and out of the boot report entirely."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
     lc.cfg.registry.upsert_session("done", slot="slot1", state=FREE)
-    report = lc.boot_reconcile()
+    report = await lc.boot_reconcile()
 
     s1 = lc.cfg.pool.get("slot1")
     assert s1.state == "free" and s1.session_id is None
@@ -192,61 +192,60 @@ def test_released_slot_stays_free(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------- #
-# the late lib bind: a workdir a pre-lib plan left MOUNTED across an app
-# update gets the bind at boot, and release() can unmount it
+# mounts outlive the app: the mount table IS the teardown record (release
+# reconstructs from it — test_mount_ops_reconstruction), so boot records
+# nothing — it only tops up a lib bind a pre-lib plan left missing
 # ---------------------------------------------------------------------- #
 
 
-def test_boot_adds_the_missing_lib_bind_to_a_mounted_workdir(tmp_path, monkeypatch):
+async def test_boot_adds_the_missing_lib_bind_to_a_mounted_workdir(tmp_path, monkeypatch):
     """A LIVE session whose workdir survived the update mounted by a
-    pre-lib plan (mounted, no lib bind) gets the bind added at boot. The
-    op rides a driver-less Live — the shape the pickup path already
-    assumes — so release() unmounts it."""
+    pre-lib plan (mounted, no lib bind) gets the bind added at boot —
+    the one thing boot owes a mounted session. The teardown rides no
+    record: release() reconstructs the whole plan from the mount table."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
     lc.cfg.registry.upsert_session("live-sess", slot="slot1", state=LIVE)
 
     sp = SessionMountPaths.for_session("live-sess", str(lc.cfg.state.scratch))
     # the workdir is up (a pre-lib plan's), the lib bind is not
+    os.makedirs(sp.workdir, exist_ok=True)
     monkeypatch.setattr(M, "mounted_targets", lambda: {sp.workdir})
     monkeypatch.setattr(os.path, "ismount", lambda p: p == sp.workdir)
     added = []
-    fake_op = SimpleNamespace(
-        kind="ro-bind", target=f"{sp.workdir}/lib", options="")
     monkeypatch.setattr(
-        M, "ensure_lib_bind", lambda sp_, state: (added.append(sp_), [fake_op])[1]
+        M, "ensure_lib_bind", lambda sp_, state: (added.append(sp_), [])[1]
     )
 
-    lc.boot_reconcile()
+    await lc.boot_reconcile()
 
     assert len(added) == 1  # the bind was added, exactly once
-    live = lc.live.get("live-sess")
-    assert live is not None and live.driver is None
-    assert live.mount_ops == [fake_op]  # release() unmounts it
+    assert lc.live == {}  # boot records nothing: the table is the record
     assert lc.cfg.pool.get("slot1").state == "allocated"
-    # a second boot (idempotence drill) does not lose the teardown op
-    lc.boot_reconcile()
-    assert lc.live["live-sess"].mount_ops == [fake_op]
 
 
-def test_boot_leaves_a_current_plan_workdir_alone(tmp_path, monkeypatch):
-    """A workdir whose plan already has the lib bind (the steady state)
-    costs one ismount and no mount, and no Live entry is minted."""
+async def test_boot_mints_no_live_for_a_mounted_workdir(tmp_path, monkeypatch):
+    """The steady state after ANY app restart: shutdown never unmounts,
+    so a session's full plan is up with no process and no record. Boot
+    records nothing — the mount table IS the teardown record, and
+    release() reconstructs from it — so a mounted workdir whose lib bind
+    is up costs one ismount and no Live entry."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
     lc.cfg.registry.upsert_session("live-sess", slot="slot1", state=LIVE)
 
     sp = SessionMountPaths.for_session("live-sess", str(lc.cfg.state.scratch))
+    os.makedirs(sp.workdir, exist_ok=True)
     monkeypatch.setattr(M, "mounted_targets", lambda: {sp.workdir})
     monkeypatch.setattr(os.path, "ismount", lambda p: True)  # lib is up
     calls = []
     monkeypatch.setattr(M, "ensure_lib_bind", lambda sp_, state: calls.append(1))
 
-    lc.boot_reconcile()
+    await lc.boot_reconcile()
 
     assert calls == []  # the bind is up: ensure_lib_bind never even runs
-    assert lc.live == {}  # nothing to record for teardown
+    assert lc.live == {}  # no record rides boot: release reads the table
 
 
-def test_boot_skips_an_unmounted_workdir(tmp_path, monkeypatch):
+async def test_boot_skips_an_unmounted_workdir(tmp_path, monkeypatch):
     """A session that is not mounted at all (rebooted VM, unprivileged dev)
     says nothing: the full plan mounts it fresh on pickup."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
@@ -255,7 +254,7 @@ def test_boot_skips_an_unmounted_workdir(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(M, "ensure_lib_bind", lambda sp_, state: calls.append(1))
 
-    lc.boot_reconcile()  # real /proc/mounts: no tmp workdir is ever mounted
+    await lc.boot_reconcile()  # real /proc/mounts: no tmp workdir is ever mounted
 
     assert calls == []
     assert lc.live == {}

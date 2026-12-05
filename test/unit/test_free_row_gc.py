@@ -91,7 +91,7 @@ def _install_fake_release(monkeypatch, holder: SimpleNamespace) -> None:
 
     async def fake_release_session(
         *, session_id, slot, state, pool, hooks,
-        driver=None, mount_ops=None, reason="",
+        sp, driver=None, reason="",
     ):
         holder.calls.append((session_id, reason))
         pool.mark_cleaning(session_id)  # step 1: sync, before any await
