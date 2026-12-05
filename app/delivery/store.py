@@ -23,7 +23,8 @@ someone else owns — listing it would advertise, hash (root reads the
 target's bytes), and hand to the human a file the session never wrote. So
 every list/read/delete path also requires ``st_uid == slot.uid``: a bound
 on what root reads on the human's behalf, not a cap on the agent's reach
-(invariant 2).
+(DESIGN.md, "A session's files are its own, and root reads them only
+through that fact").
 
 Per-version metadata (sha256, MIME) is computed at most once per file
 version, keyed ``(sid, rel, size, mtime)`` — re-reading bytes per listing is

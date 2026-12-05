@@ -10,7 +10,7 @@ full (``CATS``).
 Projection is delivery-only: the ring keeps full events, and the
 transcript, ``get_entries``, and the probe path are untouched — nothing
 here caps a session or hides content from a caller that asks
-(README §14).
+(DESIGN.md, "The UI pays for change, not for waiting").
 
 The walk matches field names, not message shapes: a body is whatever sits
 under a known content field name; an unknown field passes through. A

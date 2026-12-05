@@ -8,7 +8,8 @@ twice or skipped.
 
 Why disk and offsets instead of one streaming POST: the radio drops
 mid-body and a stream that dies at the socket is a dead stream; a dropped
-connection is not an abort (invariant 4) — cancel is an explicit DELETE,
+connection is not an abort (DESIGN.md, "The producer never awaits a client")
+— cancel is an explicit DELETE,
 never a side effect of a socket dying; and the app can restart underneath
 an in-flight upload (the staging tree is on the state volume; a staged
 upload survives it, swept by TTL, not at boot).

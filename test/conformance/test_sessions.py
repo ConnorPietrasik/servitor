@@ -74,8 +74,9 @@ async def test_respawn_returns_the_transcript(harness):
 
 
 async def test_one_process_per_session_file(harness):
-    """Invariant 7: while a live process owns the session file, the
-    respawn path must not spawn a second one (the harness kills the old
+    """DESIGN.md "Session existence is the app's fact": while a live process
+    owns the session file, the respawn path must not spawn a second one
+    (the harness kills the old
     first; here we assert the proc-scan fact directly: exactly one
     slot-uid process for the session's workdir)."""
     live = await harness.start_session()

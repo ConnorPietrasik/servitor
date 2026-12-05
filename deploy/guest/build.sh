@@ -699,7 +699,7 @@ want_file /etc/zram-generator.conf "the swap the slice sizing assumes"
 # the edge credential (the first boot is gated BEFORE any sync has run)
 want_file /etc/servitor/servitor.env "the unit's EnvironmentFile: the app cannot start"
 want_grep /etc/servitor/servitor.env "^SERVITOR_BIND=" "ConfigError: the bind address has no default"
-want_grep /etc/servitor/servitor.env "^SERVITOR_EDGE_KEY=." "an unkeyed first boot (invariant 3: fail closed)"
+want_grep /etc/servitor/servitor.env "^SERVITOR_EDGE_KEY=." "an unkeyed first boot (DESIGN.md 'The API authenticates no user': fail closed)"
 want_grep /etc/servitor/servitor.env "^SERVITOR_PI_WRITE_PROSE_DIR=/opt/pi-ext/pi-write-prose" "the app never sees the installed write-prose extension (no baseline -e on any launch, the doctor's check has no dir to read)"
 # the synced/spawned shape the doctor certifies
 want_file /opt/servitor/app/.venv/bin/python "the unit's interpreter is gone"

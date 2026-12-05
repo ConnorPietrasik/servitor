@@ -197,12 +197,12 @@ yet) has no way to tell, so the whole library is pulled rather than guessed.
 
 `deploy/pull.sh` is host-side and one-way (guest → host) over the deploy key
 `sync` uses: the guest holds no host credentials (the deploy key lives on the
-host only) and the agent has no route here — reconciliation stays host-side,
-as invariant 12 requires for git. It LISTS both areas through the API first
-(so the run reports its byte count before moving any of them, over a link
-that may be metered) and rsyncs changed bytes only. Files an area no longer
-has stay on the host unless `--mirror` says otherwise: the shelf is pruned by
-rsync `--delete` (the library mirror, which lives under the shelf's mirror
+host only) and the agent has no route here — reconciliation stays host-side.
+It LISTS both areas through the API first (so the run reports its byte count
+before moving any of them, over a link that may be metered) and rsyncs
+changed bytes only. Files an area no longer has stay on the host unless
+`--mirror` says otherwise: the shelf is pruned by rsync `--delete` (the
+library mirror, which lives under the shelf's mirror
 root, is shielded from that delete with an anchored `/lib` exclude), and the
 library is pruned host-side to exactly its pull set (rsync's `--delete` is a
 no-op under `--files-from`).

@@ -15,7 +15,8 @@ The format is a plain ZIP, written forward with no seeks:
 - ZIP64 fields only where a value does not fit 32 bits (decided per entry from
   ``stat``, before the entry is written). A folder of ordinary files is a
   100 % classic ZIP; a 9 GB video binder is a legal ZIP64 — and neither path
-  refuses, because a size limit on an archive would be a cap (invariant 2).
+  refuses, because a size limit on an archive would be a cap (DESIGN.md, "No
+  caps").
 
 Entry bytes are read with the CALLER's gate applied: this module is handed a
 list of files the delivery layer already resolved and gated (contained,

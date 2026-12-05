@@ -1,0 +1,126 @@
+# Servitor — design rules
+
+The invariants this repo enforces. A change that breaks one is wrong even
+if it passes every gate; they exist because each names a way the system
+fails that looks fine on paper. `AGENTS.md` carries the working copy for
+code changes; this is the list with rationale.
+
+Privilege model: **the app is privileged (root on the guest); the agent
+never is.** Each session's pi runs as a **slot uid** from a static pool of
+16. The agent's uid is never the app's uid.
+
+- **No caps:** no path allow-lists, no iteration/wall-clock/vision
+  limits. Reach is bounded only by the slot uid and read-only areas.
+  Controls are meters (run state, current tool, outbox) + human
+  `steer()`/`abort()`; the byte meters exist to be read, never to limit.
+
+- **The API authenticates no user — the edge is the gate, and it
+  shows a credential.** When `SERVITOR_EDGE_KEY` is set, every request
+  (incl. websocket upgrades — fail-closed) must carry
+  `X-Servitor-Edge-Key` with the value the Traefik `servitor-edge`
+  middleware injects after the auth chain, and the app
+  constant-time-verifies it on every route. Unset/empty authenticates
+  nobody (dev/standalone; the bind is the control); production is
+  always keyed.
+
+- **The producer never awaits a client.** Dropped connections never
+  cancel, slow, or stall a run: zero subscribers ⇒ the log keeps
+  growing. Abort is an explicit POST, never a side effect of a socket
+  dying.
+
+- **The key is env-only per subprocess.** `OMNISSIAH_API_KEY` is passed
+  to each pi subprocess by env only — never on argv (visible in
+  `/proc/*/cmdline` to every slot), never in the synced config, never
+  in a transcript or app log.
+
+- **Session existence is the app's fact, not pi's.** The registry owns
+  sessions and records pi's `sessionFile`; empty sessions are never
+  persisted by pi, so the app must not guess. One process per session
+  file at a time — live run, respawn, or probe.
+
+- **Release is the only cleanup path**, used by all four triggers, and
+  a slot is never handed out before its sweep verifies clean.
+
+- **Config reaches a session only at spawn.** A live session keeps the
+  config it started with — pi does not support hot-reload; do not
+  "fix" this. The boot version is recorded on the registry row, so a
+  respawn (including one after a reboot, when the mount is gone)
+  resolves the same lower. A version is kept exactly while `active`,
+  `.previous-active`, a live row's `config_version`, or a mounted
+  overlay lowerdir pins it — release step 6.5 and the GC tick prune
+  the rest, and nothing else.
+
+- **Artifacts leave only through the outbox/download endpoint, a human
+  keep, or `lib/`.** There is no agent-reachable write to any durable
+  area: the agent's writable areas are its overlay workdir, its
+  `outbox/` bind, and `/tmp`. A keep is a hardlink to the app's copy
+  of the bytes, so no session can rewrite what was kept.
+
+- **The live process is the transcript's authority.** While a session's
+  process is alive the app reads the transcript only through pi RPC;
+  it parses the JSONL itself only when the process is dead (the boot
+  crash signature, the dead-process reattach), and never reconstructs
+  compaction state from the file.
+
+- **A session's files are its own, and root reads them only through that fact.**
+  The app is root and CAN read any inode; every list/read/delete path
+  requires `st_uid == slot.uid` — or, for a delivered upload
+  (root-owned by design), that the inode *is* the blob for the sha the
+  app computed at upload. Containment does not reject hardlinks:
+  without this gate, one `ln /etc/shadow outbox/x` would advertise,
+  hash, and serve a file the session never wrote. A session whose slot
+  this host cannot resolve keeps a dev/no-slot fallback on interactive
+  reads; the sweep skips it rather than read unbounded.
+
+- **The UI pays for change, not for waiting.** No route is polled:
+  file deltas and lifecycle events ride the existing SSE streams,
+  listings are ETag'd, sha/MIME are per-version caches. It pays for
+  content only while it shows it: thinking text, tool bodies, and the
+  compaction summary stream only to a subscriber that named the
+  category (`?want=`); a collapsed panel gets the size, and expanding
+  is a resubscribe (the ring keeps the full events).
+
+- **A strict session is a launch-line boundary, set at creation.**
+  The opt-in pins the launch line: `--tools read,grep,find,ls`,
+  `--exclude-tools mcp__*`, `--system-prompt <config>/STRICT_SYSTEM.md`,
+  no search extension, no EXA key — the argv is the one surface the
+  agent cannot rewrite — recorded in the registry row and re-applied
+  identically on every respawn and probe.
+
+- **A build never predates its own gate.** The image's app venv is
+  installed from `pyproject.toml` — never a parallel hand-maintained
+  pip list — and its record (python version + pip freeze) goes into
+  the manifest. `make update` refuses an image whose record fails the
+  current pyproject; `make sync` refuses to stage a restart for a
+  tree that does not import under the guest's venv. The deployed
+  world is always one the repo's contract describes.
+
+- **A browser is a slot resource, and its profile is durable.** One
+  headed chromium per session that asks, started **as the slot uid** —
+  so `release()`'s uid kill is the only cleanup path, and stop finds
+  the stack again by uid plus argv after an app restart empties the
+  children list. It belongs to the session's process: raised with it,
+  stopped through the same `stop()` the human's stop button calls —
+  never a second teardown. Display, CDP/VNC ports and profile path
+  derive from the registry row's slot, never a caller; every endpoint
+  is loopback-only and the firewall pins it to that uid, so no
+  session can drive another's browser (the standard VNC port is
+  firewalled for everyone: x11vnc's libvncserver opens it on IPv6
+  whatever `-rfbport` says). The plan covers `slot1`–`slot16`; a
+  wider pool is refused, not handed a port every other slot could
+  reach. `browser/<slot>` is a durable profile — its logins are what
+  warm the slot — so `release()` spares it and a human `wipe` is the
+  only deletion; `browser/golden` is an optional seed, never written
+  back to. Live frames are transient: a watching-only
+  CDP client (observation verbs only — no input, navigation, or
+  script evaluation) and a two-frame RAM ring, behind an explicit
+  viewer ask, never on disk, in the registry, or in a transcript. A
+  strict session gets no browser and no CDP URL (the strict-session rule).
+
+- **A model is a session's choice, not the config's.** The default is
+  a pin in `settings.json` (unpinned, pi takes the first model in
+  file order). A session's catalog resolves against the config
+  version it *boots*, never `active`; the switch is pi RPC
+  `set_model` — a transcript `model_change`, surviving respawn, never
+  moving a new session's default. No `--model` on the launch line:
+  it would re-assert the boot model on every respawn.

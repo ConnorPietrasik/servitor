@@ -26,94 +26,73 @@ rebuilds the dist host-side when the source hash moves. Do not hand-edit `dist/`
 
 ## Hard invariants — a build that breaks these is wrong
 
-The full list with rationale is README §Invariants. The ones that bite code
-changes:
+The list with rationale is DESIGN.md. The ones that bite code changes:
 
-1. **No caps.** No path allow-lists, no iteration/wall-clock/vision limits.
-   Reach is bounded by slot uid + read-only areas; controls are meters plus
-   human `steer()`/`abort()`.
-2. **The API authenticates no user.** The edge proxy is the gate; when
-   `SERVITOR_EDGE_KEY` is set, every request (incl. websocket upgrades —
-   fail-closed) must carry the credential the proxy injected, verified
-   constant-time. Empty/unset key = gate off (dev only; production is always
-   keyed).
-3. **The producer never awaits a client.** Dropped connections never cancel,
-   slow, or stall a run. Abort is an explicit POST, never a socket side effect.
-4. **Keys are env-only per subprocess** — never on argv, never in synced
-   config, never in a transcript or log.
-5. **The registry is the session truth**, not pi. One process per session file
-   at a time. `release()` is the *only* cleanup path (all four triggers go
-   through it); a slot is never handed out before its sweep verifies clean.
-6. **Config reaches a session only at spawn.** No hot-reload — pi does not
-   support it. Do not "fix" this. A session's boot version is recorded on
-   its registry row at spawn (a respawn — incl. after a reboot, when the
-   mount is gone — must resolve the same lower). A version dir is kept only
-   while pinned: `active`, the `.previous-active` rollback target, a
-   live row's `config_version`, or a mounted overlay lowerdir. `release()`
-   (step 6.5) and the GC tick prune the unreferenced rest — do not add a
-   retention cap or a second copy of the pin set, and never prune a version
-   a mount or a live row still names.
-7. **The live process is the transcript's authority.** Read the transcript via
-   pi RPC while the process is alive; parse the JSONL yourself only when it is
-   dead. Never reconstruct compaction state from the file.
-8. **Root reads a session file only if the session owns it.** Every
-    list/read/delete path requires `st_uid == slot.uid`, or (for a delivered
-    upload, root-owned by design) that the inode *is* the blob for the sha the
-    app computed at upload. `resolve()`+containment does not reject hardlinks.
-    One named exception: a session whose slot this host cannot resolve has no
-    uid to bind to — interactive API reads keep a dev/no-slot fallback (gate
-    inert), and the background sweep skips such sessions entirely rather than
-    read unbounded.
-9. **The UI pays for change, never for waiting.** No interval polling
-    anywhere: session file deltas and app-wide lifecycle events ride the
-    existing SSE, listings are ETag'd, sha/MIME are per-version caches only,
-    and a hidden tab closes its stream. It also pays for content only while
-    it shows it: thinking text, tool bodies (a read's pictures ride with
-    their body — mime and size when withheld, the bytes when asked), and the
-    compaction summary ride the stream only for a subscriber that named the
-    category (`?want=`) — a collapsed panel gets the size, the ring keeps the
-    full event, expanding is a resubscribe (README §14).
-10. **A strict session is a launch-line boundary.** Create-time opt-in, set
-    in the registry row, carried by the launch line itself: `--tools
-    read,grep,find,ls`, `--exclude-tools mcp__*`, `--system-prompt
-    STRICT_SYSTEM.md`, no search extension, no EXA key — the one surface
-    the agent cannot rewrite, re-applied on every respawn/probe (README §15).
-11. **A build never predates its own gate.** The image's app venv (the
-    service's interpreter; the agent toolkit keeps its own separate venv
-    for workdir scripts, not part of the app contract) is installed from
-    `pyproject.toml` (never a parallel hand-maintained pip line) and its
-    record (python version + pip freeze) is written to the manifest entry.
-    `update.sh` refuses to keep or swap an image whose record fails the
-    current pyproject (a reused candidate included), and `sync.sh` refuses
-    to stage a restart for a tree that does not import under the guest's
-    venv — it restores the previous tree and exits pre-deploy; the service
-    is never touched (README §16).
-12. **A browser is a slot resource, and its profile is durable.** One headed
-    chromium per session, started **as the slot uid** — so release step 3's uid
-    kill reaps it and there is no second cleanup path to get wrong (and an app
-    restart, which empties the children list, still reaches it: stop finds the
-    stack by uid plus argv). It belongs to the session's *process*: raised with it
-    (start, every respawn), stopped with it by the idle kill through that same
-    `stop()` — never a second teardown, and never the profile. A restart
-    re-raises only the handoff-pending browser (no timer — and no restart —
-    closes the door a human was called to); every other settled session stays
-    quiet until its first pickup raises the stack with the process, and a
-    "done, hand back" with the process reaped stops the browser through that
-    same `stop()` — nothing else would ever stop it. Display, CDP port,
-    VNC port and profile path are derived from the row's slot name, never supplied
-    by a caller; every endpoint is loopback-only and the guest firewall pins it to
-    that uid (`meta skuid`) — for `slot1`–`slot16`, the only range a browser is
-    planned for, so a wider pool gets a refusal instead of a port every other slot
-    can reach. `browser/<slot>` is a real, long-lived profile — its logins are
-    what make the slot warm for the next session — so `release()` EXCLUDES it from the owner sweep and a human
-    `wipe` is the only deletion; `browser/golden` is an optional seed, owned by
-    the `browser` user at 0700, edited only by a human and never written back
-    to. The human viewer rides the app's own port. Live frames are a second,
-    watching-only CDP client and a two-frame RAM ring — never disk, never the
-    transcript — behind an explicit ask: the preference is the viewer's, the
-    stream the session's (any viewer's off stops it for all, and a viewer that did
-    not ask never pays for another's). A strict session gets no browser and no
-    CDP URL (README §15, §17).
+- **No caps.** No path allow-lists, no iteration/wall-clock/vision limits.
+  Reach is bounded by slot uid + read-only areas; controls are meters plus
+  human `steer()`/`abort()`.
+- **The API authenticates no user.** The edge proxy is the gate; when
+  `SERVITOR_EDGE_KEY` is set, every request (incl. websocket upgrades —
+  fail-closed) must carry the credential the proxy injected, verified
+  constant-time. Empty/unset key = gate off (dev only; production is always
+  keyed).
+- **The producer never awaits a client.** Dropped connections never cancel,
+  slow, or stall a run. Abort is an explicit POST, never a socket side effect.
+- **Keys are env-only per subprocess** — never on argv, never in synced
+  config, never in a transcript or log.
+- **The registry is the session truth**, not pi. One process per session file
+  at a time. `release()` is the *only* cleanup path (all four triggers go
+  through it); a slot is never handed out before its sweep verifies clean.
+- **Config reaches a session only at spawn.** No hot-reload — pi does not
+  support it. Do not "fix" this. The boot version is recorded on the
+  registry row, so a respawn — incl. after a reboot — resolves the same
+  lower. Version retention belongs to release step 6.5 and the GC tick,
+  and their pin set is theirs alone (DESIGN.md, "Config reaches a session
+  only at spawn").
+- **The live process is the transcript's authority.** Read the transcript via
+  pi RPC while the process is alive; parse the JSONL yourself only when it is
+  dead. Never reconstruct compaction state from the file.
+- **Root reads a session file only if the session owns it.** Every
+  list/read/delete path requires `st_uid == slot.uid`, or (for a delivered
+  upload, root-owned by design) that the inode *is* the blob for the sha the
+  app computed at upload. `resolve()`+containment does not reject hardlinks.
+  One named exception: a session whose slot this host cannot resolve keeps a
+  dev/no-slot fallback on interactive reads; the background sweep skips such
+  sessions entirely rather than read unbounded.
+- **The UI pays for change, not for waiting.** No polling anywhere —
+  deltas and lifecycle events ride the existing SSE, listings are ETag'd,
+  sha/MIME are per-version caches (never re-hash or re-sniff a version a
+  cache already knows) — and the UI pays for heavy content only while it
+  shows it (a collapsed panel gets sizes). Mechanism: DESIGN.md, "The UI
+  pays for change, not for waiting".
+- **A strict session is a launch-line boundary.** Create-time opt-in, set
+  in the registry row, carried by the launch line itself: `--tools
+  read,grep,find,ls`, `--exclude-tools mcp__*`, `--system-prompt
+  STRICT_SYSTEM.md`, no search extension, no EXA key — the one surface
+  the agent cannot rewrite, re-applied on every respawn/probe (DESIGN.md,
+  "A strict session is a launch-line boundary").
+- **A build never predates its own gate.** The image's app venv is
+  installed from `pyproject.toml` (never a parallel hand-maintained pip
+  line; the agent toolkit's venv is separate and outside this contract),
+  and its record goes into the manifest: `update.sh` refuses an image
+  whose record fails the current pyproject, `sync.sh` refuses to stage a
+  restart for a tree that does not import under the guest's venv. The
+  deployed world is always one the repo's contract describes (DESIGN.md,
+  "A build never predates its own gate").
+- **A browser is a slot resource, and its profile is durable.** One headed
+  chromium per session, started **as the slot uid** — `release()`'s uid kill
+  is the only cleanup path, and stop finds the stack by uid plus argv even
+  after an app restart empties the children list. It belongs to the
+  session's process: raised with it, stopped through the same `stop()` the
+  stop button calls — never a second teardown, and never the profile.
+  Display, CDP/VNC ports and profile path derive from the row's slot name,
+  never a caller; endpoints are loopback-only and the firewall pins them to
+  that uid. `browser/<slot>` is durable (its logins warm the slot):
+  `release()` spares it and a human `wipe` is the only deletion. Live frames
+  are a watching-only CDP client (observation verbs only) and a RAM ring —
+  never disk, registry, or transcript. A strict session gets no browser and
+  no CDP URL (DESIGN.md, "A strict session is a launch-line boundary" and
+  "A browser is a slot resource").
 
 ## Coding contracts (enforced by `make check`: AST + parse lint + pyflakes)
 
@@ -184,31 +163,8 @@ changes:
 
 ## Never
 
-- Put credentials in the guest or on any argv.
-- Add capability caps, path allow-lists, or rate/iteration limits.
-- Give the app a way to trust a client-sent edge credential when a key is set.
-- Let session cleanup bypass `release()`.
-- Prune a config version a mounted lower or a live row still pins (or
-  `active` / `.previous-active`): the pin set is release step 6.5's, and a
-  mount outlives the process and the app.
-- Parse the transcript JSONL while a session process is alive.
-- Switch a model by writing a transcript entry, resolve a session's catalog
-  against `active` instead of the version it booted, or put `--model` on the
-  launch line (it re-asserts the boot model on every respawn).
-- Start, restart, or kill a browser as anyone but its slot uid, or take a
-  browser endpoint from a caller instead of deriving it from the row's slot.
-- Sweep or delete a browser profile outside `wipe`: `release()` spares
-  `browser/<slot>` because those logins are the slot's, and nothing else may
-  un-make them.
-- Let the frame watcher send anything but observation: `Target.*`, `Page.enable`,
-  `Page.startScreencast`/`…FrameAck`/`…stopScreencast`, `setWebLifecycleState`,
-  and `Page.getLayoutMetrics`/`Page.captureScreenshot` (the frame it takes itself,
-  because Chrome sends none until a page paints). Never input, navigation, or
-  script evaluation — and never a frame on disk, in the registry, or in a
-  transcript.
-- Chown a shared (nlink > 1) inode to a slot, or read/serve a session file the
-  session's uid does not own.
-- Poll from the UI, or re-hash/re-sniff a file version a cache already knows.
-- Install the app venv from a hand-maintained pip list, or ship an image
-  whose app does not import under its own venv (the build's smoke is the
-  gate — a failure is a build failure, not a guest crash-loop).
+- Chown a shared (nlink > 1) inode to a slot.
+- Switch a model by writing a transcript entry, resolve a catalog against
+  `active` instead of the version it booted, or put `--model` on the launch
+  line (it re-asserts the boot model on every respawn) — DESIGN.md, "A
+  model is a session's choice, not the config's".

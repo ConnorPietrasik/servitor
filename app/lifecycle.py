@@ -1452,8 +1452,9 @@ class Lifecycle:
         cls, branch: list[dict[str, Any]]
     ) -> Optional[dict[str, Any]]:
         """The last model_change on the branch — for a dead process the file
-        is the answer (invariant 11 allows the read precisely because it is
-        dead)."""
+        is the answer (DESIGN.md, "The live process is the transcript's
+        authority": reading the file is allowed precisely because the
+        process is dead)."""
         for entry in reversed(branch):
             if entry.get("type") == "model_change":
                 return cls._model_ref(entry)
@@ -2356,7 +2357,7 @@ class Lifecycle:
             try:
                 # one state read serves both the fork's file sync and the
                 # model: the live process is the transcript's authority
-                # (README invariant 11) — its get_state wins over the
+                # (DESIGN.md) — its get_state wins over the
                 # branch's last switch, a resume pi could not honor having
                 # fallen back
                 st = await driver.get_state()
