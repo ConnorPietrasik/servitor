@@ -26,8 +26,9 @@ VENV_STAMP := .venv/.stamp_$(PYVER)
 # default — a missing selection fails loud inside the suite). Source the
 # repo .env the way the deploy scripts do — only strict KEY=value lines
 # (cf. deploy/update.sh) — so the targets need no exported env. The temp
-# file keeps this POSIX-sh safe (no process substitution).
-ENV_LOAD := if [ -f .env ]; then set -a; grep -E '^[A-Za-z_][A-Za-z0-9_]*=' ./.env > .env.sh; . ./.env.sh; rm -f ./.env.sh; set +a; fi
+# file keeps this POSIX-sh safe (no process substitution) and mktemp keeps
+# the keys out of the tracked tree and out from under concurrent runs.
+ENV_LOAD := if [ -f .env ]; then set -a; tmp=$$(mktemp); grep -E '^[A-Za-z_][A-Za-z0-9_]*=' ./.env > "$$tmp"; . "$$tmp"; rm -f "$$tmp"; set +a; fi
 
 .PHONY: venv check test test-stage2 sandbox-smoke guest sync pull update doctor deploy
 

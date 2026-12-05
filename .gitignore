@@ -1,5 +1,6 @@
 # secrets — never in git
 .env
+.env.sh
 
 # python
 .venv/
