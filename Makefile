@@ -1,7 +1,9 @@
 # Servitor — gates.
 #
 # Gate vocabulary:
-#   check          contract + python lint (fast once the venv exists; needs venv)
+#   check          contract + python lint + UI type-check (fast once the
+#                  venv exists; needs venv; the UI check loud-skips without
+#                  ui/node_modules)
 #   test           unit + conformance vs mock router (conformance
 #                  loud-skips without root)
 #   test-stage2    lifecycle drills over the stdio app (root, server)
@@ -30,7 +32,7 @@ VENV_STAMP := .venv/.stamp_$(PYVER)
 # the keys out of the tracked tree and out from under concurrent runs.
 ENV_LOAD := if [ -f .env ]; then set -a; tmp=$$(mktemp); grep -E '^[A-Za-z_][A-Za-z0-9_]*=' ./.env > "$$tmp"; . "$$tmp"; rm -f "$$tmp"; set +a; fi
 
-.PHONY: venv check test test-stage2 sandbox-smoke guest sync pull update doctor deploy
+.PHONY: venv check check-ui test test-stage2 sandbox-smoke guest sync pull update doctor deploy
 
 $(VENV_STAMP): pyproject.toml
 	$(PY_BOOT) -m venv .venv
@@ -40,11 +42,25 @@ $(VENV_STAMP): pyproject.toml
 
 venv: $(VENV_STAMP)
 
-## contract + python lint (env names, no hardcoded address/port/path,
-## route parse, agent-config sanity, pyflakes over app/ test/ deploy/)
-check: venv
+## contract + python lint + UI type-check (env names, no hardcoded
+## address/port/path, route parse, agent-config sanity, pyflakes over
+## app/ test/ deploy/, tsc --noEmit over ui/)
+check: venv check-ui
 	$(PY) test/check_contract.py
 	$(PY) test/lint_python.py
+
+## UI type-check. Loud-skip without a usable ui/node_modules (the tsc
+## binary, not just the dir — a half-installed tree must not fail cryptic):
+## npm ci is a network step and `make check` stays offline-capable —
+## sync.sh/build.sh still build and certify the dist, so a break surfaces
+## at the first sync, not silently.
+check-ui:
+	@if [ -x ui/node_modules/.bin/tsc ]; then \
+	  ( cd ui && ./node_modules/.bin/tsc --noEmit ) \
+	    && echo "check-ui: tsc --noEmit clean"; \
+	else \
+	  echo "check-ui: LOUD-SKIP — no usable ui/node_modules/.bin/tsc; run (cd ui && npm ci) for a real UI gate" >&2; \
+	fi
 
 ## unit + conformance vs mock router (needs pi install into a
 ## scratch prefix — the runner handles it; version-parameterized per .env)

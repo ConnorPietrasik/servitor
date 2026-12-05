@@ -83,7 +83,8 @@ Dev happens in a plain checkout (no root needed):
 ```bash
 cp .env.example .env   # fill in per deploy/README.md
 make venv
-make check             # contract + python lint
+make check             # contract + python lint + UI type-check (loud-skips
+                       # the UI step without ui/node_modules)
 make test              # unit + conformance vs the mock router
                        # (conformance loud-skips without root)
 ```

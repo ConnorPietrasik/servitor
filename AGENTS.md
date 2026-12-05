@@ -11,7 +11,8 @@ per session, setuid to a slot uid from a static pool of 16.
 ```bash
 cp .env.example .env   # if no .env; fill in per deploy/README.md
 make venv              # file-backed venv (stamped; rebuilds only on dep/interpreter change)
-make check             # contract + python lint — run after ANY change; fast, no root
+make check             # contract + python lint + UI type-check (loud-skips the UI
+                       #  step without ui/node_modules) — run after ANY change; fast, no root
 make test              # unit + conformance vs the mock router
 ```
 
@@ -20,7 +21,9 @@ make test              # unit + conformance vs the mock router
 a suite fails, grep and page the file for the deep context instead of
 re-running the suite to see what the tail cut off.
 
-UI changes: `cd ui && npm ci && npm run build` (build is `tsc --noEmit && vite build`).
+UI changes: `make check` type-checks the UI (`tsc --noEmit`, loud-skips without
+`ui/node_modules`); the full build is `cd ui && npm ci && npm run build`
+(build is `tsc --noEmit && vite build`).
 `ui/dist/` and `ui/.ui-src-sha` are git-ignored build outputs; `deploy/sync.sh`
 rebuilds the dist host-side when the source hash moves. Do not hand-edit `dist/`.
 
