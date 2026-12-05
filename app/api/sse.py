@@ -144,6 +144,9 @@ class SseHub:
         """
         mc = self._min_consumed()
         if mc:
+            # (watermarks are clamped to latest at subscribe, so mc is
+            # always below the newest id: this can never pop the last —
+            # the hold gap_before() relies on)
             while self._ring and self._ring[0].id <= mc:
                 old = self._ring.popleft()
                 self._bytes -= old.nbytes
@@ -178,7 +181,11 @@ class SseHub:
         gap = after_id > self._latest_id or (
             bool(self._ring) and self._ring[0].id > start
         )
-        self._consumers[sub] = max(after_id, 0)
+        # a position past the head has seen everything this hub ever
+        # issued: clamp, because consume() only raises — an unclamped
+        # watermark pins the eviction floor above the head and drains
+        # the ring with no gap ever firing (gap_before is False empty).
+        self._consumers[sub] = min(max(after_id, 0), self._latest_id)
         return sub, [e for e in self._ring if e.id >= start], gap
 
     def gap_before(self, cursor: int) -> bool:

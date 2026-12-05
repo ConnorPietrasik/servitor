@@ -13,6 +13,13 @@ the API — the hub never blocks it or the run.
 from __future__ import annotations
 
 import asyncio
+import json
+import pathlib
+import subprocess
+import sys
+import textwrap
+
+import pytest
 
 from app.api.sse import EVENT_BUFFER_CAP, SseHub
 
@@ -62,6 +69,92 @@ def test_subscribe_past_the_hubs_own_latest_is_a_gap():
     assert hub.subscribe(after_id=5)[2] is False  # exactly latest: wait
     # a fresh client on a fresh hub is no gap (start from the beginning):
     assert SseHub("s3").subscribe(after_id=0)[2] is False
+
+
+def test_subscribe_past_latest_does_not_poison_the_eviction_floor():
+    """A position past the head must not become the eviction floor.
+
+    consume() only raises, so an unclamped watermark above latest_id
+    pins _min_consumed() above every id the hub ever issues: the
+    consumer pass of _evict() then drains the ring on every publish,
+    gap_before() is False on the emptied ring, and the stream is
+    silenced forever (heartbeats only) while its events are lost.
+    Sole consumer — a lower-watermark subscriber would mask the
+    poison by dropping the floor back down."""
+    hub = SseHub("s1")
+    sub, _, gap = hub.subscribe(after_id=999)
+    assert gap is True
+    for i in range(6):
+        hub.publish("t", {"i": i})
+    assert hub._consumers[sub] <= hub.latest_id
+    assert len(hub._ring) == 6, "a poisoned floor must not drain the ring"
+    assert len(hub.events_after(0)) == 6
+
+
+# The e2e stream scenario runs in a SUBPROCESS with a timeout: against a
+# poisoned eviction floor the stream busy-loops the event loop (on an
+# emptied ring wait_new returns at once and there is nothing to deliver),
+# so an in-process version of this test would hang instead of failing.
+_DELIVER_SCRIPT = textwrap.dedent("""
+    import asyncio, json
+    from app.api.sse import SseHub, stream_events
+
+    async def scenario():
+        hub = SseHub("s1")
+        sub, replay, gap = hub.subscribe(after_id=999)
+        frames = []
+
+        async def never_disconnect():
+            return False
+
+        async def drive():
+            async for fr in stream_events(
+                hub, sub, 999, replay, gap, never_disconnect, 0.05
+            ):
+                frames.append([fr[0], fr[1], fr[2]])
+
+        task = asyncio.create_task(drive())
+        await asyncio.sleep(0)
+        for i in range(4):
+            hub.publish("tick", {"i": i})
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
+        while loop.time() < deadline:
+            # count event frames only — heartbeats must not satisfy this
+            if sum(1 for f in frames if f[2] is not None) >= 4:
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        print(json.dumps(frames))
+
+    asyncio.run(scenario())
+""")
+
+
+def test_poisoned_subscribe_still_delivers_its_stream():
+    """End-to-end: the sole consumer that subscribed past the head gets
+    its gap frame, then every event published after it."""
+    root = str(pathlib.Path(__file__).resolve().parents[2])
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _DELIVER_SCRIPT],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            "stream never delivered: the eviction floor is poisoned "
+            "(the drive task busy-loops the event loop)"
+        )
+    assert proc.returncode == 0, proc.stderr
+    frames = json.loads(proc.stdout)
+    assert frames[0][0] == "gap"
+    event_ids = [f[2] for f in frames[1:] if f[2] is not None]
+    assert event_ids == [1, 2, 3, 4], (
+        "every event published after the gap frame must be delivered"
+    )
 
 
 def test_consumer_count_tracks_live_consumers():
