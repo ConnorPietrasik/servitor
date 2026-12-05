@@ -96,8 +96,6 @@ class Config:
     bind: str  # ingress address; no default — env-only
     port: int  # the one published port; no default — env-only
     edge_key: str | None  # None/empty = gate off (dev/standalone — the bind is the control)
-    edge_subnet: str | None  # None = dev loopback
-    ops_subnet: str | None  # None = dev loopback
     browser_origin: str | None  # the one browser origin (CORS allow-list); None = API-only
     # state volume root (local, non-overlay fs); from the --state flag
     root: str
@@ -172,8 +170,6 @@ def load_http_config(env: Mapping[str, str] | None = None, *, root: str) -> Conf
         bind=_require(env, "SERVITOR_BIND"),
         port=port,
         edge_key=_optional(env, "SERVITOR_EDGE_KEY"),
-        edge_subnet=_optional(env, "SERVITOR_EDGE_SUBNET"),
-        ops_subnet=_optional(env, "SERVITOR_OPS_SUBNET"),
         browser_origin=_optional(env, "SERVITOR_BROWSER_ORIGIN"),
         root=root,
         gc_idle_days=_int(env, "SERVITOR_GC_IDLE_DAYS", 14),
