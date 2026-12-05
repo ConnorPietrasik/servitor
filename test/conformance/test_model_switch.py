@@ -65,12 +65,12 @@ async def test_switch_survives_the_idle_kill(harness):
     launch line carries no --model."""
     live = await harness.start_session()
     await harness.prompt_and_settle(live, "CODEWORD: pinned")
-    await live.driver.set_model("omnissiah-qfn", "Qwen3.8-Flash-Next")
+    await live.driver.set_model("omnissiah-tp4", "Qwen3.8-Flash-Next")
 
     live2 = await harness.respawn(live)
     st = await live2.driver.get_state()
     assert (st["model"]["provider"], st["model"]["id"]) == (
-        "omnissiah-qfn", "Qwen3.8-Flash-Next")
+        "omnissiah-tp4", "Qwen3.8-Flash-Next")
     assert "--model" not in live2.driver.launch.argv
     await harness.release(live2)
 
@@ -80,7 +80,7 @@ async def test_a_switch_never_moves_the_default(harness):
     what a NEW session boots."""
     live = await harness.start_session()
     await harness.prompt_and_settle(live, "CODEWORD: switch me")
-    await live.driver.set_model("omnissiah-27b-1", "Qwen3.8-27B")
+    await live.driver.set_model("omnissiah-tp2-1", "Qwen3.8-27B")
     await harness.release(live)
 
     fresh = await harness.start_session()
@@ -105,7 +105,7 @@ async def test_a_strict_session_switches_too(harness):
     live = await harness.start_session(strict=True)
     argv = " ".join(live.driver.launch.argv)
     assert "--model" not in argv and "--tools" in argv
-    await live.driver.set_model("omnissiah-qfn", "Qwen3.8-Flash-Next")
+    await live.driver.set_model("omnissiah-tp4", "Qwen3.8-Flash-Next")
     st = await live.driver.get_state()
     assert st["model"]["id"] == "Qwen3.8-Flash-Next"
     await harness.release(live)

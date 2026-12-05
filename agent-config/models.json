@@ -18,54 +18,84 @@
         }
       ]
     },
-    "omnissiah-27b": {
-      "baseUrl": "https://27b.pietrasik.top/v1",
+    "omnissiah-tp2": {
+      "baseUrl": "https://tp2.pietrasik.top/v1",
       "api": "openai-completions",
       "apiKey": "$OMNISSIAH_API_KEY",
       "models": [
         {
           "id": "Qwen3.8-27B",
-          "name": "Qwen3.8-27B @ 27b",
+          "name": "Qwen3.8-27B @ tp2",
           "input": [
             "text",
             "image"
           ],
           "contextWindow": 250000,
           "maxTokens": 200000
+        },
+        {
+          "id": "Qwen4-35B",
+          "name": "Qwen4-35B @ tp2",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 500000,
+          "maxTokens": 500000
         }
       ]
     },
-    "omnissiah-27b-1": {
-      "baseUrl": "https://27b-1.pietrasik.top/v1",
+    "omnissiah-tp2-1": {
+      "baseUrl": "https://tp2-1.pietrasik.top/v1",
       "api": "openai-completions",
       "apiKey": "$OMNISSIAH_API_KEY",
       "models": [
         {
           "id": "Qwen3.8-27B",
-          "name": "Qwen3.8-27B @ 27b-1",
+          "name": "Qwen3.8-27B @ tp2-1",
           "input": [
             "text",
             "image"
           ],
           "contextWindow": 250000,
           "maxTokens": 200000
+        },
+        {
+          "id": "Qwen4-35B",
+          "name": "Qwen4-35B @ tp2-1",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 500000,
+          "maxTokens": 500000
         }
       ]
     },
-    "omnissiah-27b-2": {
-      "baseUrl": "https://27b-2.pietrasik.top/v1",
+    "omnissiah-tp2-2": {
+      "baseUrl": "https://tp2-2.pietrasik.top/v1",
       "api": "openai-completions",
       "apiKey": "$OMNISSIAH_API_KEY",
       "models": [
         {
           "id": "Qwen3.8-27B",
-          "name": "Qwen3.8-27B @ 27b-2",
+          "name": "Qwen3.8-27B @ tp2-2",
           "input": [
             "text",
             "image"
           ],
           "contextWindow": 250000,
           "maxTokens": 200000
+        },
+        {
+          "id": "Qwen4-35B",
+          "name": "Qwen4-35B @ tp2-2",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 500000,
+          "maxTokens": 500000
         }
       ]
     },
@@ -96,8 +126,8 @@
         }
       ]
     },
-    "omnissiah-qfn": {
-      "baseUrl": "https://flashnext.pietrasik.top/v1",
+    "omnissiah-tp4": {
+      "baseUrl": "https://tp4.pietrasik.top/v1",
       "api": "openai-completions",
       "apiKey": "$OMNISSIAH_API_KEY",
       "models": [
