@@ -182,10 +182,6 @@ class Registry:
         row = cur.fetchone()
         return row["value"] if row else None
 
-    def get_versions(self) -> dict[str, str]:
-        cur = self.db.execute("SELECT key, value FROM versions")
-        return {r["key"]: r["value"] for r in cur.fetchall()}
-
     # -- rows ---------------------------------------------------------------
 
     @staticmethod

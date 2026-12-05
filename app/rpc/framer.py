@@ -24,15 +24,6 @@ OnRecord = Callable[[dict[str, Any]], Any]
 OnParseError = Callable[[int, str], Any]
 
 
-class FramingError(RuntimeError):
-    """A record failed to decode as JSON (logged, never crashes the loop)."""
-
-    def __init__(self, record_no: int, detail: str):
-        super().__init__(f"record {record_no}: {detail}")
-        self.record_no = record_no
-        self.detail = detail
-
-
 class LFFramer:
     """Accumulates bytes and emits LF-terminated JSON records."""
 
@@ -86,26 +77,6 @@ class LFFramer:
     def pending(self) -> bytes:
         """Undelivered tail (diagnostics only — a live pi always LF-terminates)."""
         return bytes(self._buf)
-
-
-async def read_stream(
-    reader,
-    on_record: OnRecord,
-    on_parse_error: OnParseError | None = None,
-    chunk_size: int = 65536,
-) -> None:
-    """Drain an asyncio StreamReader through an LFFramer until EOF.
-
-    Returns on EOF. Callers must keep reading stdout continuously (a client
-    that stops reading can stall pi when the pipe buffer fills — rpc.md).
-    """
-    framer = LFFramer(on_record, on_parse_error)
-    while True:
-        chunk = await reader.read(chunk_size)
-        if not chunk:
-            framer.feed_bytes(b"")  # no-op; keep the code path explicit
-            return
-        framer.feed_bytes(chunk)
 
 
 def encode_command(cmd: dict[str, Any]) -> bytes:

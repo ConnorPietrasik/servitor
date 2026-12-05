@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import pwd
 from dataclasses import dataclass
-from typing import Iterator
 
 from app.iso.layout import SLOT_HOME, SLOT_NAMES
 
@@ -72,9 +71,6 @@ class SlotPool:
 
     def __init__(self, names: tuple[str, ...] | None = None) -> None:
         self.slots: dict[str, Slot] = {n: discover_slot(n) for n in (names or SLOT_NAMES)}
-
-    def __iter__(self) -> Iterator[Slot]:
-        return iter(self.slots.values())
 
     def get(self, name: str) -> Slot:
         return self.slots[name]

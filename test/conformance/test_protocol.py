@@ -21,17 +21,6 @@ import asyncio
 import pytest
 
 
-def _last_assistant_text(live) -> str:
-    msgs = [e["message"] for e in live.events if e.get("type") == "message_end"]
-    assistant = [m for m in msgs if m.get("role") == "assistant"]
-    if not assistant:
-        return ""
-    content = assistant[-1].get("content")
-    if isinstance(content, list):
-        return "".join(b.get("text", "") for b in content if b.get("type") == "text")
-    return str(content or "")
-
-
 async def test_prompt_disposition_started_settles(harness):
     live = await harness.start_session()
     disp = await harness.prompt_and_settle(live, "hello")
@@ -111,7 +100,7 @@ async def test_agent_end_is_not_settle(harness):
     await harness.release(live)
 
 
-async def test_wait_settled_never_hangs_on_dead_process(harness):
+async def test_settle_waiter_never_hangs_on_dead_process(harness):
     """A dead process never settles: the waiter raises SpawnFailure (no
     cap, no silent hang — the run's liveness is the driver's fact)."""
     from app.rpc.session import SpawnFailure

@@ -361,11 +361,6 @@ def ensure_lib_bind(sp: SessionMountPaths, state: StatePaths) -> list[MountOp]:
     return [op]
 
 
-def execute_mounts(ops: list[MountOp]) -> None:
-    for op in ops:
-        op.mount()
-
-
 def session_mount_ops(
     sp: SessionMountPaths, mounted: set[str] | None = None
 ) -> list[MountOp]:
@@ -474,10 +469,6 @@ def overlay_lower_dir(mountpoint: str) -> str | None:
                     if opt.startswith("lowerdir="):
                         return opt[len("lowerdir="):]
     return None
-
-
-async def aexecute_mounts(ops: list[MountOp]) -> None:
-    await asyncio.to_thread(execute_mounts, ops)
 
 
 async def aunmount_all(ops: list[MountOp]) -> list[str]:

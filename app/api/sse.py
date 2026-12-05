@@ -277,10 +277,6 @@ class SseHub:
         return self._latest_id
 
     @property
-    def oldest_id(self) -> int:
-        return self._ring[0].id if self._ring else 0
-
-    @property
     def buffered_bytes(self) -> int:
         return self._bytes
 

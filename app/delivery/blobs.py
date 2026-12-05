@@ -43,10 +43,6 @@ from app.iso.layout import StatePaths
 log = logging.getLogger("servitor.delivery.blobs")
 
 
-class BlobError(RuntimeError):
-    pass
-
-
 def _fsync_dir(path: str) -> None:
     """Best-effort durability for a rename/link (the state volume is a real
     disk, and an upload that survives its own fsync should not be able to

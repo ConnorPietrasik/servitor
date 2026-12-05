@@ -536,24 +536,6 @@ class PiSession:
         if not res.success:
             raise PromptRejected("abort", res.error or "unknown error")
 
-    async def wait_settled(self, *, timeout: float | None = None) -> bool:
-        """Wait for agent_settled; return the ``aborted`` flag. Raises
-        SpawnFailure if the process dies first. ``timeout=None`` waits
-        forever (no caps — the human controls the run).
-
-        For a prompt whose run may finish before this call, install the
-        waiter with :meth:`settle_waiter` BEFORE sending the prompt;
-        :meth:`prompt_and_wait_settled` does that in one call.
-        """
-        fut = self.settle_waiter()
-        try:
-            if timeout is None:
-                return await fut
-            return await asyncio.wait_for(fut, timeout)
-        except asyncio.TimeoutError:
-            self._settled_waiters.remove(fut)
-            raise
-
     def settle_waiter(self) -> asyncio.Future[bool]:
         """Install an agent_settled waiter (before prompting, to be
         race-free). Resolves with the aborted flag; raises SpawnFailure
@@ -742,16 +724,3 @@ class PiSession:
                 pass
         self._tasks.clear()
 
-    def classify_exit(self) -> str:
-        """Exit classification for the meters: signal 9 = killed (OOM
-        under MemoryMax unless the ladder did it); 0 = clean; else crash."""
-        if self._exit_code is None:
-            return "running"
-        if self._exit_code == 0:
-            return "clean"
-        if self._exit_code < 0:
-            sig = -self._exit_code
-            if sig == 9:
-                return "killed (signal 9 — OOM under MemoryMax unless the ladder did it)"
-            return f"killed (signal {sig})"
-        return f"crash (exit {self._exit_code})"

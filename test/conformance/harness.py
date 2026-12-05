@@ -360,15 +360,6 @@ class _FakeHooks:
         }
 
 
-def require_root() -> None:
-    if os.geteuid() != 0:
-        raise HarnessError(
-            "this test needs root (mounts/setuid/sweep). Run under the root"
-            " make targets as root (sudo make <target>) — never silently"
-            " skipped."
-        )
-
-
 def require_root_or_skip(what: str) -> None:
     """Loud-skip seam for fixtures (the suite names what it could not run;
     the root make targets on the server are always run as root)."""
