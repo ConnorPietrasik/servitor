@@ -37,10 +37,12 @@ supporting evidence, never the only copy of anything readable.
 
 ## Learnings travel with it
 
-Anything verified about the *board* went to `outbox/learnings/<host>.md`
-(`learning.md`). Ask for that file to be kept alongside the dossier — one extra
-tap, and it is the difference between the next application starting from notes and
-starting from scratch.
+Anything verified about the *board* is recorded with `learn.mjs add` into
+`outbox/learnings/ledger.jsonl` (`learning.md`) — the app sweeps it into the
+human's review queue on its own, so the note survives this session without
+anyone keeping a file. At the end of the run, mention what is waiting in
+**Findings**: the human's accept there is what makes a note durable for
+every session.
 
 ## Capture (`<skill>/scripts/capture-posting.mjs`)
 

@@ -204,7 +204,7 @@ def test_row_dict_carries_the_browser_fields(tmp_path):
     reg = _Registry(_row(browser=True))
     lc = _lc(reg)
     reg.set_browser_handoff(SID, "login expired")
-    d = _row_dict(reg.get(SID), lc)
+    d = _row_dict(reg.get(SID), lc, 0)
     assert d["browser"] is True
     assert d["browser_handoff"] == "login expired"
 

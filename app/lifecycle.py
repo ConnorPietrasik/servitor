@@ -4,6 +4,7 @@ No wall-clock/iteration/token caps."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import stat
@@ -34,6 +35,7 @@ from app.api.transcript import (
 )
 from app.delivery.usage import UsageMeter
 from app.delivery.watch import FileWatch
+from app.learn import Learnings
 from app import naming
 from app.registry import (
     ALLOCATED,
@@ -101,6 +103,8 @@ GLOBAL_EVENTS = (
     "file_deleted",
     "file_renamed",
     "keep_deleted",
+    "learnings_staged",
+    "learnings_changed",
     "session_renamed",
     "update_applying",
     "update_restarted",
@@ -294,6 +298,8 @@ class Lifecycle:
         self.events = EventFeed(hub_getter=self.hub, global_hub=self.global_hub)
         self.files = FileWatch(cfg.stable_grace_sec)
         self.usage = UsageMeter(cfg.state.root)
+        # the learning queue (app/learn.py)
+        self.learnings = Learnings(cfg.registry, cfg.state, cfg.delivery)
         self._files_task: Optional[asyncio.Task] = None
         self.hooks = LifecycleHooks(cfg.registry, cfg.pool, self.events)
         self._probe_locks: dict[tuple[str, str], asyncio.Future] = {}
@@ -1899,6 +1905,82 @@ class Lifecycle:
         except Exception:
             return None
 
+    def ingest_learnings(self, session_id: str, entries: list[dict]) -> bool:
+        """Queue what a gated read found; fire the badge event when the queue
+        moved. Loop-thread only: the registry is loop-bound.
+        """
+        before = self.cfg.registry.pending_learning_count(session_id)
+        new, moved = self.learnings.record(session_id, entries)
+        pending = self.cfg.registry.pending_learning_count(session_id)
+        if moved or pending != before:
+            # counts, not entries: the queue is one ETag'd fetch away
+            self.events.add(
+                session_id,
+                "learnings_staged",
+                json.dumps(
+                    {
+                        "new": new,
+                        "pending": pending,
+                        # the GLOBAL pending count — the badge total
+                        "pending_total": self.cfg.registry.learning_counts()["pending"],
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+            return True
+        return False
+
+    async def sweep_learnings(self, session_id: str, uid: int | None) -> bool:
+        """One session's staged ledger: read off-loop, queue here. Release calls
+        it before teardown — the outbox goes with the session. A ledger whose
+        bytes have not moved since the last ingest is not re-read: a re-read
+        would re-stamp the rows for nothing.
+        """
+        sig = self.learnings.staged_due(session_id)
+        if sig is None:
+            return False
+        entries = await asyncio.to_thread(
+            self.learnings.read_staged, session_id, uid
+        )
+        moved = self.ingest_learnings(session_id, entries or [])
+        self.learnings.mark_ingested(session_id, sig)
+        return moved
+
+    async def learnings_tick(self) -> list[str]:
+        """Ingest every live session's staged ledger. A session whose slot uid
+        cannot be resolved is skipped; unlike files_tick, no subscriber is
+        required — a fact is queued even when no one is watching. A ledger
+        whose version stamp (dev/inode/size/mtime) has not moved since the
+        last ingest is not read at all — the queue rows, and with them the
+        listing's ETag, only move when the bytes do.
+        """
+        if self.shutting_down:
+            return []
+        items: list[tuple[str, int, tuple]] = []
+        for row in self.cfg.registry.list_sessions(include_released=False):
+            if row.state not in (ALLOCATED, LIVE):
+                continue
+            uid = self._slot_uid(row.slot)
+            if uid is None:
+                continue
+            sig = self.learnings.staged_due(row.id)
+            if sig is None:
+                continue
+            items.append((row.id, uid, sig))
+        if not items:
+            return []
+        got = await asyncio.to_thread(
+            self.learnings.read_staged_all, [(sid, uid) for sid, uid, _ in items]
+        )
+        changed: list[str] = []
+        for sid, _uid, sig in items:
+            if self.ingest_learnings(sid, got.get(sid) or []):
+                changed.append(sid)
+            # mark even a read that found nothing: an empty ledger is not
+            # news, and re-reading it every tick is pure cost
+            self.learnings.mark_ingested(sid, sig)
+        return changed
+
     async def files_tick(self) -> list[str]:
         """Sweep the outboxes someone is actually watching; publish deltas.
         A session is swept only while its hub has a subscriber. Metadata
@@ -2178,6 +2260,10 @@ class Lifecycle:
                 await self.gc_tick()
             except Exception:
                 log.exception("gc tick failed")
+            try:
+                await self.learnings_tick()
+            except Exception:
+                log.exception("learning ledger sweep failed")
 
     async def gc_tick(self) -> list[str]:
         """Release sessions idle > gc_idle_days (not stable, no run in
@@ -2858,6 +2944,15 @@ class Lifecycle:
         # scratch/<sid> (the teardown record is the table, not the entry)
         sp = live.sp if live is not None else SessionMountPaths.for_session(
             session_id, str(self.cfg.state.scratch))
+        try:
+            await self.sweep_learnings(session_id, self._slot_uid(row.slot))
+        except Exception:
+            # the queue's last chance to catch the ledger — but a failed
+            # ingest must never block the one cleanup path
+            log.exception("learning ingest before release failed")
+        # the ledger goes with the session: the ingest map must not keep
+        # its stamp for a sid that will never be swept again
+        self.learnings.forget_staged(session_id)
         outcome = await release_session(
             session_id=session_id,
             slot=slot,

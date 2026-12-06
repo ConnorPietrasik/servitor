@@ -45,7 +45,11 @@ function bytesLine(s: SessionRow, u: UsageResp | null): string | null {
 function confirmDetail(s: SessionRow, u: UsageResp | null): string {
   const held = bytesLine(s, u);
   const swept = held?.includes("held") ? ` (${held})` : "";
-  return `${s.display_name || s.id.slice(0, 8)}\n\nReleased now: any active run is aborted, and its files${swept} and transcript are deleted. Files you kept (the kept shelf) survive.`;
+  const notes =
+    s.learnings_pending > 0
+      ? ` Its ${s.learnings_pending} field note(s) stay in the findings queue (they are not files).`
+      : "";
+  return `${s.display_name || s.id.slice(0, 8)}\n\nReleased now: any active run is aborted, and its files${swept} and transcript are deleted. Files you kept (the kept shelf) survive.${notes}`;
 }
 
 function stateChip(s: SessionRow): { label: string; cls: string } {
@@ -174,11 +178,26 @@ export default function Sessions() {
     }
   }
 
+  // the badge costs no fetch: the rows already carry the count
+  const waiting = (rows ?? []).reduce((n, s) => n + (s.learnings_pending ?? 0), 0);
+
   return (
     <div className="page">
       <header className="topbar">
         <h1>Servitor</h1>
         <div className="actions">
+          <Link
+            className="btn ghost"
+            to="/learnings"
+            title="field notes the agents recorded — waiting for you to accept or refuse"
+          >
+            findings
+            {waiting > 0 && (
+              <span className="chip warn sm-chip" style={{ marginLeft: 6 }}>
+                {waiting}
+              </span>
+            )}
+          </Link>
           <Link className="btn ghost" to="/kept" title="files you kept past their session">
             kept
           </Link>
@@ -229,6 +248,15 @@ export default function Sessions() {
                     </span>
                   )}
                   {s.stable && <span className="chip stable" title="stable pin">📌</span>}
+                  {s.learnings_pending > 0 && (
+                    <Link
+                      className="chip warn"
+                      to="/learnings"
+                      title={`${s.learnings_pending} field note(s) this session recorded, waiting for you`}
+                    >
+                      🧠 {s.learnings_pending}
+                    </Link>
+                  )}
                   {s.browser && (
                     <span
                       className={`chip browser ${s.browser_handoff ? "handoff" : ""}`}

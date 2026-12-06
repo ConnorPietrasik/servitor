@@ -37,6 +37,9 @@ def _client(tmp_path, monkeypatch, *, edge_key: str | None = KEY):
         registry=SimpleNamespace(
             get=lambda sid: None,
             list_sessions=lambda include_released: [],
+            # the sessions list carries each row's pending-learning badge
+            pending_learning_counts=lambda: {},
+            pending_learning_count=lambda sid: 0,
         ),
         lc=SimpleNamespace(live={}),
         boot_report=0,

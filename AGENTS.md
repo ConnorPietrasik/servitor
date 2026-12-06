@@ -52,6 +52,14 @@ The list with rationale is DESIGN.md. The ones that bite code changes:
   lower. Version retention belongs to release step 6.5 and the GC tick,
   and their pin set is theirs alone (DESIGN.md, "Config reaches a session
   only at spawn").
+- **A learned fact is a proposal until a human accepts it.** The agent stages
+  one line per fact in its own `outbox/learnings/ledger.jsonl`; the app queues
+  it in the registry (the id is the hash of the fact, so a repeat is evidence,
+  not a second row); only a human's accept in the UI publishes it — through the
+  store — to `lib/jobs/apply/learnings/<host>.jsonl`, which every session reads
+  read-only at `./lib`. There is no CLI or git promotion path, and the guest
+  commits nothing. DESIGN.md, "A learned fact is a proposal until a human
+  accepts it".
 - **The live process is the transcript's authority.** Read the transcript via
   pi RPC while the process is alive; parse the JSONL yourself only when it is
   dead. Never reconstruct compaction state from the file.
@@ -138,7 +146,7 @@ The list with rationale is DESIGN.md. The ones that bite code changes:
 
 | path | what |
 |---|---|
-| `app/` | the guest-side app: `api/` (FastAPI, SSE, transcript, browser viewer WS), `iso/` (mounts, slots, spawn, sweep, release, config swap, model catalog, per-slot browser pool), `rpc/` (pi driver, framer, launch), `delivery/` (staging→blob store, keep shelf, library save, file watch, byte meters), `lifecycle.py`, `registry.py`, `doctor.py` |
+| `app/` | the guest-side app: `api/` (FastAPI, SSE, transcript, browser viewer WS), `iso/` (mounts, slots, spawn, sweep, release, config swap, model catalog, per-slot browser pool), `rpc/` (pi driver, framer, launch), `delivery/` (staging→blob store, keep shelf, library save, file watch, byte meters), `lifecycle.py`, `registry.py`, `learn.py` (the learning queue), `doctor.py` |
 | `ui/` | chat UI (React 18 / Vite / TS), static, served by the app same-port; `/api`, `/panel`, `/healthz` same-origin |
 | `agent-config/` | system prompt, model config, skills — synced **read-only** to the guest, spawn-time only |
 | `lib/` | durable human-curated library — synced RO to the agent, never agent-writable, never GC'd |

@@ -25,6 +25,9 @@ those operations is a hardlink, never a copy:
 - **save to lib** — a session's upload or artifact gains a link under the
   shared library (``lib/``, mounted RO in every session's workdir), through
   the same store hop: the link is the app's inode, never the agent's.
+- **publish to lib** — app-composed bytes (an accepted learning ledger)
+  replace their library file atomically, through the same store hop: a session
+  reading ``./lib`` sees the old file or the new one, never a half-written one.
 - **attach** — a file one session already has becomes an inbox entry of
   another, from the same inode (or, for an artifact not yet in the store,
   one copy into the store and then zero per extra session).
@@ -42,6 +45,7 @@ import os
 import shutil
 import stat
 import time
+import uuid
 from pathlib import Path
 
 from app.delivery.blobs import Blobs
@@ -348,6 +352,53 @@ class Delivery:
             # the listing's per-version cache (the key list_lib uses): the
             # row is not sniffed a second time
             "mime": _mime_cached(real, lst, "lib"),
+            "ts": time.time(),
+        }
+
+    def publish_to_lib(self, rel: str, data: bytes) -> dict:
+        """Write app-composed bytes into the library through the same store
+        hop as a save: the entry is the store's root-owned inode, readable by
+        every session's RO bind. Unlike a save this replaces — temp name,
+        then rename, atomically.
+        """
+        root = os.path.realpath(self.state.lib)
+        target = os.path.realpath(os.path.join(root, rel))
+        if target == root or not target.startswith(root + os.sep):
+            raise DeliveryError(f"unsafe library path: {rel!r}")
+        parent = os.path.dirname(target)
+        os.makedirs(parent, exist_ok=True)
+        Path(self.state.staging).mkdir(parents=True, exist_ok=True)
+        part = os.path.join(self.state.staging, f".lib-{uuid.uuid4().hex[:12]}")
+        try:
+            with open(part, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            blob, sha = self.blobs.adopt_hashed(part)
+        finally:
+            try:
+                os.unlink(part)
+            except OSError:
+                pass
+        # link the store's inode under a private name, then rename over the
+        # target: no torn window
+        tmp = os.path.join(parent, f".{os.path.basename(target)}.{uuid.uuid4().hex[:8]}.new")
+        self.blobs.link(blob, parent, os.path.basename(tmp))
+        try:
+            os.replace(tmp, target)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        st = os.lstat(target)
+        return {
+            "path": os.path.relpath(target, root),
+            "sha256": sha,
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+            "mime": _mime_cached(target, st, "lib"),
             "ts": time.time(),
         }
 

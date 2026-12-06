@@ -21,6 +21,8 @@ export interface SessionRow {
   model: ModelSel | null;
   update_waiting: boolean;
   new_extensions: string[];
+  // this session's unanswered field notes
+  learnings_pending: number;
   last_activity: number | null;
   live_process: boolean;
   dialogs_pending: number; // extension dialogs waiting on the human
@@ -231,6 +233,63 @@ export interface LibRow {
 
 export interface LibResp {
   lib: LibRow[];
+}
+
+// --- the learning queue (the agent proposes; a human's accept installs) --
+// One verified field note: `verified` is a runnable command or selector,
+// `because` the failure it avoids. The pair is the fact; its hash is the id.
+export interface LearningEntry {
+  id: string;
+  host: string;
+  title: string;
+  verified: string;
+  because: string;
+  board: string;
+  job: string;
+  url: string;
+  seen: string;
+}
+
+export interface LearningRow extends LearningEntry {
+  sid: string; // the session that reported it last (open it for context)
+  ts: number;
+  last_seen: number;
+  hits: number; // DISTINCT sessions that reported this fact
+  status: "pending" | "accepted" | "rejected";
+  decided_at: number | null;
+  // the row outlives the session that found it; a gone session has no page
+  session_live: boolean;
+  // flags the server computed for a pending row: already installed, a
+  // re-phrasing of an installed note, or already said by the board notes
+  already?: string;
+  duplicate_of?: string;
+  known_from?: string;
+}
+
+export interface LearningCounts {
+  pending: number;
+  accepted: number;
+  rejected: number;
+}
+
+export interface LearningsResp {
+  learnings: LearningRow[];
+  // the installed store, per host: what an accept will merge into
+  installed: Record<string, LearningEntry[]>;
+  counts: LearningCounts;
+}
+
+// What a write answered. `files` is one entry per host whose ledger moved
+// (wrote=false: the accept changed nothing); `freed` is the bytes the
+// library gave back (a prune shrinks or removes the file, an accept grows it).
+export interface LearningsWriteResp {
+  accepted?: string[];
+  rejected?: string[];
+  pending?: string[];
+  notes?: string[];
+  missing?: string[];
+  files?: { path: string; entries: number; wrote: boolean; sha256?: string; size?: number; freed?: number; moved_out?: number; pruned?: number; answered?: boolean }[];
+  counts?: LearningCounts;
 }
 
 // --- state-volume byte meters (a report, never a limit) ---------------

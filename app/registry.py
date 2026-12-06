@@ -16,6 +16,10 @@ The API treats released sessions as gone (the list excludes them, the
 detail 404s) — the row lingers only so operators/doctor can see what
 recently ran on a slot — until a registry GC deletes it (Lifecycle.gc_tick
 → delete_released, after the retention window).
+
+The `learnings` table is the job-apply review queue (:mod:`app.learn`).
+Its rows are never GC'd with their session: a fact outlives the session
+that found it, and the queue IS the record — the doctor meters it.
 """
 from __future__ import annotations
 
@@ -35,6 +39,14 @@ CLEANING = "cleaning"
 FREE = "free"
 
 _STATES = (ALLOCATED, LIVE, DRAINING, CLEANING, FREE)
+
+# learning-queue states: a decided id stays decided; a re-sweep does not
+# reopen a human's answer
+LEARN_PENDING = "pending"
+LEARN_ACCEPTED = "accepted"
+LEARN_REJECTED = "rejected"
+
+_LEARN_STATES = (LEARN_PENDING, LEARN_ACCEPTED, LEARN_REJECTED)
 
 # allowed transitions (from, to)
 _ALLOWED: tuple[tuple[str, str], ...] = (
@@ -137,6 +149,33 @@ class Registry:
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_slot ON sessions(slot);
             CREATE INDEX IF NOT EXISTS idx_sessions_state ON sessions(state);
+            CREATE TABLE IF NOT EXISTS learnings (
+                id TEXT PRIMARY KEY,
+                sid TEXT NOT NULL,
+                host TEXT NOT NULL,
+                title TEXT NOT NULL,
+                verified TEXT NOT NULL,
+                because TEXT NOT NULL,
+                board TEXT NOT NULL DEFAULT '',
+                job TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                seen TEXT NOT NULL DEFAULT '',
+                ts REAL NOT NULL,
+                last_seen REAL NOT NULL,
+                hits INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'pending',
+                decided_at REAL
+            );
+            CREATE INDEX IF NOT EXISTS idx_learnings_status ON learnings(status);
+            CREATE INDEX IF NOT EXISTS idx_learnings_host ON learnings(host);
+            CREATE INDEX IF NOT EXISTS idx_learnings_sid ON learnings(sid);
+            -- one row per (fact, session) that reported it: hits counts
+            -- DISTINCT reporters, so alternating sessions cannot inflate it
+            CREATE TABLE IF NOT EXISTS learning_reporters (
+                id TEXT NOT NULL,
+                sid TEXT NOT NULL,
+                PRIMARY KEY (id, sid)
+            );
             CREATE TABLE IF NOT EXISTS versions (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -419,6 +458,129 @@ class Registry:
         )
         self.db.commit()
         return cur.rowcount
+
+    # -- the learning queue (app/learn.py) --------------------------------- #
+
+    def record_learning(self, session_id: str, entry: dict) -> tuple[bool, bool]:
+        """One proposed fact into the queue; ``(is_new, moved)`` — a fact the
+        queue did not hold, and a row that moved at all (new, or an existing
+        one gaining a reporter).
+
+        Ids are facts, so a repeat is one row. ``hits`` counts DISTINCT
+        sessions that reported it (a repeat by the same session, or a report
+        by a session that already met the fact, adds nothing); ``sid`` moves
+        to the last reporter. ``last_seen`` moves only with a new reporter —
+        a re-sweep of an unchanged ledger never touches the row, so the
+        queue's ETag stays put. A decided row keeps its status.
+        """
+        now = time.time()
+        known = self.db.execute(
+            "SELECT 1 FROM learnings WHERE id=?", (entry["id"],)
+        ).fetchone()
+        reported = self.db.execute(
+            "INSERT OR IGNORE INTO learning_reporters (id, sid) VALUES (?,?)",
+            (entry["id"], session_id),
+        ).rowcount
+        new_reporter = 1 if reported else 0
+        self.db.execute(
+            "INSERT INTO learnings (id, sid, host, title, verified, because, board,"
+            " job, url, seen, ts, last_seen, hits, status)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?, ?,1,?)"
+            " ON CONFLICT(id) DO UPDATE SET"
+            "   sid=excluded.sid,"
+            "   last_seen=CASE WHEN ? THEN excluded.last_seen ELSE learnings.last_seen END,"
+            "   hits=hits + ?,"
+            "   ts=MIN(ts, excluded.ts)",
+            (
+                entry["id"],
+                session_id,
+                entry["host"],
+                entry["title"],
+                entry["verified"],
+                entry["because"],
+                entry.get("board", ""),
+                entry.get("job", ""),
+                entry.get("url", ""),
+                entry.get("seen", ""),
+                now,
+                now,
+                LEARN_PENDING,
+                new_reporter,
+                new_reporter,
+            ),
+        )
+        self.db.commit()
+        return known is None, bool(new_reporter) or known is None
+
+    def learning_get(self, learning_id: str) -> Optional[dict]:
+        r = self.db.execute(
+            "SELECT * FROM learnings WHERE id=?", (learning_id,)
+        ).fetchone()
+        return dict(r) if r else None
+
+    def list_learnings(self, status: str | None = None) -> list[dict]:
+        """The queue, newest activity first."""
+        if status is None:
+            cur = self.db.execute(
+                "SELECT * FROM learnings ORDER BY last_seen DESC"
+            )
+        else:
+            cur = self.db.execute(
+                "SELECT * FROM learnings WHERE status=? ORDER BY last_seen DESC",
+                (status,),
+            )
+        return [dict(r) for r in cur.fetchall()]
+
+    def learning_counts(self) -> dict:
+        """pending/accepted/rejected totals — the badge and the doctor's meter."""
+        got = {s: 0 for s in _LEARN_STATES}
+        for r in self.db.execute(
+            "SELECT status, COUNT(*) AS n FROM learnings GROUP BY status"
+        ).fetchall():
+            if r["status"] in got:
+                got[r["status"]] = r["n"]
+        return got
+
+    def pending_learning_counts(self) -> dict[str, int]:
+        """Pending count per session, one grouped query."""
+        return {
+            r["sid"]: r["n"]
+            for r in self.db.execute(
+                "SELECT sid, COUNT(*) AS n FROM learnings WHERE status=?"
+                " GROUP BY sid",
+                (LEARN_PENDING,),
+            ).fetchall()
+        }
+
+    def pending_learning_count(self, session_id: str) -> int:
+        r = self.db.execute(
+            "SELECT COUNT(*) AS n FROM learnings WHERE status=? AND sid=?",
+            (LEARN_PENDING, session_id),
+        ).fetchone()
+        return int(r["n"])
+
+    def set_learning_status(
+        self, learning_id: str, status: str, host: str | None = None
+    ) -> bool:
+        """The human's answer; ``host`` optionally retargets, so the row
+        agrees with what was published. Returns whether a row changed. A row
+        going back to pending carries NO decision timestamp: a pending row
+        with a ``decided_at`` claims an answer it does not have."""
+        if status not in _LEARN_STATES:
+            raise RegistryError(f"unknown learning state {status}")
+        decided = None if status == LEARN_PENDING else time.time()
+        if host is None:
+            cur = self.db.execute(
+                "UPDATE learnings SET status=?, decided_at=? WHERE id=?",
+                (status, decided, learning_id),
+            )
+        else:
+            cur = self.db.execute(
+                "UPDATE learnings SET status=?, decided_at=?, host=? WHERE id=?",
+                (status, decided, host, learning_id),
+            )
+        self.db.commit()
+        return cur.rowcount > 0
 
     def close(self) -> None:
         self.db.close()

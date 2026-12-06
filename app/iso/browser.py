@@ -54,6 +54,7 @@ import time
 from dataclasses import dataclass
 from urllib import request as urlrequest
 
+from app.delivery.store import owned_open
 from app.iso.layout import StatePaths
 from app.iso.spawn import SlotIdentity
 from app.rpc.launch import DEFAULT_PATH
@@ -950,26 +951,11 @@ HANDOFF_READ_MAX = 1024
 
 
 def _open_handoff(path: str, uid: int | None) -> tuple[int, os.stat_result] | None:
-    """Open the marker and gate on the descriptor itself: a regular file, no
-    second link, owned by this session's uid (a hardlink is not ownership, a
-    symlink is not the file it names). One gated open, never stat-then-read:
-    a timer reading as root must not read what the session does not own, and
-    the bytes read must be the bytes that passed the check."""
-    if uid is None:
-        return None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        return None
-    try:
-        st = os.fstat(fd)
-    except OSError:
-        os.close(fd)
-        return None
-    if not statmod.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink > 1:
-        os.close(fd)
-        return None
-    return fd, st
+    """Open the marker through the root-read gate (:func:`owned_open`), which
+    returns the descriptor's own stat with the fd — the recorded signature and
+    the bytes read are the same file's, with no second fstat.
+    """
+    return owned_open(path, uid)
 
 
 def handoff_marker(path: str, uid: int | None) -> tuple[float, int, int] | None:

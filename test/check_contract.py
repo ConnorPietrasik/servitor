@@ -535,6 +535,62 @@ def main() -> int:
         "dead or renamed: " + str(sorted(extra - {"gap"})),
     )
 
+    # --- 6. the learning ledger ----------------------------------------------
+    # The chain crosses languages (Node writer, Python reader), so names are
+    # checked against the engine's own constants — a rename would slip past
+    # any single test.
+    print("\n[6] the learning ledger")
+    from app.learn import LEDGER_DIR, LIB_DIR  # noqa: E402
+
+    skill = REPO / "agent-config" / "skills" / "job-apply"
+    writer = (skill / "scripts" / "learn.mjs").read_text()
+    learn_doc = (skill / "references" / "learning.md").read_text()
+    skill_doc = (skill / "SKILL.md").read_text()
+    section = re.search(r"^## Learning\n(.*?)(?=^## )", skill_doc, re.S | re.M)
+    check(bool(section), "SKILL.md has a Learning section")
+    learning_prose = learn_doc + (section.group(1) if section else "")
+
+    check(
+        not (REPO / "lib" / "jobs" / "apply" / "learnings").exists(),
+        "the repo ships no installed ledger (lib/jobs/apply/learnings is the app's)",
+        "a repo-pushed file there collides with a live ledger on the next sync",
+    )
+    check(
+        "merge" not in writer.lower() and "git " not in writer.lower(),
+        "learn.mjs offers no promotion command (a human's tap is the only one)",
+    )
+    for bad in ("git commit", "make sync", "make pull", "learn.mjs merge", "references/learnings"):
+        check(
+            bad not in learning_prose,
+            f"the learning docs never tell the agent to {bad!r}",
+            "the learning loop has no human-side command: the Findings screen is the gate",
+        )
+    check(
+        f"outbox/{LEDGER_DIR}" in writer,
+        f"learn.mjs stages where the app reads (outbox/{LEDGER_DIR})",
+    )
+    check(
+        LIB_DIR in writer and LIB_DIR in learning_prose,
+        f"the installed ledger's path ({LIB_DIR}) is one name in the writer, the docs, and the app",
+    )
+    check(
+        "learn.mjs add" in learning_prose and "STAGED" in writer,
+        "the docs teach the one command, and the writer marks unaccepted facts",
+    )
+    learn_src = (REPO / "app" / "learn.py").read_text()
+    check(
+        'f"{self.state.lib}/{LIB_DIR}"' in learn_src,
+        "the installed ledger is published into the library"
+        " (the read-only bind every session sees)",
+    )
+    # the lib push is ADDITIVE: a repo deletion must not kill the store's link,
+    # or every accepted note dies on the next sync
+    push = (REPO / "deploy" / "sync.sh").read_text()
+    check(
+        "st.st_nlink <= 1" in push and "-type d -empty -delete" in push,
+        "the lib push stays additive and spares a link the repo does not hold",
+    )
+
     # --- summary ------------------------------------------------------------
     print(f"\n{CHECKS} checks, {len(FAILURES)} failures")
     if FAILURES:

@@ -54,7 +54,9 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   keep, or `lib/`.** There is no agent-reachable write to any durable
   area: the agent's writable areas are its overlay workdir, its
   `outbox/` bind, and `/tmp`. A keep is a hardlink to the app's copy
-  of the bytes, so no session can rewrite what was kept.
+  of the bytes, so no session can rewrite what was kept. The only other
+  bytes the app writes to `lib/` are a human's accepted learnings, landed
+  the same way: the store's root-owned inode.
 
 - **The live process is the transcript's authority.** While a session's
   process is alive the app reads the transcript only through pi RPC;
@@ -79,7 +81,25 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   without this gate, one `ln /etc/shadow outbox/x` would advertise,
   hash, and serve a file the session never wrote. A session whose slot
   this host cannot resolve keeps a dev/no-slot fallback on interactive
-  reads; the sweep skips it rather than read unbounded.
+  reads; the sweep skips it rather than read unbounded. The background
+  sweeps that read agent-written bytes as root — a handoff marker, a staged
+  learning ledger — share one gate: a regular file, not a symlink, one
+  link, owned by that session's uid.
+
+- **A learned fact is a proposal until a human accepts it.** An agent
+  that verifies something writes one line to
+  `outbox/learnings/ledger.jsonl` — its own, disposable. The app reads it
+  through the root-read gate above and queues each fact in the registry,
+  where it outlives the session that found it. Only a human's accept makes a
+  fact durable, in the library:
+  `lib/jobs/apply/learnings/<host>.jsonl`, one atomic replace per host,
+  mounted read-only into every session as `./lib` — so an accept reaches
+  running sessions too. There is no promote command, and the guest commits
+  nothing. A fact's id is the hash of its command and the failure it avoids,
+  so two sessions that met the same quirk make one row. The host is not part
+  of the id either: one fact is filed under one host. A retarget at accept
+  MOVES it — the copy under the old host is dropped in the same call — so the
+  library never holds a fact that no queue row claims.
 
 - **The UI pays for change, not for waiting.** No route is polled:
   file deltas and lifecycle events ride the existing SSE streams,

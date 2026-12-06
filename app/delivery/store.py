@@ -234,6 +234,36 @@ def mime_cached(key: tuple) -> str | None:
 
 
 # ---------------------------------------------------------------------- #
+# the root-read gate                                                     #
+# ---------------------------------------------------------------------- #
+
+
+def owned_open(path: str, uid: int | None) -> tuple[int, os.stat_result] | None:
+    """An fd on ``path`` — and the descriptor's own stat — only when the
+    DESCRIPTOR is a regular file, not a symlink, single-linked, owned by
+    ``uid``; None otherwise (``uid`` None included). One gated open, never
+    stat-then-read; the caller owns the fd. The stat rides along because the
+    caller reads through the descriptor, so its stat is the file that passed
+    the check — no second fstat, no stat-then-read window.
+    """
+    if uid is None:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink > 1:
+        os.close(fd)
+        return None
+    return fd, st
+
+
+# ---------------------------------------------------------------------- #
 # manifest write lock: one per manifest path, process-wide               #
 # ---------------------------------------------------------------------- #
 

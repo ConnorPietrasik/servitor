@@ -9,6 +9,10 @@ The general traps — refs going stale across re-renders, off-viewport controls,
 dependent fields, cross-origin iframes, autocomplete popups that live outside the
 page — are in `browser-cli.md`; every board below hits at least one of them.
 
+This file is hand-written strategy; narrower facts a session verifies land in
+the library at `lib/jobs/apply/learnings/<host>.jsonl`. When the two describe
+the same fact, fix this file.
+
 ## Workday CXS (myworkdayjobs.com)
 
 - **Start Your Application dialog**: "Autofill with Resume" / "Apply Manually" /

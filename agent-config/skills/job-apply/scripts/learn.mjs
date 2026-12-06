@@ -1,262 +1,324 @@
 #!/usr/bin/env node
 /**
- * learn.mjs — the job-apply skill's learning ledger.
+ * learn.mjs — the job-apply skill's ledger writer.
  *
  *   node learn.mjs add  --host <host> --title "..." --verified "<command or
  *                       selector that worked>" --because "<failure it avoids>"
- *                       [--board <ats>] [--url <application url>]
+ *                       [--board <ats>] [--job <slug>] [--url <application url>]
+ *                       [--force]
  *   node learn.mjs show <host> | --all
  *   node learn.mjs list
- *   node learn.mjs merge <kept-learnings-file> [--dest <dir>] [--dry-run]
  *
- * Two stores, one format. A session may only WRITE to its own outbox
- * (`outbox/learnings/<host>.md`) — the installed skill is a read-only config
- * lower, per-session edits would be invisible to every other session and gone at
- * release. A human promotes outbox entries into the installed store
- * (`references/learnings/<host>.md`, under git) with `merge`, then `make sync`.
- * So knowledge travels the same one-way path as everything else: agent proposes,
- * human commits, config reaches the next session at spawn.
+ * One fact per JSON line in the session's own outbox:
+ * `outbox/learnings/ledger.jsonl`. The id is the hash of the fact (its command
+ * and the failure it avoids), so the same discovery found twice is one line.
  *
- * The ledger is the antidote to folklore: entries are structured, deduplicated by
- * content hash, length-capped, and refused when the fact already lives in
- * references/ats.md (which would be context paid twice). `--force` overrides.
+ * There is no promote command: the app sweeps this file into the human's
+ * review queue (app/learn.py), and an accept writes
+ * `lib/jobs/apply/learnings/<host>.jsonl`, which every session reads read-only
+ * at `./lib`.
  */
-import { readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync, appendFileSync } from 'node:fs';
-import { dirname, resolve, basename } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+} from 'node:fs';
 import { createHash } from 'node:crypto';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const SKILL = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const INSTALLED = resolve(SKILL, 'references', 'learnings');
 const ATS = resolve(SKILL, 'references', 'ats.md');
-const OUTBOX = process.env.SERVITOR_LEARN_DIR || 'outbox/learnings';
-const MAX_FIELD = 240; // one fact, one line — a learning that needs a paragraph is a lesson for ats.md
+// Both paths are the session's own cwd-relative binds (its workdir): no env
+// knobs — a session's env is a closed allowlist (app/rpc/launch.py), so an
+// override could never reach one anyway.
+const INSTALLED = 'lib/jobs/apply/learnings'; // readable at ./lib, read-only
+const OUT = 'outbox/learnings';
+const LEDGER = 'ledger.jsonl';
+
+// the caps mirror app/learn.py
+const MAX_FIELD = 240;
+const MAX_URL = 300;
+const MAX_HOST = 120;
+const FIELDS = ['host', 'board', 'job', 'url', 'seen', 'title', 'verified', 'because'];
 
 const args = process.argv.slice(2);
 const flags = {};
 const positional = [];
+// A value may legitimately start with `--` (a selector, a shell fragment),
+// so the boolean set decides: a value flag eats the next token unless that
+// token is itself a flag (`--host --force` is a missing value, not a host).
+const VALUE_FLAGS = new Set(['host', 'title', 'verified', 'because', 'board', 'job', 'url', 'seen']);
+const BOOL_FLAGS = new Set(['force', 'all', 'json']);
+const isFlagTok = (t) => /^--[a-z][a-z0-9-]*(=|$)/.test(t);
 for (let i = 0; i < args.length; i += 1) {
   const a = args[i];
-  if (a.startsWith('--')) {
-    const key = a.slice(2);
-    if (i + 1 < args.length && !args[i + 1].startsWith('--')) flags[key] = args[(i += 1)];
-    else flags[key] = true;
-  } else positional.push(a);
+  if (!a.startsWith('--')) {
+    positional.push(a);
+    continue;
+  }
+  const eq = a.indexOf('=');
+  if (eq > 2) {
+    flags[a.slice(2, eq)] = a.slice(eq + 1);  // --key="value with dashes"
+    continue;
+  }
+  const key = a.slice(2);
+  if (BOOL_FLAGS.has(key)) {
+    flags[key] = true;
+    continue;
+  }
+  const next = args[i + 1];
+  if (VALUE_FLAGS.has(key) && next !== undefined && !isFlagTok(next)) {
+    flags[key] = next;
+    i += 1;
+  } else {
+    // missing value (or an unknown flag): falsy, so the required-field
+    // check below refuses it instead of ingesting garbage
+    flags[key] = flags[key] ?? false;
+  }
 }
 const cmd = positional[0];
 
-const slug = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-const norm = (s) => String(s).toLowerCase().replace(/\s+/g, ' ').trim();
-// The dedupe key is the *fact*, not its provenance: the same discovery reached from
-// a different URL or on a later date must collide.
-const hash = (e) =>
-  createHash('sha256').update(`${norm(e.verified)}|${norm(e.because)}`).digest('hex').slice(0, 12);
+const oneLine = (v, cap) =>
+  String(v ?? '')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, cap);
 
-function render(e) {
-  return [
-    `### ${e.host} — ${e.title}`,
-    `- board: ${e.board || 'not stated'}`,
-    `- url: ${e.url || 'not stated'}`,
-    `- seen: ${e.seen}`,
-    `- verified: ${e.verified}`,
-    `- because: ${e.because}`,
-    `<!-- id ${e.id} -->`,
-  ].join('\n');
+const cleanHost = (v) =>
+  String(v ?? '')
+    .trim()
+    .toLowerCase()
+    .split('://').pop()
+    .split('/')[0]
+    .split('?')[0]
+    .split('@').pop()
+    .split(':')[0]
+    .replace(/[^a-z0-9.-]/g, '')
+    // leading dots go the way the library filename goes (a leading dot is
+    // stripped there, so a host that keeps one files under another key)
+    .replace(/^\.+/, '')
+    .slice(0, MAX_HOST);
+
+const norm = (s) => String(s ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+// the fact, not its provenance: two sessions that met the same quirk collide
+const factId = (verified, because) =>
+  createHash('sha256').update(`${norm(verified)}|${norm(because)}`, 'utf8').digest('hex').slice(0, 12);
+
+function makeEntry(raw) {
+  const e = {
+    host: cleanHost(raw.host),
+    board: oneLine(raw.board, MAX_FIELD),
+    job: oneLine(raw.job, MAX_FIELD),
+    url: oneLine(raw.url, MAX_URL),
+    seen: oneLine(raw.seen, 40),
+    title: oneLine(raw.title, MAX_FIELD),
+    verified: oneLine(raw.verified, MAX_FIELD),
+    because: oneLine(raw.because, MAX_FIELD),
+  };
+  if (!e.host || !e.title || !e.verified || !e.because) return null;
+  e.id = factId(e.verified, e.because);
+  return e;
 }
 
 function parse(file) {
   if (!existsSync(file)) return [];
-  const entries = [];
-  for (const block of readFileSync(file, 'utf8').split(/^### /m).slice(1)) {
-    const [head, ...rest] = block.split('\n');
-    const body = rest.join('\n');
-    const field = (name) => (body.match(new RegExp(`^- ${name}: (.*)$`, 'm')) || [])[1] || '';
-    const id = (body.match(/<!-- id ([0-9a-f]{12}) -->/) || [])[1] || '';
-    const [host, ...title] = head.split(' — ');
-    entries.push({
-      host: host.trim(),
-      title: title.join(' — ').trim(),
-      board: field('board'),
-      url: field('url'),
-      seen: field('seen'),
-      verified: field('verified'),
-      because: field('because'),
-      id,
-    });
+  const out = [];
+  const seen = new Set();
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    const t = line.trim();
+    if (!t) continue;
+    let e;
+    try {
+      e = makeEntry(JSON.parse(t));
+    } catch {
+      continue;
+    }
+    if (!e || seen.has(e.id)) continue;
+    seen.add(e.id);
+    out.push(e);
   }
-  return entries;
+  return out;
 }
 
-const installedFile = (host) => resolve(INSTALLED, `${host}.md`);
-const outboxFile = (host) => resolve(OUTBOX, `${host}.md`);
+const stagedFile = () => resolve(OUT, LEDGER);
+const installedFile = (host) => resolve(INSTALLED, `${host}.jsonl`);
 
-function allInstalled() {
-  if (!existsSync(INSTALLED)) return [];
-  return readdirSync(INSTALLED)
-    .filter((f) => f.endsWith('.md'))
-    .flatMap((f) => parse(resolve(INSTALLED, f)));
+function installedAll() {
+  if (!existsSync(INSTALLED)) return {};
+  const by = {};
+  const files = readdirSync(INSTALLED).filter((f) => f.endsWith('.jsonl')).sort();
+  const known = new Set(files);
+  for (const f of files) {
+    const stem = f.slice(0, -'.jsonl'.length);
+    // a collision artifact only when the base file exists; otherwise a `.<n>`
+    // tail is the host (an address-shaped key), not the push's suffix
+    const m = stem.match(/\.\d+$/);
+    if (m && known.has(`${stem.slice(0, m.index)}.jsonl`)) continue;
+    const host = cleanHost(stem);
+    if (!host) continue;
+    // two files, one host key: keep the first (sorted) file, deterministically
+    if (host in by) continue;
+    by[host] = parse(resolve(INSTALLED, f));
+  }
+  return by;
 }
 
-// A fact already in the hand-written board notes must not be paid for twice.
-// Only DISTINCTIVE tokens count (an identifier that appears ≤3 times in the
-// source): `[role=listbox]` is vocabulary, `#main-attachment` is a fact.
-function alreadyKnown(e) {
-  const raw = e.verified.match(
-    /[.#][A-Za-z][A-Za-z0-9_-]{4,}|__[A-Za-z][A-Za-z0-9]{3,}|["'`][^"'`\n]{5,}["'`]|rcf\d+|\b[A-Za-z]+ProfileFields\.\w+/g,
-  ) || [];
-  const tokens = [...new Set(raw.map((t) => norm(t.replace(/^["'`]|["'`]$/g, ''))))];
-  if (!tokens.length) return null;
-  const sources = [
-    ['ats.md', existsSync(ATS) ? readFileSync(ATS, 'utf8') : ''],
-    [`${e.host}.md (installed)`, existsSync(installedFile(e.host)) ? readFileSync(installedFile(e.host), 'utf8') : ''],
-  ];
-  for (const [name, text] of sources) {
-    if (!text) continue;
-    const hay = norm(text);
-    const distinctive = tokens.filter((t) => {
-      const hits = (hay.match(new RegExp(t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')) || []).length;
-      return hits > 0 && hits <= 3; // present, and rare enough to be a fact not vocabulary
-    });
-    if (distinctive.length) return `${name} (${distinctive[0]})`;
+// "one fact, one home": a distinctive token already in the board notes is a
+// flag for the reviewer, not a refusal.
+const DISTINCTIVE =
+  /[.#][A-Za-z][A-Za-z0-9_-]{4,}|__[A-Za-z][A-Za-z0-9]{3,}|rcf\d+|['"`][^'"`\s]{5,}['"`]|\b[A-Za-z]+ProfileFields\.\w+/g;
+
+function knownFrom(e) {
+  if (!existsSync(ATS)) return null;
+  const hay = norm(readFileSync(ATS, 'utf8'));
+  for (const raw of new Set((e.verified.match(DISTINCTIVE) || []).map((t) => norm(t.replace(/^["'`]|["'`]$/g, ''))))) {
+    if (!raw) continue;
+    const hits = hay.split(raw).length - 1;
+    if (hits > 0 && hits <= 3) return `ats.md (${raw})`;
   }
   return null;
 }
 
-function header(host) {
-  return `# ${host} — verified field notes\n\nWritten by job-apply sessions, promoted by hand. Every entry is a\ncommand or selector that worked and the failure it avoids. Prune what stops\nbeing true; the ledger has no retention policy but its reader.\n`;
+function render(e, mark) {
+  const bits = [e.board && `board ${e.board}`, e.job && `job ${e.job}`, e.seen && `seen ${e.seen}`]
+    .filter(Boolean)
+    .join(' · ');
+  return [
+    `${mark} ${e.host} — ${e.title}  [${e.id}]`,
+    `  verified: ${e.verified}`,
+    `  because:  ${e.because}`,
+    bits ? `  ${bits}` : '',
+    e.url ? `  url:      ${e.url}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 if (cmd === 'add') {
-  const e = {
-    host: slug(flags.host || positional[1]),
-    title: (flags.title || '').trim(),
-    board: flags.board || '',
-    url: flags.url || '',
-    seen: `${new Date().toISOString().slice(0, 10)} ${process.env.USER || process.env.LOGNAME || 'slot?'}`,
-    verified: (flags.verified || '').trim(),
-    because: (flags.because || '').trim(),
-  };
-  for (const [name, v] of [['--host', e.host], ['--title', e.title], ['--verified', e.verified], ['--because', e.because]]) {
+  const e = makeEntry({
+    host: flags.host || positional[1],
+    title: flags.title,
+    verified: flags.verified,
+    because: flags.because,
+    board: flags.board,
+    job: flags.job,
+    url: flags.url,
+    seen: flags.seen || new Date().toISOString().slice(0, 10),
+  });
+  for (const [name, v] of [
+    ['--host', flags.host || positional[1]],
+    ['--title', flags.title],
+    ['--verified', flags.verified],
+    ['--because', flags.because],
+  ]) {
     if (!v) {
-      console.error(`error: ${name} is required (a fact with no command or no reason is folklore)`);
+      console.error(`error: ${name} is required`);
       process.exit(2);
     }
   }
-  for (const [name, v] of [['verified', e.verified], ['because', e.because], ['title', e.title]]) {
-    if (v.length > MAX_FIELD) {
-      console.error(`error: ${name} is ${v.length} chars (cap ${MAX_FIELD}). Cut it to the fact, or propose an ats.md edit.`);
-      process.exit(2);
-    }
-    if (/[\r\n]/.test(v)) {
-      console.error(`error: ${name} must be one line`);
+  if (!e) {
+    console.error('error: the entry is not a fact (the host did not survive its shape, or a field is empty)');
+    process.exit(2);
+  }
+  for (const [name, v, cap] of [
+    ['verified', flags.verified, MAX_FIELD],
+    ['because', flags.because, MAX_FIELD],
+    ['title', flags.title, MAX_FIELD],
+  ]) {
+    if (String(v).length > cap) {
+      console.error(`error: ${name} is ${String(v).length} chars (cap ${cap}). Cut it to the fact — the longer version belongs in ats.md.`);
       process.exit(2);
     }
   }
-  e.id = hash(e);
-  const file = outboxFile(e.host);
-  const mine = parse(file);
-  if (mine.some((m) => m.id === e.id)) {
+  const installed = installedAll();
+  const mine = parse(stagedFile());
+  const hit = (installed[e.host] || []).find((m) => m.id === e.id);
+  if (hit) {
+    // --force cannot help here: the id IS the content, so a re-staged copy
+    // is byte-identical and an accept of it can never install anything.
+    // The way back is prune-from-Findings (then add stages it again) or
+    // reworded fields (which make it a different fact).
+    console.log(`already installed for ${e.host} (id ${e.id}): ${hit.verified}`);
+    console.log('Nothing written — there is nothing new to stage. If that note is now wrong, prune it from Findings first (or reword the fact: a different command or reason is a different id).');
+    process.exit(0);
+  }
+  if (mine.some((m) => m.id === e.id) && !flags.force) {
     console.log(`already recorded this session (id ${e.id}) — nothing written`);
     process.exit(0);
   }
-  const dup = allInstalled().find((m) => m.id === e.id);
-  if (dup && !flags.force) {
-    console.log(`already installed for ${e.host} (id ${e.id}): ${dup.verified}\nNothing written. If that entry is now WRONG, edit ats.md/${dup.host}.md in the repo instead of adding a second fact.`);
-    process.exit(0);
-  }
-  const known = alreadyKnown(e);
-  if (known && !flags.force) {
-    console.error(`error: "${e.verified}" reuses a token already in ${known}.`);
-    console.error('If the board notes are wrong or incomplete, fix them in the repo (one fact, one home).');
-    console.error('If this really is a different fact, re-run with --force and make the wording say how.');
-    process.exit(3);
-  }
-  mkdirSync(OUTBOX, { recursive: true });
-  if (!existsSync(file)) writeFileSync(file, header(e.host) + '\n');
-  appendFileSync(file, `\n${render(e)}\n`);
-  console.log(`recorded (id ${e.id}${known ? `, shares a token with ${known}` : ''}) → ${file}`);
-  console.log(render(e));
+  mkdirSync(OUT, { recursive: true });
+  const line = {};
+  for (const k of FIELDS) line[k] = e[k];
+  line.id = e.id;
+  appendFileSync(stagedFile(), JSON.stringify(line) + '\n');
+  const dup = mine.find((m) => norm(m.verified) === norm(e.verified) && m.id !== e.id);
+  const known = knownFrom(e);
+  console.log(`recorded (id ${e.id}) → ${stagedFile()}`);
+  if (dup) console.log(`note: the same command is already recorded with a different reason (id ${dup.id}) — the human will keep one of the two`);
+  if (known) console.log(`note: this reuses a token from ${known}. If the board notes are wrong, say so at review; if it is really a different fact, that is what --force is for.`);
+  console.log(render(e, '+'));
   process.exit(0);
 }
 
 if (cmd === 'show') {
-  const host = slug(positional[1]);
+  const host = flags.all ? null : cleanHost(positional[1]);
   if (!host && !flags.all) {
     console.error('usage: learn.mjs show <host> | --all');
     process.exit(2);
   }
-  const installed = flags.all ? allInstalled() : parse(installedFile(host));
-  const fresh = flags.all
-    ? existsSync(OUTBOX)
-      ? readdirSync(OUTBOX).filter((f) => f.endsWith('.md')).flatMap((f) => parse(resolve(OUTBOX, f)))
-      : []
-    : parse(outboxFile(host));
-  const seen = new Set();
-  for (const [label, list] of [['installed', installed], ['this session (outbox, not yet promoted)', fresh]]) {
-    const rows = list.filter((e) => !seen.has(e.id) && !!seen.add(e.id));
-    if (!rows.length) continue;
-    console.log(`## ${label}\n`);
-    for (const e of rows) console.log(`${render(e)}\n`);
+  const installed = installedAll();
+  const knownIds = new Set(Object.values(installed).flat().map((e) => e.id));
+  const staged = parse(stagedFile()).filter(
+    (e) => (host === null || e.host === host) && !knownIds.has(e.id),
+  );
+  if (flags.json) {
+    const shown = Object.fromEntries(
+      Object.entries(installed).filter(([h]) => host === null || h === host),
+    );
+    console.log(JSON.stringify({ installed: shown, staged }));
+    process.exit(0);
   }
-  if (!seen.size) console.log(`no recorded facts for "${host}" yet — verify and \`add\` them as you go.`);
+  let printed = 0;
+  for (const [h, rows] of Object.entries(installed)) {
+    if (host !== null && h !== host) continue;
+    for (const e of rows) {
+      console.log(render(e, '·'));
+      printed += 1;
+    }
+  }
+  for (const e of staged) {
+    console.log(render(e, '⚠ STAGED (this session, not yet accepted)'));
+    printed += 1;
+  }
+  if (!printed) console.log(`nothing recorded for "${host || '--all'}" yet — verify and \`add\` as you go.`);
   process.exit(0);
 }
 
 if (cmd === 'list') {
-  const rows = [];
-  const hosts = new Set([...(existsSync(INSTALLED) ? readdirSync(INSTALLED) : []), ...(existsSync(OUTBOX) ? readdirSync(OUTBOX) : [])]
-    .filter((f) => f.endsWith('.md')).map((f) => f.replace(/\.md$/, '')));
-  for (const host of [...hosts].sort()) {
-    const inst = parse(installedFile(host));
-    const out = parse(outboxFile(host));
-    const bytes = existsSync(installedFile(host)) ? readFileSync(installedFile(host)).length : 0;
-    rows.push(`${host.padEnd(34)} installed ${String(inst.length).padStart(3)}  staged ${String(out.length).padStart(3)}  ${String(Math.round(bytes / 1024)) + 'K'}`);
+  const installed = installedAll();
+  const staged = parse(stagedFile());
+  const hosts = [...new Set([...Object.keys(installed), ...staged.map((e) => e.host)])].sort();
+  if (!hosts.length) {
+    console.log('nothing recorded anywhere yet');
+    process.exit(0);
   }
-  console.log(rows.length ? rows.join('\n') : 'no learnings recorded');
-  process.exit(0);
-}
-
-if (cmd === 'merge') {
-  const src = positional[1];
-  const dest = resolve(flags.dest || INSTALLED);
-  if (!src || !existsSync(src)) {
-    console.error(`usage: learn.mjs merge <kept-learnings-file> [--dest <dir>] [--dry-run]`);
-    process.exit(2);
+  const bytes = (h) => (existsSync(installedFile(h)) ? readFileSync(installedFile(h)).length : 0);
+  for (const h of hosts) {
+    const inst = (installed[h] || []).length;
+    const mine = staged.filter((e) => e.host === h).length;
+    console.log(`${h.padEnd(34)} installed ${String(inst).padStart(3)}  staged ${String(mine).padStart(3)}  ${Math.round(bytes(h) / 1024)}K`);
   }
-  const incoming = parse(src);
-  if (!incoming.length) {
-    console.error(`no entries parsed from ${src}`);
-    process.exit(1);
-  }
-  mkdirSync(dest, { recursive: true });
-  const byHost = {};
-  for (const e of incoming) (byHost[e.host] ||= []).push(e);
-  const report = [];
-  for (const [host, list] of Object.entries(byHost)) {
-    const file = resolve(dest, `${host}.md`);
-    const have = parse(file);
-    const fresh = list.filter((e) => !have.some((h) => h.id === e.id));
-    const near = list.filter((e) => have.some((h) => h.id !== e.id && norm(h.verified) === norm(e.verified)));
-    if (fresh.length) {
-      if (!flags['dry-run']) {
-        if (!existsSync(file)) writeFileSync(file, header(host) + '\n');
-        appendFileSync(file, fresh.map(render).map((t) => `\n${t}\n`).join(''));
-      }
-      report.push(`${host}.md: +${fresh.length} (${fresh.map((e) => e.id).join(', ')})`);
-    }
-    const dupes = list.length - fresh.length - near.length;
-    if (dupes > 0) report.push(`${host}.md: =${dupes} already installed`);
-    if (near.length) report.push(`${host}.md: !${near.length} same command, different reason — read them and keep ONE (ids ${near.map((e) => e.id).join(', ')})`);
-  }
-  console.log(`${flags['dry-run'] ? 'would write' : 'wrote'} ${dest}`);
-  console.log(report.join('\n'));
-  console.log('\nReview, then: git add -A <dest> && git commit -m "job-apply: learned notes" && make sync');
-  console.log('Config reaches a session only at spawn — running sessions keep the skill they booted with.');
   process.exit(0);
 }
 
 console.log(`usage:
-  learn.mjs add --host <host> --title "..." --verified "<what worked>" --because "<failure it avoids>" [--board <ats>] [--url <url>] [--force]
+  learn.mjs add --host <host> --title "..." --verified "<what worked>" --because "<failure it avoids>" [--board <ats>] [--job <slug>] [--url <url>] [--force]
   learn.mjs show <host> | --all
   learn.mjs list
-  learn.mjs merge <kept-file> [--dest <dir>] [--dry-run]`);
+
+writes ${stagedFile()} — a human accepts from there into ${INSTALLED}/<host>.jsonl
+in the app.`);

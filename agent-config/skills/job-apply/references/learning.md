@@ -1,72 +1,65 @@
-# Learning: how this skill gets better
+# Learning a board
 
-The board notes in `ats.md` are worth more than any reasoning you can do mid-run,
-and they were all paid for by someone who got stuck first. Keep paying.
+A useful note is something someone else could check: a command, a selector, or
+a sequence, plus the failure it avoids. `click the experience row, then press
+Enter — a plain li.click() highlights the row and saves nothing` is that;
+"Workday is finicky" is not.
 
-## Before you touch an unfamiliar host
+## Where a fact goes
 
-```bash
-node <skill>/scripts/learn.mjs show <host>     # installed notes + anything this session already recorded
-node <skill>/scripts/learn.mjs list            # what exists at all, and how big it is
-```
+| where | what | who writes |
+|---|---|---|
+| `outbox/learnings/ledger.jsonl` | what **this session** verified — proposals waiting for a human | you, via `learn.mjs` |
+| `lib/jobs/apply/learnings/<host>.jsonl` | **accepted** facts: every session reads them at `./lib` | a human, in the app |
+| `<skill>/references/ats.md` | per-ATS **strategy** — prose, with gotchas and sequences | a human, in the repo |
 
-`show` prints both stores and marks what is **staged, not yet promoted** — treat
-staged entries as hints from your own earlier work, not as established fact.
-
-## When to record
-
-Record the moment a fact is **verified** (the command ran, the page state proved
-it), not at the end of the run when you are reconstructing it:
-
-- a selector, ref-resolution or command that worked where the obvious one silently
-  did not;
-- a control that only commits to real keystrokes, or only to a JS click;
-- a hidden `input[type=file]`, a decorative button, a picker that needs Enter;
-- a taxonomy/option-value surprise (labels shown, numeric codes submitted);
-- an endpoint whose `200` does not mean what it looks like it means;
-- a dialog, banner or consent gate that blocks the flow;
-- a documented note that turned out to be **wrong** — record the correction and say
-  so in `--because`, then propose the `ats.md` edit.
-
-Do **not** record: timings you happened to use, anything about *this* job, generic
-tool usage, a fact you did not verify, or a restatement of something already in
-`ats.md` (the tool refuses those — one fact, one home).
-
-## Recording
+The outbox is the one you can write; the other two are read-only from a session.
 
 ```bash
-node <skill>/scripts/learn.mjs add \
-  --host careers.example.com --board workday-cxs \
-  --title "Experience picker commits on Enter, not click" \
-  --url "https://careers.example.com/…/JR00000000-1" \
+node <skill>/scripts/learn.mjs add  --host <host> --title "Enter commits the row" \
   --verified 'eval "() => window.__wdAddExperience(role, company)"' \
-  --because 'plain li.click() leaves the row empty; only Enter commits'
+  --because 'li.click() highlights the row and saves nothing' \
+  [--board <ats-key>] [--job <slug>] [--url <application url>] [--force]
+node <skill>/scripts/learn.mjs show <host> | --all     # what is known about a board
+node <skill>/scripts/learn.mjs list                    # per host: installed vs staged
 ```
 
-`--verified` is a command or selector someone else can run; `--because` is the
-failure it avoids. Both are one line, ≤240 chars. Entries are content-hashed, so
-the same fact found twice costs nothing — but note the command you *expected* to
-work inside `--because`; that contrast is what makes a note teachable. Prefer
-`generate-locator <ref>` output over raw refs: refs die with their snapshot,
-locators do not.
+`add` refuses a fact that is already installed (same id) — the id IS the
+content, so there is nothing new to stage; prune the stale one from
+**Findings** first, or reword it (a different command or reason is a
+different fact). `--force` only re-stages this session's own repeat, and
+the writer warns — without refusing — on near-duplicates and on tokens
+shared with `ats.md`.
 
-Write target is always `outbox/learnings/<host>.md`. **Never edit the installed
-skill**: it is a read-only config lower, so an edit there is per-session scratch
-that every other session and every future session never sees, and it is gone at
-`release()`. Config reaches a session only at spawn — by design.
+Before inventing a workaround for a host, read its notes: `learn.mjs show
+<host>`. Entries marked `⚠ STAGED` are this session's own earlier work —
+treat them as hints, not established fact.
 
-## Promotion (the human's action)
+## The loop
 
-At the end of an application, mention what you recorded and that it is in the
-dossier's `outbox/learnings/`. The human keeps it, then on the host:
-
-```bash
-node agent-config/skills/job-apply/scripts/learn.mjs merge <kept-file> \
-  --dest agent-config/skills/job-apply/references/learnings
+```
+you verify a fact          → learn.mjs add → outbox/learnings/ledger.jsonl
+the app sweeps the outbox  → the human's review queue (registry-backed, survives you)
+a human taps Accept        → lib/jobs/apply/learnings/<host>.jsonl
+every session reads that   → ./lib, read-only, running sessions included
 ```
 
-`merge` drops entries already installed, warns about near-duplicates (same command,
-different reason — keep one), and writes one file per host under git. Review it,
-commit, `make sync`; the next session boots knowing it. Facts that belong in the
-hand-written `ats.md` section for the board — because they are structural, not
-incidental — go there instead, and are *not* duplicated into the ledger.
+Accepting happens on the Findings screen; there is no CLI for it.
+
+## Notes
+
+- `lib/` and the installed skill are read-only: stage in the outbox ledger and
+  tell the human what is waiting in **Findings**.
+- Keep credentials and tokens out of notes — installed ledgers are read by
+  every session.
+- Profile-specific facts ("their roles need X") are library material a human
+  keeps (`lib/jobs/<slug>/`), not ledger entries.
+- The writer caps fields, so a long observation will not fit; that kind of
+  prose belongs in `ats.md`.
+
+## When a board changes under you
+
+The board's current behaviour beats any note. When an installed note turns out
+to be wrong, say so in your report and record the corrected fact — a different
+command or reason makes it a different id, so `add` takes it as-is; the human
+prunes the stale one from the Findings screen.

@@ -70,6 +70,11 @@ Routes:
     GET    /api/v1/files/lib                       (the shared library, ETag/304)
     GET    /api/v1/files/lib/{path}                (download a library file)
     DELETE /api/v1/files/lib/{path}                (delete from the library)
+    GET    /api/v1/learnings                       (the review queue + installed ledgers, ETag/304)
+    POST   /api/v1/learnings/accept                (install proposals into lib/jobs/apply/learnings/)
+    POST   /api/v1/learnings/reject                (refuse proposals; the row stays)
+    POST   /api/v1/learnings/restore               (a decision back to pending)
+    DELETE /api/v1/learnings/installed/{host}/{learning_id} (prune one installed fact)
     GET    /api/v1/usage                           (state-volume byte meters)
     POST   /panel/sessions/{id}/action             (whitelist)
 
@@ -118,6 +123,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import signal
 import time
@@ -127,7 +133,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -147,6 +153,7 @@ from app.iso import browser
 from app.iso.configswap import ConfigSwapError
 from app.iso.models import CatalogError, read_catalog
 from app.iso.spawn import slot_identity
+from app.learn import clean_host
 from app.lifecycle import (
     GLOBAL_EVENTS,
     PROBES,
@@ -155,7 +162,14 @@ from app.lifecycle import (
     SessionNotResumable,
 )
 from app.iso.slots import SlotOutsidePool
-from app.registry import ALLOCATED, LIVE, SessionRow
+from app.registry import (
+    ALLOCATED,
+    LEARN_ACCEPTED,
+    LEARN_PENDING,
+    LEARN_REJECTED,
+    LIVE,
+    SessionRow,
+)
 from app.rpc.session import ModelSwitchFailed, PromptRejected, SpawnFailure
 
 log = logging.getLogger("servitor.api")
@@ -330,6 +344,16 @@ class AttachBody(BaseModel):
     as_name: str | None = None
 
 
+class LearningsBody(BaseModel):
+    # reject/restore carry ids only: a stray ``host`` is a mistake, not a no-op
+    model_config = ConfigDict(extra="forbid")
+    ids: list[str]  # 12-hex app.learn.entry_id values; a list so "accept this board" is one tap
+
+
+class LearningsAcceptBody(LearningsBody):
+    host: str | None = None  # retarget the host the facts belong to
+
+
 class PanelActionBody(BaseModel):
     action: str
     text: str | None = None
@@ -339,8 +363,11 @@ class PanelActionBody(BaseModel):
 # helpers
 # ---------------------------------------------------------------------- #
 
+#: a learning id is a 12-char content hash (app.learn.entry_id)
+_LEARNING_ID = re.compile(r"[0-9a-f]{12}")
 
-def _row_dict(r: SessionRow, lc: Lifecycle) -> dict:
+
+def _row_dict(r: SessionRow, lc: Lifecycle, learnings_pending: int) -> dict:
     live = lc.live.get(r.id)
     live_process = (
         live is not None and live.driver is not None and not live.driver.exited
@@ -367,6 +394,7 @@ def _row_dict(r: SessionRow, lc: Lifecycle) -> dict:
         "model": live.model if live_process else None,
         "update_waiting": r.update_waiting,
         "new_extensions": list(r.new_extensions),
+        "learnings_pending": learnings_pending,
         "last_activity": r.last_activity,
         "live_process": live_process,
         "dialogs_pending": dialogs_pending,
@@ -618,7 +646,12 @@ def build_app(app_state, cfg) -> FastAPI:
         # last_activity descending, created_at as the tiebreak (mint order)
         rows = app_state.registry.list_sessions(include_released=False)
         rows.sort(key=lambda r: (r.last_activity, r.created_at), reverse=True)
-        return {"sessions": [_row_dict(r, app_state.lc) for r in rows]}
+        pending = app_state.registry.pending_learning_counts()
+        return {
+            "sessions": [
+                _row_dict(r, app_state.lc, pending.get(r.id, 0)) for r in rows
+            ]
+        }
 
     @app.post(f"/api/{API_VERSION}/sessions")
     async def create_session(body: StartBody):
@@ -643,7 +676,11 @@ def build_app(app_state, cfg) -> FastAPI:
 
     @app.get(f"/api/{API_VERSION}/sessions/{{sid}}")
     async def get_session(sid: str):
-        return _row_dict(_get_row(app_state, sid), app_state.lc)
+        return _row_dict(
+            _get_row(app_state, sid),
+            app_state.lc,
+            app_state.registry.pending_learning_count(sid),
+        )
 
     @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/prompt")
     async def prompt(sid: str, body: PromptBody):
@@ -1786,6 +1823,116 @@ def build_app(app_state, cfg) -> FastAPI:
         app_state.lc.events.add(None, "lib_deleted", path)
         app_state.lc.usage.invalidate()
         return {"deleted": f"lib/{path}", "size": size}
+
+    # ------------------------------------------------------------------ #
+    # learning queue                                                       #
+    # ------------------------------------------------------------------ #
+
+    def _learnings_changed(action: str) -> None:
+        """One app-wide event carrying the badge state, so views patch
+        without a fetch."""
+        reg = app_state.registry
+        app_state.lc.events.add(
+            None,
+            "learnings_changed",
+            json.dumps(
+                {
+                    "action": action,
+                    "total": reg.learning_counts()["pending"],
+                    "sessions": reg.pending_learning_counts(),
+                },
+                separators=(",", ":"),
+            ),
+        )
+        # an accept or a prune moves library bytes, so the meters are stale
+        app_state.lc.usage.invalidate()
+
+    def _learning_host(body: LearningsAcceptBody) -> str | None:
+        """The optional retarget host; a value that cleans to nothing is a 400."""
+        if body.host is None:
+            return None
+        target = clean_host(body.host)
+        if not target:
+            raise HTTPException(status_code=400, detail="the host to file under is not a host")
+        return target
+
+    def _learning_ids(body: LearningsBody) -> list[str]:
+        ids: list[str] = []
+        for i in body.ids:
+            if not isinstance(i, str) or not _LEARNING_ID.fullmatch(i):
+                raise HTTPException(
+                    status_code=400, detail=f"not a learning id: {str(i)[:40]!r}"
+                )
+            if i not in ids:
+                ids.append(i)
+        if not ids:
+            raise HTTPException(status_code=400, detail="ids is empty")
+        return ids
+
+    @app.get(f"/api/{API_VERSION}/learnings")
+    async def list_learnings(
+        request: Request, status: str | None = Query(default=None)
+    ):
+        """The queue and the installed ledgers, in one ETag'd fetch."""
+        if status is not None and status not in (
+            LEARN_PENDING,
+            LEARN_ACCEPTED,
+            LEARN_REJECTED,
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="status must be "
+                + "|".join((LEARN_PENDING, LEARN_ACCEPTED, LEARN_REJECTED)),
+            )
+        got = await app_state.lc.learnings.listing(status=status)
+        return _json_etag_response(got, request)
+
+    @app.post(f"/api/{API_VERSION}/learnings/accept")
+    async def accept_learnings(body: LearningsAcceptBody):
+        """Install proposals into the library."""
+        ids = _learning_ids(body)
+        try:
+            got = await app_state.lc.learnings.accept(ids, host=_learning_host(body))
+        except DeliveryError as e:
+            raise HTTPException(status_code=500, detail=f"cannot publish the ledger: {e}")
+        if not got["accepted"]:
+            raise HTTPException(status_code=404, detail="no such learning(s)")
+        _learnings_changed("accept")
+        return JSONResponse(status_code=200, content=got)
+
+    @app.post(f"/api/{API_VERSION}/learnings/reject")
+    async def reject_learnings(body: LearningsBody):
+        """Refuse proposals; the rows stay decided."""
+        ids = _learning_ids(body)
+        got = app_state.lc.learnings.reject(ids)
+        if not got["rejected"]:
+            raise HTTPException(status_code=404, detail="no such learning(s)")
+        _learnings_changed("reject")
+        return got
+
+    @app.post(f"/api/{API_VERSION}/learnings/restore")
+    async def restore_learnings(body: LearningsBody):
+        """A decision back to pending; undoing a published accept is prune."""
+        ids = _learning_ids(body)
+        got = app_state.lc.learnings.restore(ids)
+        if not got["pending"]:
+            raise HTTPException(status_code=404, detail="no such learning(s)")
+        _learnings_changed("restore")
+        return got
+
+    @app.delete(f"/api/{API_VERSION}/learnings/installed/{{host}}/{{learning_id}}")
+    async def prune_installed_learning(host: str, learning_id: str):
+        """Drop one installed fact."""
+        if not _LEARNING_ID.fullmatch(learning_id or ""):
+            raise HTTPException(status_code=400, detail="not a learning id")
+        try:
+            got = await app_state.lc.learnings.prune_installed(host, learning_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="no such installed learning")
+        except DeliveryError as e:
+            raise HTTPException(status_code=500, detail=f"cannot publish the ledger: {e}")
+        _learnings_changed("prune")
+        return got
 
     # ------------------------------------------------------------------ #
     # extension dialogs (the run waits on the human; the dialog dies with

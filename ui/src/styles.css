@@ -1262,3 +1262,49 @@ a {
   font-size: 11px;
   color: var(--muted);
 }
+
+/* ---- findings (the learning queue) ---- */
+.mono {
+  font-family: ui-monospace, Menlo, monospace;
+}
+
+.learn-fact {
+  background: var(--bg2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 12px;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+
+.learn-why {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.learn-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sect.with-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sect.with-action .btn {
+  margin-left: auto;
+}
+
+.badge-count {
+  min-width: 16px;
+  text-align: center;
+}
+
+.learn-move {
+  flex: 1;
+  min-width: 0;
+}

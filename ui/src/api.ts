@@ -5,6 +5,8 @@ import type {
   FilesResp,
   KeepRow,
   KeptResp,
+  LearningsResp,
+  LearningsWriteResp,
   LibResp,
   MessagesResp,
   ModelCatalog,
@@ -688,6 +690,62 @@ export async function deleteLibFile(path: string): Promise<number> {
 
 export const libDownloadUrl = (path: string) => `/api/v1/files/lib/${encodePath(path)}`;
 
+// ---- the learning queue (app/learn.py) ----
+let learnEtag = "";
+let learnRows: LearningsResp | null = null;
+
+/** The whole queue and the installed ledgers in one ETag'd body; filtering is client-side. */
+export async function listLearnings(): Promise<LearningsResp> {
+  const headers: Record<string, string> = {};
+  if (learnEtag) headers["if-none-match"] = learnEtag;
+  const r = await fetch("/api/v1/learnings", { headers });
+  if (r.status === 304 && learnRows) return learnRows;
+  if (!r.ok) throw new Error(`/learnings -> ${r.status}`);
+  const data = (await r.json()) as LearningsResp;
+  learnEtag = r.headers.get("etag") ?? "";
+  learnRows = data;
+  return data;
+}
+
+async function learnPost(
+  path: string,
+  ids: string[],
+  host?: string,
+): Promise<LearningsWriteResp> {
+  const r = await fetch(`/api/v1/learnings/${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(host ? { ids, host } : { ids }),
+  });
+  if (!r.ok) {
+    let detail = `${r.status}`;
+    try {
+      detail = (await r.json()).detail ?? detail;
+    } catch {
+      /* non-JSON */
+    }
+    throw new Error(`${path} -> ${detail}`);
+  }
+  return await r.json();
+}
+
+/** Install the named notes into the library. */
+export const acceptLearnings = (ids: string[], host?: string) =>
+  learnPost("accept", ids, host);
+export const rejectLearnings = (ids: string[]) => learnPost("reject", ids);
+export const restoreLearnings = (ids: string[]) => learnPost("restore", ids);
+
+/** Drop one installed fact; resolves with the bytes the library gave back. */
+export async function pruneInstalled(host: string, id: string): Promise<number> {
+  const r = await fetch(
+    `/api/v1/learnings/installed/${encodeURIComponent(host)}/${id}`,
+    { method: "DELETE" },
+  );
+  if (!r.ok) throw new Error(`prune ${host}/${id} -> ${r.status}`);
+  const got = (await r.json()) as { freed?: number };
+  return got.freed ?? 0;
+}
+
 // ---- byte meters (a report, never a limit) ----
 export const usage = () => jget<UsageResp>("/api/v1/usage");
 
@@ -737,6 +795,8 @@ export function subscribeGlobal(
     "file_deleted",
     "file_renamed",
     "keep_deleted",
+    "learnings_staged",
+    "learnings_changed",
     "session_renamed",
     "update_applying",
     "update_restarted",
@@ -853,6 +913,7 @@ export function subscribeEvents(
     "file_deleted",
     "file_renamed",
     "session_renamed",
+    "learnings_staged",
     "gap",
   ];
   return _bind(es, names, onEvent, onGap, onReopen);

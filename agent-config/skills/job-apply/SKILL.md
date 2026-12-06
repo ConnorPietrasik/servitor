@@ -173,12 +173,20 @@ against the attached headed browser (headless-only) — use the renderer.
 ## Learning
 
 You will meet a form that is not in `<skill>/references/ats.md`, or a board that behaves
-differently than documented. Record it so the next session starts ahead —
-`<skill>/references/learning.md` and `<skill>/scripts/learn.mjs`. Facts you verify go to
-`outbox/learnings/<host>.md` (never into the installed skill: it is read-only,
-per-session scratch, invisible to every other session, and gone at
-release). Before touching an unfamiliar host, read what is already known about
-it: `node <skill>/scripts/learn.mjs show <host>` (installed notes plus this session's new entries, merged).
+differently than documented. When you verify what actually works, you can
+record it with `<skill>/scripts/learn.mjs` (`<skill>/references/learning.md`
+has the full loop):
+
+```bash
+node <skill>/scripts/learn.mjs add --host <host> --title "..." \
+  --verified "<the command or selector that worked>" --because "<the failure it avoids>"
+```
+
+That writes `outbox/learnings/ledger.jsonl`, which is a proposal: a human's
+accept on the **Findings** screen publishes it. Mention at the end of the run
+what is waiting there. `lib/` and the installed skill are read-only, so the
+outbox ledger is the only thing you can write. Before touching an unfamiliar
+host, read what is known: `node <skill>/scripts/learn.mjs show <host>`.
 
 ## Rules
 

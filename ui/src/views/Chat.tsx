@@ -486,6 +486,11 @@ export default function Chat() {
       case "agent_settled":
         setRunning(false);
         break;
+      case "learnings_staged":
+        // the queue moved for this session: the badge is the row's count,
+        // and the row is one cheap fetch (the event carries counts only)
+        if (sid) void refreshRow(sid);
+        break;
       case "model_changed": {
         // the switch is transcript state; the event carries provider/id.
         // The row refresh keeps the chip right while the process is live;
@@ -1885,6 +1890,15 @@ export default function Chat() {
             >
               🌐{row.browser_handoff ? " ⚠" : ""}
             </button>
+          )}
+          {row && row.learnings_pending > 0 && (
+            <Link
+              className="chip warn"
+              to="/learnings"
+              title={`${row.learnings_pending} field note(s) this session recorded, waiting for you`}
+            >
+              🧠 {row.learnings_pending}
+            </Link>
           )}
           <span className={`chip ${running ? "live" : "idle"}`}>
             {running ? "running" : row?.live_process ? "idle" : "offline"}

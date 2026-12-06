@@ -30,6 +30,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -1113,6 +1114,89 @@ def check_usage_meters(rep: Report, root: str) -> None:
     )
 
 
+def check_learnings(rep: Report, root: str, registry) -> None:
+    """The queue counts are reported, not judged; the check is readability —
+    a ledger no session can read through its ``./lib`` bind is invisible to
+    every agent.
+    """
+    from app.learn import LIB_DIR, parse_ledger
+
+    counts = registry.learning_counts()
+    rep.add(
+        "learnings.queue",
+        PASS,
+        f"{counts['pending']} waiting, {counts['accepted']} accepted, "
+        f"{counts['rejected']} refused",
+    )
+    lib_root = state_paths(root).lib
+    lower = f"{lib_root}/{LIB_DIR}"
+    try:
+        names = sorted(os.listdir(lower))
+    except OSError:
+        rep.add("learnings.readable", PASS, "no installed learnings yet")
+        return
+    unreadable: list[str] = []
+    # every directory from the library root down to the ledgers must carry
+    # the OTHER-execute bit: a session reaches them through its ./lib bind
+    # as "other", and one closed door hides the whole row behind it. The
+    # owner/group bits are nobody's business here — root writes these.
+    d = lib_root
+    shown = os.path.basename(lib_root) or lib_root
+    chain = [(d, shown)]
+    for part in LIB_DIR.split("/"):
+        d = os.path.join(d, part)
+        shown = f"{shown}/{part}"
+        chain.append((d, shown))
+    for d, shown in chain:
+        try:
+            st = os.stat(d)
+        except OSError:
+            unreadable.append(f"{shown}/ (gone between listing and stat)")
+            continue
+        if not stat.S_ISDIR(st.st_mode) or not st.st_mode & 0o001:
+            unreadable.append(f"{shown}/ (not traversable by sessions)")
+    ledgers = facts = 0
+    largest = 0
+    for name in names:
+        if not name.endswith(".jsonl"):
+            continue
+        ledgers += 1
+        p = os.path.join(lower, name)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            unreadable.append(f"{name} (gone between listing and stat)")
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            unreadable.append(f"{name} (not a regular file)")
+            continue
+        if not st.st_mode & 0o004:
+            unreadable.append(f"{name} (not readable by sessions)")
+            continue
+        facts += len(parse_ledger(_read_text(p)))
+        largest = max(largest, st.st_size)
+    if unreadable:
+        rep.add(
+            "learnings.readable", FAIL, f"sessions cannot read: {'; '.join(unreadable[:4])}"
+        )
+    else:
+        rep.add(
+            "learnings.readable",
+            PASS,
+            f"{ledgers} host ledger(s), {facts} installed fact(s), largest "
+            f"{largest // 1024}KB",
+        )
+
+
+def _read_text(path: str) -> str:
+    """A file the doctor only counts."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 def check_keys_absent(rep: Report, args: argparse.Namespace, root: str) -> None:
     needles: list[str] = []
     for var in (args.api_key_env, args.exa_key_env):
@@ -1742,6 +1826,7 @@ async def main(argv: list[str]) -> int:
     check_delivery(rep, args.state)
     check_session_mounts(rep, args.state, registry)
     check_usage_meters(rep, args.state)
+    check_learnings(rep, args.state, registry)
     check_keys_absent(rep, args, args.state)
     check_update_waiting(rep, args)
     if args.skip_spawn:
