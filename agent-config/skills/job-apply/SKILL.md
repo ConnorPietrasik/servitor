@@ -1,6 +1,6 @@
 ---
 name: job-apply
-description: Apply to a job posting end to end in the session's own browser — capture the posting, build a targeted resume, fill the application form, stop for human review before submit, and leave the durable job record. Use when asked to apply to a job, fill an application, or prepare for an interview about a past application.
+description: Apply to a job posting end to end in the session's own browser. Use when asked to apply to a job, fill an application, or prepare for an interview about a past application.
 ---
 
 # Job apply
@@ -17,23 +17,17 @@ same commands after a `cd` into the copy, where the outbox is `../../outbox`.
 
 ```bash
 test -f lib/jobs/apply/profile.yaml && echo "profile ok"
-test -n "$SERVITOR_BROWSER_CDP_URL" && echo "browser url ok"
-command -v chromium playwright-cli node
-curl -s --max-time 5 "$SERVITOR_BROWSER_CDP_URL/json/version" | head -c 120
+command -v chromium node
 ```
 
 - No `lib/jobs/apply/profile.yaml` → stop: "put your `profile.yaml` (and
   `answers.md`) in `lib/jobs/apply/` on the host and run `make sync`" — the shape
   to start from is `lib/jobs/apply/profile.example.yaml`. Never invent profile
   data and never write into `lib/` (it is read-only by design).
-- No `playwright-cli` → the guest never got the CLI: "run `make sync` on the
-  host". No `$SERVITOR_BROWSER_CDP_URL` at all → this session was created
-  without a browser (the flag is create-time, like strict) or is strict; say so
-  and stop rather than scraping with HTTP.
-- URL set but `/json/version` does not answer → the browser is not up yet. Ask
-  the human to open the session's **browser** tab (it starts it), then wait and
-  retry a few times — it is a real headed browser starting a real profile.
-  Never start or kill a browser yourself: it is the human's window too.
+- The browser preflight is the **browser** skill's (its `SKILL.md`): no
+  `$SERVITOR_BROWSER_CDP_URL`, no `playwright-cli`, or a CDP endpoint that does
+  not answer — each failure stops the application with its own say-and-stop.
+  Run it before the first browser command.
 - `lib/jobs/apply/` is the **read-only source**. Copy it into the workdir and
   work on the copy (`cp -r lib/jobs/apply/. work/job-applications` — the
   trailing `/.` copies the *contents*, so the builder lands at
@@ -42,45 +36,11 @@ curl -s --max-time 5 "$SERVITOR_BROWSER_CDP_URL/json/version" | head -c 120
 
 ## Browser
 
-The session owns one browser (its own display, its own loopback CDP port —
-`$SERVITOR_BROWSER_CDP_URL` is the only one you can reach, and the firewall
-keeps it that way). Its profile belongs to the **slot** and is durable: the
-logins, cookies and saved credentials in it are still there for the next session
-on this slot, and everything you change in them stays changed. Attach once per
-session, reuse the session name for every later command:
-
-```bash
-<skill>/scripts/browser-attach.sh      # attaches via $SERVITOR_BROWSER_CDP_URL; prints the -s=<name>
-PW="playwright-cli -s=<name>"        # from here on, every browser command goes through $PW
-$PW tab-list
-```
-
-Command semantics and the measured gotchas are in
-`<skill>/references/browser-cli.md` — read it before the first application, it is
-short.
-
-Because the profile outlives you, treat it as the human's long-lived identity and
-not scratch space: never delete or clear browsing data, and never save, change, or export a password — a
-browser that is not logged in is a handoff (`outbox/HANDOFF.md`), not a problem
-you solve.
-`$PW detach` at the very end leaves the browser running for the human; never
-`close` (that ends the human's session too).
-
-### Handing the browser to a human
-
-Logins, captchas, 2FA, and any field you are not sure about belong to the
-human. Say so with one file — it puts a badge on their session list and on the
-browser tab, and it is the only summoning channel a session has (the API
-authenticates no user, so no credential for it could ever be handed to you):
-
-```bash
-printf '%s\n' "captcha on the login at greenhouse.example — take over, then tell me to continue" > outbox/HANDOFF.md
-```
-
-Then stop touching the browser and wait for the next message. One line, said
-plainly: it is what they read on a phone. Writing the file again calls them
-again. While a handoff is up, the human may be filling the very form you were on:
-re-`$PW snapshot` before you type anything rather than trusting old refs.
+All browser work goes through the **browser** skill — read its `SKILL.md` and
+run its attach before the first browser command. From then on every browser
+command goes through its `$PW`, its rules bind (the slot-durable profile is the
+human's identity; `detach`, never `close`), and its `outbox/HANDOFF.md` is the
+summoning channel this workflow uses whenever the human has to take over.
 
 ## Workflow
 
@@ -124,9 +84,9 @@ re-`$PW snapshot` before you type anything rather than trusting old refs.
    recipe in `resume-build.md` — `tab-new file://` is refused by the CLI). Flag
    anything guessed, closest-match, or absent from the profile. **Then stop and
    wait for explicit approval.** The human submits: write the handoff file
-   (above) with one line saying what is on screen and what you need them to
-   press, and put the review tab in front. Never click Submit unapproved, and never re-click it
-   "to be sure".
+   (the browser skill's channel) with one line saying what is on screen and
+   what you need them to press, and put the review tab in front. Never click
+   Submit unapproved, and never re-click it "to be sure".
 10. When the human says it is submitted, take their word (do not re-verify the
     confirmation page — it wastes a turn and invites a rabbit hole). Finish
     the record per `<skill>/references/job-record.md`: `README.md`, `job.yaml`,
@@ -148,9 +108,7 @@ The writer cannot see this conversation, so the call carries everything:
 `paths` = `work/job-applications/profile.yaml` (its `cover_letter` notes
 bind — length, tone, opening, always_mention, forbidden),
 `work/job-applications/answers.md` and `outbox/jobs/<slug>/post.md` (the
-posting in the employer's own words). The letter is drafted fresh from the
-posting — never from a previous letter's phrasing, which is how letters turn
-generic. `task`: cover letter for `<slug>`; `format`: plain text, no markup,
+posting in the employer's own words). `task`: cover letter for `<slug>`; `format`: plain text, no markup,
 the prose contract above; `output_path`:
 `work/job-applications/cover-letters/<slug>.txt`; `words`: the TOP of the
 length note (the tool's budget is a ceiling only) — the profile's full range
@@ -159,8 +117,7 @@ is `wc -w`'d on the prose and flagged at review if out of range;
 model unavailable → draft the same prose yourself from the same inputs and
 say so at review.
 
-Then the builder, which adds the resume's header (same derivation as the
-resume — the pair must print identically) and today's date, and renders via
+Then the builder, which adds the resume's header and today's date, and renders via
 the shared renderer:
 `node work/job-applications/resume/cover-letter.mjs work/job-applications/cover-letters/<slug>.txt outbox/jobs/<slug>/cover-letter.pdf`.
 Upload that PDF and show it in full at review. `$PW pdf` does **not** work
@@ -192,11 +149,11 @@ host, read what is known: `node <skill>/scripts/learn.mjs show <host>`.
 
 - **Never invent data.** No matching profile value → ask, or leave the field for
   the human and list it under gaps in `outbox/gaps.md`.
-- **Never logins, passwords, 2FA, or CAPTCHAs** — including "Continue with
-  Google/Apple/GitHub". A sign-in the human has to finish is a
-  handoff, not a step to attempt. Hand those to the human through the viewer
-  (`$PW run-code "(page) => page.bringToFront()"`, then say what you need);
-  continue after they confirm.
+- **Never logins, passwords, or 2FA** — including "Continue with
+  Google/Apple/GitHub" (the browser skill's rule, applied here): a sign-in the
+  human has to finish is a handoff, not a step to attempt. Hand those to the
+  human through the viewer (`$PW run-code "(page) => page.bringToFront()"`,
+  then say what you need); continue after they confirm.
 - **Pushback is an answer, not a puzzle.** A "too many requests", a captcha where
   there was none, a session that dumps you back to step 1 — stop, report exactly
   what you saw, hand off if a human is needed. Retrying a throttled flow turns a

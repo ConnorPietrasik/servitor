@@ -103,7 +103,7 @@ not work — playwright-core refuses the `file:` protocol in every URL-taking
 command — so open it through raw Playwright, which has no such rule:
 
 ```bash
-<pw> run-code "async (page) => { const p = await page.context().newPage(); \
+$PW run-code "async (page) => { const p = await page.context().newPage(); \
   await p.goto('file:///abs/outbox/jobs/<slug>/resume.pdf'); return p.url(); }"
 ```
 

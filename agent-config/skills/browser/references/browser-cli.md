@@ -1,7 +1,6 @@
 # playwright-cli against this session's browser
 
-Every fact here was measured against a real Chromium over CDP.
-`<pw>` means `playwright-cli -s=<name>` (the name `scripts/browser-attach.sh` prints).
+`$PW` is `playwright-cli -s=<name>` — the name `scripts/browser-attach.sh` prints; its `PW=…` line sets the variable.
 Sessions are keyed to the **workspace**, so run every browser command from the session
 workdir.
 
@@ -16,7 +15,7 @@ the record.
 
 ## Snapshots and refs
 
-- `<pw> snapshot` prints the aria tree with `ref=eNN`. **Refs belong to that
+- `$PW snapshot` prints the aria tree with `ref=eNN`. **Refs belong to that
   snapshot generation** — after any re-render (rows added, dependent options,
   step change) take a fresh one before clicking a ref. A stale ref can resolve to
   a *different* element and the click will "succeed" on the wrong thing.
@@ -27,7 +26,7 @@ the record.
   returns matches with context — prefer it to pulling a 5 000-line snapshot into
   context. `--max-results=N`, `--filename=f` to keep the hits.
 - Custom listboxes usually DO appear in this snapshot (it is Playwright's own
-  aria tree, not the browser's truncated one). Where a board still hides its
+  aria tree, not the browser's truncated one). Where a page still hides its
   options (portal + `aria-hidden`, canvas), read them with `eval`.
 
 ## Input: the one distinction that matters
@@ -42,16 +41,16 @@ has focus, and it produces real key events (measured: `keydown` + `input` per
 character). The pattern for a framework-sensitive field is therefore
 
 ```
-<pw> click <ref>            # real, trusted click → focus
-<pw> press Control+a
-<pw> press Delete
-<pw> type "Seattle"
-<pw> press Tab              # blur / commit
+$PW click <ref>             # real, trusted click → focus
+$PW press Control+a
+$PW press Delete
+$PW type "Milpitas"
+$PW press Tab               # blur / commit
 ```
 
 `select <ref> <value>` is `selectOption` with the **raw option value**, not the
 label — measured: `select e9 9` works, `September` would be silently rejected on
-a board whose month values are `1`–`12`. Dump the values first:
+a form whose month values are `1`–`12`. Dump the values first:
 `eval "(el) => [...el.options].map(o => [o.value, o.text])" <ref>`.
 `check`/`uncheck`, `click`/`dblclick`, `hover`, `drag`, `press`, `mousemove`,
 `mousewheel` all behave as real input.
@@ -66,13 +65,13 @@ then a fresh snapshot, then click, then verify state in the DOM.
 
 - `eval "() => …" [ref] [--filename=f]` — the argument is a *function*; it must
   `return` a value. `--raw eval` prints bare JSON, which is what you want when
-  parsing. `--filename` writes the result to a file (that is how the posting text
-  gets to `capture-posting.mjs --from-file` without passing through context).
+  parsing. `--filename` writes the result to a file — keep large output out of
+  context; downstream steps read the file.
 - `run-code "(page) => …" [--filename=f]` — a Playwright snippet invoked with one
   argument, `page`. This is the escape hatch for anything the flat commands cannot
   do: `page.waitForResponse`, `page.on('dialog')`, frame locators,
   `page.bringToFront()`, custom read-back loops. `--filename` loads the code from
-  a file — that is how the bundled helpers are used.
+  a file — that is how page-side helper scripts are used.
 - Open shadow roots are pierced by locators; **closed** ones are not — for a
   closed root, walk from the host element with `eval`.
 - Same-origin iframes are transparent to `eval`, but a Playwright locator needs
@@ -86,13 +85,12 @@ measured on `input[type=file]` with `hidden`: no actionability wait, `change`
 fires, the parse starts.
 
 ```
-<pw> run-code "(page) => page.setInputFiles('#main-attachment', '/abs/path/resume.pdf')"
+$PW run-code "(page) => page.setInputFiles('#main-attachment', '/abs/path/file.pdf')"
 ```
 
-Absolute paths only. This retires the old "make the hidden input visible,
-re-snapshot, upload to its uid" workaround.
+Absolute paths only.
 
-`<pw> upload <abs files…>` works **only with a file chooser already open**
+`$PW upload <abs files…>` works **only with a file chooser already open**
 (measured error: `upload requires an open file chooser`). So: click the control
 that opens the chooser, then `upload`. Playwright intercepts the chooser, so no
 native dialog appears — but the open chooser **blocks the page**: every other
@@ -106,21 +104,22 @@ the file, or `run-code "(page) => page.once('filechooser', fc => fc.cancel())"`
 A blocking dialog is surfaced, not swallowed: the command fails with
 `… is blocked by an open "alert" dialog with message "…"; run dialog-accept or
 dialog-dismiss first`, and every later reply repeats `### Modal state` until it is
-handled. `<pw> dialog-accept [prompt text]` / `dialog-dismiss`, then re-snapshot.
+handled. `$PW dialog-accept [prompt text]` / `dialog-dismiss`, then re-snapshot.
 Page and form data survive the dialog.
 
 ## Tabs
 
 `tab-list`, `tab-new [url]`, `tab-select <index>`, `tab-close [index]`.
 `tab-select` changes *your* context only — to raise the tab in the human's viewer
-(and keep it there while they watch): `<pw> run-code "(page) =>
+(and keep it there while they watch): `$PW run-code "(page) =>
 page.bringToFront()"`. `goto <url>`, `reload`, `go-back`, `go-forward`;
 `resize <w> <h>`.
 
 `goto` refuses the `file:` protocol ("Access to \"file:\" protocol is blocked"):
-to see a locally built page — a resume you just assembled, the posting html you
-captured — render it with `lib/jobs/apply/resume/render-pdf.sh` and read the pdf,
-dont start a web server to preview your own files.
+to see a locally built page, open it through raw Playwright instead — the flat
+commands refuse `file:`, a `run-code` page does not: `run-code "(page) =>
+page.goto('file:///abs/path/page.html')"` (a fresh `context().newPage()` when
+the current tab must not navigate).
 
 Two things about the human's side of the glass: the viewer is the *display*, so
 it shows whichever tab is in front, while your `$PW` context is whichever tab
@@ -133,35 +132,30 @@ Nothing you do conflicts with it; do not try to close it.
 
 ## Evidence
 
-- `screenshot --filename outbox/jobs/<slug>/review-<step>.png [--full-page]` —
-  the review gate and the confirmation page.
-- `requests [--filter "/applySubmit|validate/"] [--all] [--static] [--clear]`,
-  then `request <n>`, `request-body <n>`, `response-body <n>` — this is how you
+- `screenshot --filename <record-path> [--full-page]` — the visual evidence for
+  the record: the states the human must see, and the confirmation pages.
+- `requests [--filter "/<regex>/"] [--all] [--static] [--clear]`, then
+  `request <n>`, `request-body <n>`, `response-body <n>` — this is how you
   prove a step actually saved instead of trusting the UI (a `200` from a shared
   endpoint is not a step advance; check the status *and* re-snapshot the step).
 - `console [warn|error] [--all] [--clear]` — the page's own errors, cheaper than
   reading the network for a JS failure.
 - `tracing-start` / `tracing-stop`, `video-start app.webm` / `video-stop` — a
-  trace of a contested application is worth its bytes when a value goes missing.
+  trace of a contested step is worth its bytes when a value goes missing.
 - `generate-locator <ref>` — prints the Playwright locator for a ref. When you
   learn a selector worth keeping, record the locator, not the ref.
-- `state-save cookies.json` / `state-load` — cookies + storage as one file. This
-  is the human's tool for refreshing logins, not yours; do not move storage
-  between sessions on your own initiative.
-- `pdf` is **headless-mode only** — against this headed browser it fails. Render
-  PDFs with `lib/jobs/apply/resume/render-pdf.sh`.
+- `pdf` is **headless-mode only** — against this headed browser it fails.
 
 ## Sessions
 
 `attach` once (`scripts/browser-attach.sh`); attached browsers are never
-auto-detached, so a long human detour is safe. `<pw> list` shows sessions;
+auto-detached, so a long human detour is safe. `$PW list` shows sessions;
 `kill-all` clears a wedged daemon; `detach` leaves Chrome running for the human.
-Never `close` mid-application unless the human asks — it kills their window too.
+Never `close` mid-task unless the human asks — it kills their window too.
 An unexpected `The browser '…' is not open` means the daemon died or you changed
 workspace: `cd` back to the workdir and re-`attach`.
 
 `drop <ref> --data "text/plain=…"` dispatches real drag events but delivers
 nothing unless the target `preventDefault()`s `dragover` — measured as a silent
-no-op on a plain listener. Where a board's add-control wants a drop, use the
-board's own verified helper (`scripts/workday-picker-add.mjs`) rather than
-assuming `drop` works.
+no-op on a plain listener. Where a control wants a drop, use a verified
+page-side helper for that control rather than assuming `drop` works.

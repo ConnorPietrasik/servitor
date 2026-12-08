@@ -1,13 +1,14 @@
 # Per-board mechanics
 
 Field-verified against real applications. Read the section for the board you are
-on. `<pw>` = `playwright-cli -s=<name>`. "Real click" / "real keystrokes" means
+on. `$PW` is `playwright-cli -s=<name>` — the browser skill's attach sets it. "Real click" / "real keystrokes" means
 `click` / `type` (trusted input); `fill` and `eval`-driven writes are **not**
 keyboard input and some frameworks will not commit them.
 
 The general traps — refs going stale across re-renders, off-viewport controls,
 dependent fields, cross-origin iframes, autocomplete popups that live outside the
-page — are in `browser-cli.md`; every board below hits at least one of them.
+page — are in the **browser** skill's `references/browser-cli.md`; every board
+below hits at least one of them.
 
 This file is hand-written strategy; narrower facts a session verifies land in
 the library at `lib/jobs/apply/learnings/<host>.jsonl`. When the two describe
@@ -58,7 +59,7 @@ the same fact, fix this file.
   "Microsoft Windows", "Structured Query Language (SQL)") and ranking varies
   between runs — match exact full names, and probe an unfamiliar skill with one
   call first. Record the names that worked (`learning.md`).
-- **Verify saves**: after Save and Continue, `<pw> requests --filter
+- **Verify saves**: after Save and Continue, `$PW requests --filter
   "/(validate|package)/"` and check for 400s (`request <n>`,
   `response-body <n>`) before trusting the UI.
 
@@ -85,7 +86,7 @@ the same fact, fix this file.
 - **Zip/Postal Code** is its own autocomplete: `type` the zip, then click the
   returned suggestion (it carries city / county / state / country).
 - **Step advance**: `Continue` POSTs to `/applySubmit` and a `200` does **not** mean
-  the step advanced (the same endpoint serves zip lookups). `<pw> requests
+  the step advanced (the same endpoint serves zip lookups). `$PW requests
   --filter /applySubmit/` *and* re-snapshot to confirm the `step`/`stepname` in the
   URL changed.
 - **JS fills can fail to commit to React state, silently**: native setter +
