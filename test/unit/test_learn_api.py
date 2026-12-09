@@ -22,6 +22,7 @@ from app.iso.layout import state_paths
 from app.learn import LEDGER_DIR, LEDGER_FILE, Learnings, entry_id
 from app.lifecycle import EventFeed
 from app.registry import Registry
+from _grants import CAPS
 
 SID = "s1"
 KEY = "k"
@@ -65,13 +66,13 @@ def make_state(tmp_path, *, widen=True):
         reg.db.row_factory = sqlite3.Row
     delivery = Delivery(root)
     for s in (SID, "s2"):
-        reg.upsert_session(s, slot="slot1", state="live")
+        reg.upsert_session(s, slot="slot1", state="live", capabilities=CAPS)
         Path(state.outbox_for(s)).mkdir(parents=True, exist_ok=True)
     hubs: dict[str, SseHub] = {}
     hub = lambda s: hubs.setdefault(s, SseHub(s))  # noqa: E731
     lc = SimpleNamespace(
         live={},
-        cfg=SimpleNamespace(registry=reg, gc_idle_days=14.0),
+        cfg=SimpleNamespace(registry=reg, gc_idle_days=14.0, state=state),
         events=EventFeed(hub_getter=hub, global_hub=hub("*")),
         files=SimpleNamespace(sweep=lambda *_a, **_k: None),
         usage=UsageMeter(str(root)),
@@ -84,6 +85,8 @@ def make_state(tmp_path, *, widen=True):
     from app.lifecycle import Lifecycle
 
     lc.ingest_learnings = MethodType(Lifecycle.ingest_learnings, lc)
+    # the row's read-only glyph is the shipped derivation, bound to this stub
+    lc.read_only_grant = MethodType(Lifecycle.read_only_grant, lc)
     app_state = SimpleNamespace(
         registry=reg, lc=lc, delivery=delivery, state=state, boot_report=0
     )

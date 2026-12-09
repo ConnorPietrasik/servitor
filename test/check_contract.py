@@ -197,6 +197,28 @@ def unquoted_heredoc_bodies(path: Path) -> list[list[tuple[int, str]]]:
     return bodies
 
 
+def str_tuple(tree: ast.Module, name: str) -> tuple[str, ...]:
+    """A module-level ``NAME: tuple[str, ...] = (...)`` of string literals, read
+    as AST — this lint never imports runtime code."""
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.Assign, ast.AnnAssign))
+            and isinstance(node.value, (ast.Tuple, ast.List))
+        ):
+            targets = (
+                [node.target] if isinstance(node, ast.AnnAssign) else node.targets
+            )
+            if any(
+                isinstance(t, ast.Name) and t.id == name for t in targets
+            ):
+                return tuple(
+                    el.value
+                    for el in node.value.elts
+                    if isinstance(el, ast.Constant) and isinstance(el.value, str)
+                )
+    return ()
+
+
 def main() -> int:
     import yaml  # PyYAML — in the venv (`make venv`)
 
@@ -406,6 +428,169 @@ def main() -> int:
         "outbox/" in system_md and "inbox/" in system_md and "lib/" in system_md,
         "SYSTEM.md documents the inbox/outbox/lib layout",
     )
+    # --- the capability catalogue ---------------------------------------- #
+    launch_tree = ast.parse((REPO / "app" / "rpc" / "launch.py").read_text())
+    env_grantable = set(str_tuple(launch_tree, "GRANTABLE_ENV_KEYS"))
+    flags = str_tuple(launch_tree, "LAUNCH_FLAGS")
+    forbidden = str_tuple(launch_tree, "SESSION_FORBIDDEN_ARGV")
+    check(
+        {"--no-approve", "--no-context-files", "--no-extensions",
+         "--no-skills", "--no-prompt-templates"} <= set(flags),
+        "LAUNCH_FLAGS closes discovery on every session line",
+        str(flags),
+    )
+    check(
+        {"--approve", "--api-key"} <= set(forbidden),
+        "SESSION_FORBIDDEN_ARGV forbids --approve/--api-key",
+        str(forbidden),
+    )
+
+    caps_path = ac / "capabilities.json"
+    check(
+        caps_path.is_file(),
+        "capabilities.json present — the catalogue ships with the config",
+    )
+    READ_ONLY_BUILTINS = {"read", "grep", "find", "ls"}
+    ATOM_KEYS = {"id", "title", "group", "doc", "tools", "extensions",
+                 "builtins", "skills", "env", "requires", "browser", "mount_lib"}
+    PRESET_KEYS = {"id", "title", "doc", "tools", "capabilities", "prompt",
+                   "origin"}
+    EXTENSION_KEYS = {"web-access", "write-prose"}
+    BUILTINS = {"builtin:mcp", "builtin:codemode", "builtin:tool-search"}
+    if caps_path.is_file():
+        cat = json.loads(caps_path.read_text())
+        atoms = {a.get("id"): a for a in cat.get("capabilities", [])}
+        check(
+            "builtin:mcp" in (atoms.get("mcp", {}).get("builtins") or []),
+            "the mcp atom wires builtin:mcp — an atom whose meaning is "
+            "code must declare the code it turns on",
+            str(atoms.get("mcp", {}).get("builtins")),
+        )
+        check(
+            len(atoms) == len(cat.get("capabilities", [])) and atoms
+            and all(atoms),
+            "capability ids are unique and non-empty",
+            f"{len(cat.get('capabilities', []))} declared, {len(atoms)} unique",
+        )
+        bad = sorted({k for a in atoms.values() for k in a} - ATOM_KEYS)
+        check(
+            not bad,
+            "every capability field is one the interpreter implements",
+            str(bad),
+        )
+        bad_env = sorted({k for a in atoms.values() for k in a.get("env", [])}
+                         - env_grantable)
+        check(
+            not bad_env,
+            "no capability names an env key outside launch.GRANTABLE_ENV_KEYS",
+            str(bad_env),
+        )
+        bad_req = sorted(
+            f"{a.get('id')}->{d}"
+            for a in atoms.values()
+            for d in a.get("requires", [])
+            if d not in atoms
+        )
+        check(
+            not bad_req,
+            "every requires entry names a capability the catalogue declares",
+            str(bad_req),
+        )
+        bad_ext = sorted({e for a in atoms.values() for e in a.get("extensions", [])}
+                         - EXTENSION_KEYS)
+        bad_bin = sorted({b for a in atoms.values() for b in a.get("builtins", [])}
+                         - BUILTINS)
+        check(not bad_ext and not bad_bin,
+              "every named extension is one the install paths feed (-e) or a "
+              "pi built-in the flag can name",
+              f"ext={bad_ext} builtin={bad_bin}")
+        bad_tools = sorted(
+            [cid for cid, a in atoms.items()
+             if not isinstance(a.get("tools", []), list)]
+            + [f"{cid}: {t!r}" for cid, a in atoms.items()
+               if isinstance(a.get("tools", []), list)
+               for t in a.get("tools", []) if not isinstance(t, str)]
+        )
+        check(not bad_tools, "every tool list is a list of strings",
+              str(bad_tools))
+        skills = sorted({s for a in atoms.values() for s in a.get("skills", [])})
+        missing = [s for s in skills
+                   if s != Path(s).name or not (ac / "skills" / s).is_dir()]
+        check(
+            not missing,
+            "every skill a capability names is a directory the config ships",
+            str(missing),
+        )
+        prompts = sorted({p.get("prompt") for p in cat.get("presets", [])
+                          if p.get("prompt")})
+        no_marker = [p for p in prompts
+                     if not (ac / p).is_file() or "[servitor-config v1]"
+                     not in (ac / p).read_text()]
+        check(
+            not no_marker,
+            "every preset prompt ships with the config and carries the "
+            "config-gate marker",
+            str(no_marker),
+        )
+        presets = {p.get("id"): p for p in cat.get("presets", [])}
+        check(len(presets) == len(cat.get("presets", [])) and {"normal", "strict"} <= set(presets),
+              "preset ids are unique and the shipped set has normal + strict",
+              str(sorted(presets)))
+        unknown = sorted({c for p in presets.values()
+                          for c in p.get("capabilities", []) if c not in atoms})
+        check(not unknown, "every preset capability exists in the catalogue",
+              str(unknown))
+        bad_shape = sorted(
+            p["id"] for p in cat.get("presets", [])
+            if set(p) - PRESET_KEYS or p.get("tools", None) not in (None, "*")
+            or not isinstance(p.get("capabilities"), list)
+        )
+        check(
+            not bad_shape,
+            "preset shape: known fields only, and tools is null (derive) or "
+            "'*' (inherit the config's defaultTools)",
+            str(bad_shape),
+        )
+
+        def closure(ids: list[str]) -> set[str]:
+            seen: set[str] = set()
+            stack = list(ids)
+            while stack:
+                cid = stack.pop()
+                if cid in seen or cid not in atoms:
+                    continue
+                seen.add(cid)
+                stack.extend(atoms[cid].get("requires", []))
+            return seen
+
+        broken = []
+        for pid, p in presets.items():
+            got = closure(p.get("capabilities", []))
+            tools = {t for c in got for t in atoms[c].get("tools", [])}
+            wants_browser = any(atoms[c].get("browser") for c in got)
+            if wants_browser and not any(
+                "bash" in atoms[c].get("tools", []) for c in got
+            ):
+                broken.append(f"{pid}: browser without bash")
+            if tools and tools <= READ_ONLY_BUILTINS and not p.get("prompt"):
+                broken.append(f"{pid}: read-only without a prompt")
+        check(
+            not broken,
+            "a preset that drives a browser has the shell it needs, and a "
+            "read-only preset carries its own prompt",
+            str(broken),
+        )
+        strict = presets.get("strict", {})
+        strict_tools = {t for c in closure(strict.get("capabilities", []))
+                        for t in atoms[c].get("tools", [])}
+        check(
+            bool(strict_tools) and strict_tools <= READ_ONLY_BUILTINS
+            and strict.get("prompt") == "STRICT_SYSTEM.md",
+            "the shipped strict preset is a non-empty subset of the read-only "
+            "pi builtins with STRICT_SYSTEM.md as its replacement prompt",
+            f"{sorted(strict_tools)} prompt={strict.get('prompt')!r}",
+        )
+
     strict_md_path = ac / "STRICT_SYSTEM.md"
     check(
         strict_md_path.is_file(),
@@ -417,32 +602,6 @@ def main() -> int:
             "[servitor-config v1]" in strict_md_path.read_text(),
             "STRICT_SYSTEM.md carries the config-gate marker [servitor-config v1]",
         )
-
-    # the strict tool allowlist is a capability boundary: it must stay a
-    # non-empty subset of pi's read-only builtins (a bash/edit/write slip-in
-    # would silently reopen the surface the mode exists to close). Read as
-    # AST like the other cross-module checks — this lint never imports
-    # runtime code (a broken app tree must fail as a named check, not an
-    # import crash).
-    launch_tree = ast.parse((REPO / "app" / "rpc" / "launch.py").read_text())
-    strict_tools: set[str] = set()
-    for node in ast.walk(launch_tree):
-        if (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == "STRICT_TOOLS"
-        ):
-            strict_tools = {
-                el.value
-                for el in node.value.elts
-                if isinstance(el, ast.Constant) and isinstance(el.value, str)
-            }
-    READ_ONLY_BUILTINS = {"read", "grep", "find", "ls"}
-    check(
-        bool(strict_tools) and strict_tools <= READ_ONLY_BUILTINS,
-        "launch.STRICT_TOOLS is a non-empty subset of the read-only pi builtins",
-        str(sorted(strict_tools)),
-    )
 
     settings = json.loads((ac / "settings.json").read_text())
     check(

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from _grants import stage_config
 import app.lifecycle as lcmod
 from app.iso import mounts as M
 from app.iso import release as release_mod
@@ -108,6 +109,7 @@ def _make_lc(tmp_path, monkeypatch):
                      ext_path=None),
         api_key="k",
     )
+    stage_config(cfg.state)  # a row resolves its grant against a version
     lc = Lifecycle(cfg)
     monkeypatch.setattr(lcmod, "_new_session_id", lambda: SID)
 
@@ -165,7 +167,7 @@ async def test_failed_start_after_spawn_cleans_and_frees(tmp_path, monkeypatch):
     lc, state, pool, reg, calls = _make_lc(tmp_path, monkeypatch)
     mounted = {}
 
-    def fake_mount(sp, lower, st, uid, gid, tk):
+    def fake_mount(sp, lower, st, uid, gid, tk, boot=False, lib=True):
         ops = [FakeOp(sp.workdir)]
         mounted["ops"] = ops
         # the table names the target, as the kernel would: release's
@@ -320,7 +322,7 @@ async def test_release_keeps_the_browser_profile_a_human_logged_in(tmp_path, mon
     lc, state, pool, reg, calls = _make_lc(tmp_path, monkeypatch)
     monkeypatch.setattr(
         M, "mount_session",
-        lambda sp, lower, st, uid, gid, tk: [FakeOp(sp.workdir)],
+        lambda sp, lower, st, uid, gid, tk, boot=False, lib=True: [FakeOp(sp.workdir)],
     )
     lc._make_driver = lambda sid, sf, live: FakeDriver(state_error=TimeoutError("get_state (simulated)"))
 

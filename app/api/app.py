@@ -8,9 +8,13 @@ Routes:
 
     GET    /healthz
     GET    /api/v1/sessions
-    POST   /api/v1/sessions              (body: display_name?, strict? — strict =
-                                                     read-only tools, no web; create-time,
-                                                     immutable)
+    POST   /api/v1/sessions              (body: display_name?, preset? xor
+                                                     capabilities? (+ prompt?) —
+                                                     a create-time capability grant)
+    GET    /api/v1/capabilities          (atoms + groups + saved sets + prompt names)
+    POST   /api/v1/presets               (save a capability set as a named preset)
+    DELETE /api/v1/presets/{id}          (a human's set only)
+    GET    /api/v1/sessions/{id}/capabilities (what this session launched with)
     GET    /api/v1/sessions/{id}
     POST   /api/v1/sessions/{id}/prompt
     POST   /api/v1/sessions/{id}/steer
@@ -140,6 +144,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.content import parse_want
 from app.api.sse import HEARTBEAT, stream_events
+from app import caps
 from app.delivery.archive import ArchiveError, stream_zip
 from app.delivery.store import (
     DeliveryError,
@@ -150,7 +155,10 @@ from app.delivery.store import (
 )
 from app.delivery.upload import OffsetMismatch, StagedError
 from app.iso import browser
+from app.iso import mounts as M
 from app.iso.configswap import ConfigSwapError
+from app.iso.configswap import active_version as config_active_version
+from app.iso.configswap import require_active_dir
 from app.iso.models import CatalogError, read_catalog
 from app.iso.spawn import slot_identity
 from app.learn import clean_host
@@ -276,8 +284,25 @@ class StableBody(BaseModel):
 
 class StartBody(BaseModel):
     display_name: str | None = None
-    strict: bool = False  # read-only tools, no web (create-time, immutable)
-    browser: bool = False  # this session gets its own chromium (create-time too)
+    #: exactly one of preset / capabilities
+    preset: str | None = None
+    capabilities: list[str] | None = None
+    #: the human's explicit prompt: required when a set derives a
+    #: read-only allowlist; it overrides the chosen set's own prompt (a
+    #: preset's included), and with no choice it replaces the default
+    #: set's
+    prompt: str | None = None
+
+
+class PresetBody(BaseModel):
+    id: str
+    title: str
+    doc: str = ""
+    capabilities: list[str]
+    #: null derives the --tools allowlist — the only value a saved set
+    #: carries ("*" is the shipped presets' inheritance, never a save)
+    tools: str | None = None
+    prompt: str | None = None
 
 
 class BrowserHandoffBody(BaseModel):
@@ -367,7 +392,19 @@ class PanelActionBody(BaseModel):
 _LEARNING_ID = re.compile(r"[0-9a-f]{12}")
 
 
-def _row_dict(r: SessionRow, lc: Lifecycle, learnings_pending: int) -> dict:
+def _read_only_flags(lc: Lifecycle, rows: list[SessionRow]) -> dict[str, bool]:
+    """The listing's read-only verdicts, computed off the loop thread: a
+    verdict reads the mount table and the config catalogue, and a proc/table
+    scan never blocks the loop (the respawn path's rule, applied to the
+    listing). ONE mount-table read for the whole listing — never one per
+    row."""
+    lower_map = M.overlay_lower_map()
+    return {r.id: lc.read_only_grant(r, lower_map=lower_map) for r in rows}
+
+
+def _row_dict(
+    r: SessionRow, lc: Lifecycle, learnings_pending: int, read_only: bool
+) -> dict:
     live = lc.live.get(r.id)
     live_process = (
         live is not None and live.driver is not None and not live.driver.exited
@@ -382,7 +419,8 @@ def _row_dict(r: SessionRow, lc: Lifecycle, learnings_pending: int) -> dict:
         "state": r.state,
         "busy": busy,
         "stable": r.stable,
-        "strict": r.strict,
+        "capabilities": r.capabilities.to_json(),
+        "read_only": read_only,
         "browser": r.browser,
         "browser_handoff": r.browser_handoff,
         "interrupted": r.interrupted,
@@ -647,28 +685,141 @@ def build_app(app_state, cfg) -> FastAPI:
         rows = app_state.registry.list_sessions(include_released=False)
         rows.sort(key=lambda r: (r.last_activity, r.created_at), reverse=True)
         pending = app_state.registry.pending_learning_counts()
+        flags = await asyncio.to_thread(_read_only_flags, app_state.lc, rows)
         return {
             "sessions": [
-                _row_dict(r, app_state.lc, pending.get(r.id, 0)) for r in rows
+                _row_dict(r, app_state.lc, pending.get(r.id, 0),
+                          flags.get(r.id, False))
+                for r in rows
             ]
         }
 
     @app.post(f"/api/{API_VERSION}/sessions")
     async def create_session(body: StartBody):
-        if body.strict and body.browser:
-            raise HTTPException(
-                status_code=400,
-                detail="a strict session gets no browser (read-only by design)",
-            )
         try:
             res = await app_state.lc.start_session(
-                body.display_name, strict=body.strict, browser=body.browser
+                body.display_name, preset=body.preset,
+                capabilities=body.capabilities, prompt=body.prompt,
             )
         except RuntimeError as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        except caps.ConfigUnavailable as e:
+            # the config version's own gap (catalogue, prompt, skill) — a
+            # server problem, never the client's 400
             raise HTTPException(status_code=503, detail=str(e))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         return res
+
+    # ------------------------------------------------------------------ #
+    # the capability library (app.caps)                                   #
+    # ------------------------------------------------------------------ #
+
+    @app.get(f"/api/{API_VERSION}/capabilities")
+    async def capabilities():
+        """The picker: the atoms and saved sets of the ACTIVE config version,
+        and the prompt names it carries."""
+        # every version read is file I/O — it rides a worker thread (the
+        # loop never touches the config tree)
+        try:
+            lower = await asyncio.to_thread(
+                require_active_dir, str(app_state.lc.cfg.state.config))
+        except ConfigSwapError as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        try:
+            cat, prompts, version = await asyncio.gather(
+                asyncio.to_thread(caps.load, lower),
+                asyncio.to_thread(caps.prompt_names, lower),
+                asyncio.to_thread(
+                    config_active_version, str(app_state.lc.cfg.state.config)),
+            )
+        except (caps.CapabilityError, ConfigSwapError) as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        # the ONE picker shape, shared with the stdio door (caps.picker_payload)
+        return {
+            "config_version": version,
+            **caps.picker_payload(cat, prompts, app_state.registry.list_presets()),
+        }
+
+    @app.post(f"/api/{API_VERSION}/presets")
+    async def save_preset(body: PresetBody):
+        """Save a capability set, validated against the ACTIVE catalogue."""
+        try:
+            lower = await asyncio.to_thread(
+                require_active_dir, str(app_state.lc.cfg.state.config))
+        except ConfigSwapError as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        try:
+            cat = await asyncio.to_thread(caps.load, lower)
+            # through from_json: the SAME field rules a shipped preset passes
+            # at load (id shape, non-empty title, tools null-or-"*", the
+            # prompt-name regex) — the constructor alone checks none of them
+            preset = caps.Preset.from_json({
+                **body.model_dump(),
+                "doc": body.doc or body.title,
+                "origin": "human",
+            })
+            if preset.tools == caps.TOOL_INHERIT:
+                raise caps.CapabilityError(
+                    "a saved set always derives its --tools allowlist — "
+                    'tools must be null ("*" is the shipped presets\' '
+                    "inheritance, not a save)"
+                )
+            caps.check_preset(cat.capabilities, preset)
+            # the version's own vocabulary: a prompt name it does not carry
+            # (the base SYSTEM.md included) would be a spawn-time 503 later
+            if preset.prompt is not None:
+                prompts = await asyncio.to_thread(caps.prompt_names, lower)
+                if preset.prompt not in prompts:
+                    raise caps.CapabilityError(
+                        f"prompt {preset.prompt!r} is not a prompt this config "
+                        "version carries"
+                    )
+        except caps.ConfigUnavailable as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        except caps.CapabilityError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if preset.id in cat.presets:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{preset.id} ships with the config (agent-config/"
+                       f"capabilities.json) — save your own id",
+            )
+        existing = app_state.registry.get_preset(preset.id)
+        if existing is not None and existing.origin == "repo":
+            raise HTTPException(
+                status_code=409,
+                detail=f"{preset.id} was seeded from the config — a sync would "
+                       "take it back; save your own id",
+            )
+        saved = app_state.registry.upsert_preset(preset)
+        return {**saved.to_json(), "sha": saved.sha}
+
+    @app.delete(f"/api/{API_VERSION}/presets/{{preset_id}}")
+    async def delete_preset(preset_id: str):
+        """Drop a human's set; a shipped one is the config's to remove."""
+        preset = app_state.registry.get_preset(preset_id)
+        if preset is None:
+            raise HTTPException(status_code=404, detail=f"no preset {preset_id}")
+        if preset.origin == "repo":
+            raise HTTPException(
+                status_code=409,
+                detail=f"{preset_id} ships with the config (agent-config/"
+                       f"capabilities.json) — remove it there",
+            )
+        app_state.registry.delete_preset(preset_id)
+        return {"deleted": preset_id}
+
+    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/capabilities")
+    async def session_capabilities(sid: str):
+        """What this session was launched with."""
+        row = _get_row(app_state, sid)
+        try:
+            return await asyncio.to_thread(app_state.lc.capabilities_of, row)
+        except (ConfigSwapError, caps.ConfigUnavailable) as e:
+            raise HTTPException(status_code=503, detail=str(e))
+        except caps.CapabilityError as e:
+            raise HTTPException(status_code=409, detail=str(e))
 
     # ------------------------------------------------------------------ #
     # per-session
@@ -676,10 +827,13 @@ def build_app(app_state, cfg) -> FastAPI:
 
     @app.get(f"/api/{API_VERSION}/sessions/{{sid}}")
     async def get_session(sid: str):
+        row = _get_row(app_state, sid)
+        read_only = await asyncio.to_thread(app_state.lc.read_only_grant, row)
         return _row_dict(
-            _get_row(app_state, sid),
+            row,
             app_state.lc,
             app_state.registry.pending_learning_count(sid),
+            read_only,
         )
 
     @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/prompt")
@@ -1613,8 +1767,8 @@ def build_app(app_state, cfg) -> FastAPI:
         :meth:`app.delivery.service.Delivery.save_to_lib`). ``body.path`` is
         addressed exactly like a download — a save can only ever name a file
         the human can already see and download. The bytes land under the
-        store's inode: every session's read-only ``lib/`` mount shows them
-        the moment the link exists."""
+        store's inode: the library-granted sessions' RO ``lib/`` mounts
+        show them the moment the link exists."""
         _row, sfiles = _session_files(sid)
         try:
             if body.path.startswith("outbox/"):
@@ -1780,8 +1934,8 @@ def build_app(app_state, cfg) -> FastAPI:
 
     @app.get(f"/api/{API_VERSION}/files/lib")
     async def list_lib(request: Request):
-        """The shared library (``lib/`` — what every session's agent reads
-        from its workdir), newest first. ETag/304 like the kept shelf."""
+        """The shared library (``lib/``), newest first. ETag/304 like the
+        kept shelf."""
         rows = await asyncio.to_thread(app_state.delivery.list_lib)
         body = (
             json.dumps({"lib": rows}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")

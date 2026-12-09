@@ -17,6 +17,7 @@ from app.iso.layout import state_paths
 from app.learn import LEDGER_DIR, LEDGER_FILE, Learnings, entry_id
 from app.lifecycle import EventFeed, LIVE, Lifecycle
 from app.registry import Registry
+from _grants import CAPS
 
 SID = "11111111-2222-3333-4444-555555555555"
 OTHER = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -55,7 +56,7 @@ def _lc(tmp_path, *, uid: int | None = None, sids: tuple[str, ...] = (SID,)) -> 
     state = state_paths(str(root))
     reg = Registry(root / "registry.db")
     for s in sids:
-        reg.upsert_session(s, slot="slot1", state=LIVE)
+        reg.upsert_session(s, slot="slot1", state=LIVE, capabilities=CAPS)
         (root / "outbox" / s / LEDGER_DIR).mkdir(parents=True, exist_ok=True)
     lc = Lifecycle.__new__(Lifecycle)
     lc.cfg = SimpleCfg(reg, state)

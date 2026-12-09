@@ -15,7 +15,7 @@ Two distinct kinds of path live here, and only here:
    ``inbox/`` and ``outbox/`` are two of the three BIND SOURCES the agent
    sees as ``./inbox`` (read-only: root-owned, in a root-owned directory)
    and ``./outbox`` (its handoff area); ``lib/`` is the third — the shared
-   library, root-owned, mounted read-only as ``./lib`` in every session;
+   library, root-owned, mounted read-only as ``./lib`` where granted;
    ``blobs/`` holds one copy of every
    delivered file's bytes, hardlinked into whichever sessions need them;
    ``keep/`` holds the bytes a human chose to keep, outside every session

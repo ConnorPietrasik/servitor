@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import * as api from "../api";
-import type { SessionRow, UsageResp } from "../types";
+import type { CapabilitiesResp, SessionRow, UsageResp } from "../types";
 import { fmtBytes } from "../format";
 import Confirm from "../components/Confirm";
+import NewSession from "../components/NewSession";
 
 function fmtAgo(ts: number | null | undefined): string {
   if (!ts) return "—";
@@ -69,6 +70,9 @@ export default function Sessions() {
   const [use, setUse] = useState<UsageResp | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const [askCreate, setAskCreate] = useState(false);
+  const [caps, setCaps] = useState<CapabilitiesResp | null>(null);
+  const [createErr, setCreateErr] = useState<string | null>(null);
   const [askDelete, setAskDelete] = useState<SessionRow | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteErr, setDeleteErr] = useState<string | null>(null);
@@ -126,12 +130,57 @@ export default function Sessions() {
     };
   }, [load, refetchSoon]);
 
-  async function create(strict: boolean, browser = false) {
+  async function create(choice: { preset?: string; capabilities?: string[]; prompt?: string }) {
     setCreating(true);
     try {
-      const r = await api.createSession(undefined, strict, browser);
+      const r = await api.createSession(
+        undefined, choice.preset, choice.capabilities, choice.prompt,
+      );
       nav(`/s/${r.session_id}`);
     } catch (e) {
+      setCreateErr(String(e));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function saveSet(body: Parameters<typeof api.savePreset>[0]) {
+    setCreating(true);
+    try {
+      await api.savePreset(body);
+      setCaps(await api.getCapabilities());
+      setCreateErr(null);
+    } catch (e) {
+      setCreateErr(String(e));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function deleteSet(id: string) {
+    setCreating(true);
+    try {
+      await api.deletePreset(id);
+      setCaps(await api.getCapabilities());
+      setCreateErr(null);
+    } catch (e) {
+      setCreateErr(String(e));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function openCreate() {
+    if (creating) return;  // a double-tap must not fire two picker fetches
+    setCreateErr(null);
+    setAskCreate(true);
+    // always fresh: a config sync can move the catalogue since the last
+    // open, and a stale sheet offers atoms the active version no longer has
+    setCreating(true);
+    try {
+      setCaps(await api.getCapabilities());
+    } catch (e) {
+      setAskCreate(false);
       setErr(String(e));
     } finally {
       setCreating(false);
@@ -201,23 +250,7 @@ export default function Sessions() {
           <Link className="btn ghost" to="/kept" title="files you kept past their session">
             kept
           </Link>
-          <button
-            className="btn ghost"
-            onClick={() => create(true)}
-            disabled={creating}
-            title="read-only tools (read, grep, find, ls), no web"
-          >
-            🔒 strict
-          </button>
-          <button
-            className="btn ghost"
-            onClick={() => create(false, true)}
-            disabled={creating}
-            title="its own browser: a real chromium on this slot, with its own profile you can log into and take over"
-          >
-            🌐 browser
-          </button>
-          <button className="btn primary" onClick={() => create(false)} disabled={creating}>
+          <button className="btn primary" onClick={() => void openCreate()} disabled={creating}>
             + New session
           </button>
         </div>
@@ -242,9 +275,18 @@ export default function Sessions() {
                 <div className="card-title">
                   <span className="name">{s.display_name || s.id.slice(0, 8)}</span>
                   <span className={chip.cls}>{chip.label}</span>
-                  {s.strict && (
-                    <span className="chip stable" title="strict session: read-only tools, no web">
-                      🔒
+                  {s.capabilities && (
+                    <span
+                      className="chip stable"
+                      title={
+                        `capability set: ${s.capabilities.preset ?? "custom"}` +
+                        (s.read_only ? " — read-only" : "") +
+                        (s.capabilities.prompt
+                          ? ` — its own prompt (${s.capabilities.prompt})`
+                          : "")
+                      }
+                    >
+                      {s.read_only ? "🔒" : "◆"} {s.capabilities.preset ?? "custom"}
                     </span>
                   )}
                   {s.stable && <span className="chip stable" title="stable pin">📌</span>}
@@ -316,6 +358,21 @@ export default function Sessions() {
           );
         })}
       </ul>
+
+      {askCreate && caps && (
+        <NewSession
+          caps={caps}
+          busy={creating}
+          error={createErr}
+          onCreate={(choice) => void create(choice)}
+          onSave={(body) => void saveSet(body)}
+          onDelete={(id) => void deleteSet(id)}
+          onCancel={() => {
+            setAskCreate(false);
+            setCreateErr(null);
+          }}
+        />
+      )}
 
       {askDelete && (
         <Confirm

@@ -50,6 +50,7 @@ from app.lifecycle import (
 )
 from app.registry import Registry
 from app.rpc.session import SpawnFailure
+from _grants import stage_config, CAPS
 
 SLOT = "slot1"
 SID = "s-gate"
@@ -144,7 +145,7 @@ def _make_lc(tmp_path, monkeypatch) -> tuple[Lifecycle, Path]:
     sfile.write_text('{"type": "session"}\n')
 
     reg = Registry(str(tmp_path / "registry.db"))
-    reg.upsert_session(SID, display_name="t", slot=SLOT, state=LIVE)
+    reg.upsert_session(SID, display_name="t", slot=SLOT, state=LIVE, capabilities=CAPS)
     reg.set_session_file(SID, str(sfile))
 
     monkeypatch.setattr(
@@ -171,6 +172,7 @@ def _make_lc(tmp_path, monkeypatch) -> tuple[Lifecycle, Path]:
         pi=PiInstall(node_bin="/usr/bin/node", cli_js="/x/cli.js", ext_path=None),
         api_key="k",
     )
+    stage_config(cfg.state)  # a row resolves its grant against a version
     return Lifecycle(cfg), sfile
 
 
@@ -394,7 +396,7 @@ async def test_release_winning_in_the_kill_window_drops_the_publish(tmp_path, mo
     monkeypatch.setattr(M, "mounted_targets", lambda: set(mounted))
     monkeypatch.setattr(M, "ensure_session_dirs", lambda sp_, st: None)
 
-    def fake_mount(sp_, lower, st, uid, gid, toolkit):
+    def fake_mount(sp_, lower, st, uid, gid, toolkit, boot=False, lib=True):
         # a mounted target exists on disk (the reconstruction in
         # _drop_live_entry filters the table to real paths)
         os.makedirs(sp_.workdir, exist_ok=True)

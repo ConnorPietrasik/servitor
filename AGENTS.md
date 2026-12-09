@@ -56,10 +56,10 @@ The list with rationale is DESIGN.md. The ones that bite code changes:
   one line per fact in its own `outbox/learnings/ledger.jsonl`; the app queues
   it in the registry (the id is the hash of the fact, so a repeat is evidence,
   not a second row); only a human's accept in the UI publishes it — through the
-  store — to `lib/jobs/apply/learnings/<host>.jsonl`, which every session reads
-  read-only at `./lib`. There is no CLI or git promotion path, and the guest
-  commits nothing. DESIGN.md, "A learned fact is a proposal until a human
-  accepts it".
+  store — to `lib/jobs/apply/learnings/<host>.jsonl`, which the sessions
+  granted the library read read-only at `./lib`. There is no CLI or git
+  promotion path, and the guest commits nothing. DESIGN.md, "A learned fact
+  is a proposal until a human accepts it".
 - **The live process is the transcript's authority.** Read the transcript via
   pi RPC while the process is alive; parse the JSONL yourself only when it is
   dead. Never reconstruct compaction state from the file.
@@ -76,34 +76,32 @@ The list with rationale is DESIGN.md. The ones that bite code changes:
   cache already knows) — and the UI pays for heavy content only while it
   shows it (a collapsed panel gets sizes). Mechanism: DESIGN.md, "The UI
   pays for change, not for waiting".
-- **A strict session is a launch-line boundary.** Create-time opt-in, set
-  in the registry row, carried by the launch line itself: `--tools
-  read,grep,find,ls`, `--exclude-tools mcp__*`, `--system-prompt
-  STRICT_SYSTEM.md`, no search extension, no EXA key — the one surface
-  the agent cannot rewrite, re-applied on every respawn/probe (DESIGN.md,
-  "A strict session is a launch-line boundary").
-- **A build never predates its own gate.** The image's app venv is
-  installed from `pyproject.toml` (never a parallel hand-maintained pip
-  line; the agent toolkit's venv is separate and outside this contract),
-  and its record goes into the manifest: `update.sh` refuses an image
-  whose record fails the current pyproject, `sync.sh` refuses to stage a
-  restart for a tree that does not import under the guest's venv. The
-  deployed world is always one the repo's contract describes (DESIGN.md,
-  "A build never predates its own gate").
+- **A capability set is a launch-line boundary.** A create-time choice — a
+  saved set, an explicit atom list, or nothing — resolved to a grant in
+  the registry row and re-applied identically on every spawn/respawn/probe.
+  Not a network boundary (a session with `bash` has egress). (DESIGN.md,
+  "A capability set is a launch-line boundary, set at creation")
+- **A build never predates its own gate.** The image's app venv is installed
+  from `pyproject.toml` (never a parallel hand-maintained pip line; the agent
+  toolkit's venv is separate and outside this contract), and its record goes
+  into the manifest: `update.sh` refuses an image whose record fails the
+  current pyproject, `sync.sh` refuses to stage a restart for a tree that does
+  not import under the guest's venv. The deployed world is always one the
+  repo's contract describes (DESIGN.md, "A build never predates its own gate").
 - **A browser is a slot resource, and its profile is durable.** One headed
   chromium per session, started **as the slot uid** — `release()`'s uid kill
   is the only cleanup path, and stop finds the stack by uid plus argv even
-  after an app restart empties the children list. It belongs to the
-  session's process: raised with it, stopped through the same `stop()` the
-  stop button calls — never a second teardown, and never the profile.
-  Display, CDP/VNC ports and profile path derive from the row's slot name,
-  never a caller; endpoints are loopback-only and the firewall pins them to
-  that uid. `browser/<slot>` is durable (its logins warm the slot):
-  `release()` spares it and a human `wipe` is the only deletion. Live frames
-  are a watching-only CDP client (observation verbs only) and a RAM ring —
-  never disk, registry, or transcript. A strict session gets no browser and
-  no CDP URL (DESIGN.md, "A strict session is a launch-line boundary" and
-  "A browser is a slot resource").
+  after an app restart empties the children list. It belongs to the session's
+  process: raised with it, stopped through the same `stop()` the stop button
+  calls — never a second teardown, and never the profile. Display, CDP/VNC
+  ports and profile path derive from the row's slot name, never a caller;
+  endpoints are loopback-only and the firewall pins them to that uid.
+  `browser/<slot>` is durable (its logins warm the slot): `release()` spares it
+  and a human `wipe` is the only deletion. Live frames are a watching-only CDP
+  client (observation verbs only) and a RAM ring — never disk, registry, or
+  transcript. The capability grant is the only browser decision (DESIGN.md,
+  "A capability set is a launch-line boundary, set at creation" and "A browser
+  is a slot resource").
 
 ## Coding contracts (enforced by `make check`: AST + parse lint + pyflakes)
 
@@ -128,6 +126,10 @@ The list with rationale is DESIGN.md. The ones that bite code changes:
 - **The portcullis route yml** (`deploy/portcullis/traefik-dynamic/`) must
   parse with the expected shape (one router, auth-chain middleware, the
   servitor-edge credential middleware, SSE flush setting, no `readTimeout`).
+- **Capability catalogue sanity** (`agent-config/capabilities.json`): the
+  check verifies the catalogue's atoms and presets against what the build
+  actually implements (fields, extensions, built-ins, env keys, skill and
+  prompt names), and that `LAUNCH_FLAGS` still closes discovery.
 - **Python hygiene**: pyflakes over `app/`, `test/`, `deploy/` — no unused
   imports, no undefined names, no dead local assignments. Forward references
   use `if TYPE_CHECKING:` imports.
@@ -146,9 +148,9 @@ The list with rationale is DESIGN.md. The ones that bite code changes:
 
 | path | what |
 |---|---|
-| `app/` | the guest-side app: `api/` (FastAPI, SSE, transcript, browser viewer WS), `iso/` (mounts, slots, spawn, sweep, release, config swap, model catalog, per-slot browser pool), `rpc/` (pi driver, framer, launch), `delivery/` (staging→blob store, keep shelf, library save, file watch, byte meters), `lifecycle.py`, `registry.py`, `learn.py` (the learning queue), `doctor.py` |
+| `app/` | the guest-side app: `api/` (FastAPI, SSE, transcript, browser viewer WS), `iso/` (mounts, slots, spawn, sweep, release, config swap, model catalog, per-slot browser pool), `rpc/` (pi driver, framer, launch), `delivery/` (staging→blob store, keep shelf, library save, file watch, byte meters), `lifecycle.py`, `registry.py`, `caps.py` (the capability interpreter), `learn.py` (the learning queue), `doctor.py` |
 | `ui/` | chat UI (React 18 / Vite / TS), static, served by the app same-port; `/api`, `/panel`, `/healthz` same-origin |
-| `agent-config/` | system prompt, model config, skills — synced **read-only** to the guest, spawn-time only |
+| `agent-config/` | system prompt, model config, skills, `capabilities.json` (the capability catalogue and shipped presets) — synced **read-only** to the guest, spawn-time only |
 | `lib/` | durable human-curated library — synced RO to the agent, never agent-writable, never GC'd |
 | `deploy/` | guest image build, systemd units, firewall, `sync.sh`/`update.sh`/`doctor.sh`, `venv_contract.py` (the venv-record gate), portcullis install/runbook |
 | `test/` | `check_contract.py` (the lint), `unit/`, `conformance/` (mock router), `stage2/` (root, stdio lifecycle), `sandbox_smoke/` (root, isolation) |

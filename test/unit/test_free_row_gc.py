@@ -27,6 +27,7 @@ from app.iso.slots import Slot, SlotPool
 from app.lifecycle import FREE, LIVE, Lifecycle, LifecycleConfig, PiInstall
 from app.lifecycle import FREE_ROW_RETENTION_SEC
 from app.registry import Registry
+from _grants import CAPS
 
 PAST_RETENTION = FREE_ROW_RETENTION_SEC + 86_400  # a day beyond the cutoff
 OLD = 30 * 86_400  # gc_idle_days defaults to 14: 30 days back is always idle
@@ -69,7 +70,7 @@ def _set_free(lc: Lifecycle, sid: str, seconds_ago: float) -> None:
     Raw SQL (as _backdate does): LIVE→FREE is not a
     single legal transition (it goes through CLEANING), and the point
     under test is the row's state + updated_at, not the release path."""
-    lc.cfg.registry.upsert_session(sid, slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session(sid, slot="slot1", state=LIVE, capabilities=CAPS)
     lc.cfg.registry.db.execute(
         "UPDATE sessions SET state=?, updated_at=? WHERE id=?",
         (FREE, time.time() - seconds_ago, sid),
@@ -115,7 +116,7 @@ def test_gc_tick_drops_free_rows_past_retention(tmp_path, monkeypatch):
     lc = _make_lc(tmp_path, monkeypatch)
     _set_free(lc, "s-old", PAST_RETENTION)
     # a live row must be untouched by the GC pass (it is not FREE)
-    lc.cfg.registry.upsert_session("s-live", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s-live", slot="slot1", state=LIVE, capabilities=CAPS)
 
     released = _run(lc.gc_tick())
 
@@ -144,7 +145,7 @@ def test_gc_tick_never_drops_non_free_rows(tmp_path, monkeypatch):
     any non-FREE row) survives the GC pass no matter how old — it is
     the idle/disk passes' job, and only under their own rules."""
     lc = _make_lc(tmp_path, monkeypatch)
-    lc.cfg.registry.upsert_session("s-idle", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s-idle", slot="slot1", state=LIVE, capabilities=CAPS)
     lc.cfg.pool.allocate("s-idle")
     lc.cfg.registry.db.execute(
         "UPDATE sessions SET last_activity=?, updated_at=? WHERE id=?",
@@ -178,7 +179,7 @@ def test_delete_released_targets_only_old_free_rows(tmp_path, monkeypatch):
     lc = _make_lc(tmp_path, monkeypatch)
     _set_free(lc, "s-free-old", PAST_RETENTION)
     _set_free(lc, "s-free-new", 1.0)
-    lc.cfg.registry.upsert_session("s-live", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s-live", slot="slot1", state=LIVE, capabilities=CAPS)
     lc.cfg.registry.db.execute(
         "UPDATE sessions SET updated_at=? WHERE id=?",
         (time.time() - PAST_RETENTION, "s-live"),

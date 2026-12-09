@@ -31,6 +31,7 @@ from app.learn import (
     render_ledger,
 )
 from app.registry import Registry
+from _grants import CAPS
 
 ATS_TEXT = (
     "Workday CXS: the experience row commits on Enter, never on click.\n"
@@ -172,7 +173,7 @@ def make_env(tmp_path):
     refs.mkdir(parents=True)
     (refs / "ats.md").write_text(ATS_TEXT)
     (root / "config" / "active").symlink_to("v1")
-    reg.upsert_session("s1", slot="slot1", state="live")
+    reg.upsert_session("s1", slot="slot1", state="live", capabilities=CAPS)
     out = Path(state.outbox_for("s1")) / LEDGER_DIR
     out.mkdir(parents=True)
     return state, reg, delivery, Learnings(reg, state, delivery, str(root / "config")), out

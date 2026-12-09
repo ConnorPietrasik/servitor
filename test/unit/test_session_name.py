@@ -9,6 +9,7 @@ import pytest
 
 from app import naming
 from app.registry import Registry
+from _grants import CAPS
 
 
 def _reg(tmp_path) -> Registry:
@@ -17,9 +18,9 @@ def _reg(tmp_path) -> Registry:
 
 def test_create_time_name_is_named(tmp_path):
     reg = _reg(tmp_path)
-    reg.upsert_session("aaaaaaaa-1111", display_name="Deploy drill", slot="slot1")
+    reg.upsert_session("aaaaaaaa-1111", display_name="Deploy drill", slot="slot1", capabilities=CAPS)
     assert reg.get("aaaaaaaa-1111").named is True
-    reg.upsert_session("bbbbbbbb-2222", slot="slot2")
+    reg.upsert_session("bbbbbbbb-2222", slot="slot2", capabilities=CAPS)
     row = reg.get("bbbbbbbb-2222")
     assert row.named is False
     assert row.display_name == "bbbbbbbb"  # the minted-id default
@@ -28,7 +29,7 @@ def test_create_time_name_is_named(tmp_path):
 
 def test_human_rename_wins_and_blocks_the_namer(tmp_path):
     reg = _reg(tmp_path)
-    reg.upsert_session("cccccccc-3333", slot="slot1")
+    reg.upsert_session("cccccccc-3333", slot="slot1", capabilities=CAPS)
     assert reg.set_display_name("cccccccc-3333", "Flaky test fix", user=False)
     assert reg.get("cccccccc-3333").display_name == "Flaky test fix"
     # the human's word replaces the auto name — and marks the row named
@@ -45,7 +46,7 @@ def test_auto_name_lands_once(tmp_path):
     exactly once, however many leave-asks arrive afterwards — and the human
     may still override it."""
     reg = _reg(tmp_path)
-    reg.upsert_session("ffffffff-6666", slot="slot1")
+    reg.upsert_session("ffffffff-6666", slot="slot1", capabilities=CAPS)
     assert reg.set_display_name("ffffffff-6666", "First auto", user=False)
     assert reg.get("ffffffff-6666").named is True
     # a second ask (the user left again) is refused, not a re-roll
@@ -63,8 +64,8 @@ def test_every_write_normalizes_the_name(tmp_path):
     and the auto-namer's alike), so neither can carry one into the
     registry or an SSE event."""
     reg = _reg(tmp_path)
-    reg.upsert_session("aaaaaaaa-1111", slot="slot1")
-    reg.upsert_session("bbbbbbbb-2222", slot="slot2")
+    reg.upsert_session("aaaaaaaa-1111", slot="slot1", capabilities=CAPS)
+    reg.upsert_session("bbbbbbbb-2222", slot="slot2", capabilities=CAPS)
     assert reg.set_display_name("aaaaaaaa-1111", "  Flaky\x00\ttest\nfix  ", user=True)
     assert reg.get("aaaaaaaa-1111").display_name == "Flaky test fix"
     assert reg.set_display_name("bbbbbbbb-2222", "Auto\x1bname\x7f", user=False)
@@ -78,11 +79,11 @@ def test_create_time_name_settles_on_the_one_shape(tmp_path):
     whitespace never reach the row, and a name that normalizes to nothing
     IS no name (the mint default stands, the row stays unnamed)."""
     reg = _reg(tmp_path)
-    reg.upsert_session("gggggggg-7777", display_name="  Deploy\x00drill  ", slot="slot1")
+    reg.upsert_session("gggggggg-7777", display_name="  Deploy\x00drill  ", slot="slot1", capabilities=CAPS)
     row = reg.get("gggggggg-7777")
     assert row.display_name == "Deploy drill"
     assert row.named is True
-    reg.upsert_session("hhhhhhhh-8888", display_name="   \t ", slot="slot2")
+    reg.upsert_session("hhhhhhhh-8888", display_name="   \t ", slot="slot2", capabilities=CAPS)
     row = reg.get("hhhhhhhh-8888")
     assert row.display_name == "hhhhhhhh"  # the minted-id default
     assert row.named is False

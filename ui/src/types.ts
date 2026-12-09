@@ -1,5 +1,85 @@
 // Shared API types.
 
+/** A session's recorded capability grant. */
+export interface CapabilityGrant {
+  capabilities: string[];
+  // null: the tools the granted atoms name (an explicit --tools);
+  // "*": no --tools, so the config's defaultTools own the selection.
+  tools: "*" | null;
+  prompt: string | null;
+  browser: boolean;
+  lib: boolean;
+  preset: string | null;
+  catalogue_sha: string;
+}
+
+// One capability atom, from the ACTIVE config's catalogue.
+export interface CapabilityAtom {
+  id: string;
+  title: string;
+  doc: string;
+  tools: string[];
+  requires: string[];
+  skills: string[];
+  extensions: string[];
+  env: string[];
+  browser: boolean;
+  lib: boolean;
+}
+
+export interface CapabilityGroup {
+  id: string;
+  capabilities: CapabilityAtom[];
+}
+
+// A saved capability set: shipped (origin "repo") or human-saved.
+export interface Preset {
+  id: string;
+  title: string;
+  doc: string;
+  tools: "*" | null;
+  capabilities: string[];
+  prompt: string | null;
+  origin: string;
+  sha: string;
+}
+
+export interface CapabilitiesResp {
+  config_version: string | null;
+  catalogue_sha: string;
+  // which set a session with no choice gets
+  default_preset: string | null;
+  // the prompt file names this config version carries
+  prompts: string[];
+  read_only_tools: string[];
+  groups: CapabilityGroup[];
+  presets: Preset[];
+}
+
+// GET /sessions/{sid}/capabilities: the session's grant plus the executed
+// argv while its process is live (null when it is not).
+export interface SessionCapabilities {
+  session_id: string;
+  preset: string | null;
+  sha: string;
+  catalogue_sha: string;
+  capabilities: { id: string; title: string; group: string; doc: string }[];
+  tools: {
+    mode: "inherit" | "allowlist";
+    declared: string[];
+    granted_but_not_declared: string[];
+  };
+  extensions: string[];
+  skills: string[];
+  prompt: string | null;
+  env: string[];
+  browser: boolean;
+  lib: boolean;
+  mcp: boolean;
+  missing_extensions: string[];
+  argv: string[] | null;
+}
+
 export interface SessionRow {
   id: string;
   display_name: string | null;
@@ -11,8 +91,11 @@ export interface SessionRow {
   state: string; // allocated | live | draining | cleaning | free
   busy: boolean; // a run is in flight (server: driver.run_active)
   stable: boolean;
-  strict: boolean; // strict session: read-only tools, no web (create-time)
-  browser: boolean; // this session owns a browser (create-time, like strict)
+  capabilities: CapabilityGrant;
+  // the server's verdict on the grant: its derived tool surface is the
+  // read-only builtins only (never true for a "*" inherit grant)
+  read_only: boolean;
+  browser: boolean; // derived from the grant
   browser_handoff: string | null; // the agent asked for a human on the browser
   interrupted: boolean;
   session_file: string | null;

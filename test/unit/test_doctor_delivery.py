@@ -165,8 +165,9 @@ def test_a_keep_on_another_device_fails(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------- #
 
 
-def _row(sid, state="live", slot="slot3"):
-    return SimpleNamespace(id=sid, state=state, slot=slot)
+def _row(sid, state="live", slot="slot3", lib=True):
+    return SimpleNamespace(id=sid, state=state, slot=slot,
+                           capabilities=SimpleNamespace(lib=lib))
 
 
 def test_an_unmounted_session_says_nothing(tmp_path):
@@ -213,6 +214,22 @@ def test_a_session_with_both_mounts_passes(tmp_path, monkeypatch):
     (scratch / "workdir" / "outbox").mkdir(parents=True)
     monkeypatch.setattr(os.path, "ismount", lambda p: "/workdir" in p)
     reg = SimpleNamespace(list_sessions=lambda: [_row("s1"), _row("s2", state="free")])
+    rep = Report()
+    check_session_mounts(rep, str(tmp_path), reg)
+    assert _one(rep, "mounts.outbox")[0] == PASS
+    assert _one(rep, "mounts.lib")[0] == PASS
+
+
+def test_a_session_granted_without_the_library_is_not_missing_its_lib(tmp_path, monkeypatch):
+    """The grant IS the mount decision: a session whose capability set omits
+    the library has no lib bind by design — that is not a broken mount
+    plan, and the check must say nothing about it."""
+    scratch = Path(tmp_path) / "scratch" / "s1"
+    (scratch / "workdir" / "outbox").mkdir(parents=True)
+    monkeypatch.setattr(
+        os.path, "ismount", lambda p: "/workdir" in p and not p.endswith("/lib")
+    )
+    reg = SimpleNamespace(list_sessions=lambda: [_row("s1", lib=False)])
     rep = Report()
     check_session_mounts(rep, str(tmp_path), reg)
     assert _one(rep, "mounts.outbox")[0] == PASS

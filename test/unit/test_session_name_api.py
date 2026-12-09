@@ -19,6 +19,7 @@ from app.iso.layout import state_paths
 from app.lifecycle import ALLOCATED, FREE, LIVE, Lifecycle, LifecycleConfig, PiInstall
 from app.naming import MAX_NAME_LEN
 from app.registry import Registry
+from _grants import CAPS
 
 SLOT = "slot1"
 SID = "s1"
@@ -65,7 +66,7 @@ def _make(tmp_path, monkeypatch):
 
 def _row(lc, *, state=LIVE, named=False, display_name=None):
     lc.cfg.registry.upsert_session(
-        SID, slot=SLOT, state=state, display_name=display_name)
+        SID, slot=SLOT, state=state, display_name=display_name, capabilities=CAPS)
     if named:
         lc.cfg.registry.set_display_name(SID, "Already mine", user=True)
 

@@ -49,6 +49,7 @@ from app.lifecycle import (
     PiInstall,
 )
 from app.registry import Registry
+from _grants import CAPS
 
 SLOT = "slot1"
 
@@ -149,7 +150,7 @@ def test_second_release_shares_the_in_flight_task(tmp_path, monkeypatch):
     ONCE, both callers get the SAME outcome, the slot lands free, the
     row lands FREE, and no in-flight entry is left behind."""
     lc = _make_lc(tmp_path, monkeypatch)
-    lc.cfg.registry.upsert_session("s1", slot=SLOT, state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot=SLOT, state=LIVE, capabilities=CAPS)
     lc.cfg.pool.allocate("s1")
     holder = _holder()
     _install_fake_release(monkeypatch, holder)
@@ -179,7 +180,7 @@ def test_cancelled_caller_does_not_cancel_the_cleanup(tmp_path, monkeypatch):
     caller is logged by the done callback, not left for GC to report
     as 'exception was never retrieved'."""
     lc = _make_lc(tmp_path, monkeypatch)
-    lc.cfg.registry.upsert_session("s1", slot=SLOT, state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot=SLOT, state=LIVE, capabilities=CAPS)
     lc.cfg.pool.allocate("s1")
     holder = _holder()
     _install_fake_release(monkeypatch, holder)
@@ -213,7 +214,7 @@ def test_double_release_across_both_routes_returns_200_not_500(tmp_path, monkeyp
     is in flight when the panel double-tap arrives via /panel action.
     Both requests get the release body of the ONE cleanup run."""
     lc = _make_lc(tmp_path, monkeypatch)
-    lc.cfg.registry.upsert_session("s1", slot=SLOT, state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot=SLOT, state=LIVE, capabilities=CAPS)
     lc.cfg.pool.allocate("s1")
     holder = _holder()
     _install_fake_release(monkeypatch, holder)
@@ -270,7 +271,7 @@ def test_release_flags_the_browser_stack_before_the_uid_kill(tmp_path, monkeypat
     from app.lifecycle import LifecycleHooks
 
     lc = _make_lc(tmp_path, monkeypatch)
-    lc.cfg.registry.upsert_session("s1", slot=SLOT, state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot=SLOT, state=LIVE, capabilities=CAPS)
     lc.cfg.pool.allocate("s1")
     state = lc.cfg.state
 

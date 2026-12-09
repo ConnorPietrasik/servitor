@@ -7,7 +7,7 @@ mount table itself: release reconstructs a session's ops from
 /proc/mounts (:func:`session_mount_ops`), so a record that dies with the
 app costs nothing — the kernel is the record.
 
-The six real mounts:
+The six real mounts (five when the session's grant omits ``lib``):
 
 1. **Workdir overlay** — lower = /opt/toolkit (baked, a plain directory,
    never a mount), upper/work = scratch/<s>/{upper,work}, merged at the
@@ -31,7 +31,8 @@ The six real mounts:
    the read-only control: the lib tree's modes arrive from a host tar
    (sync), and any future 0666 must not open a write path. A workdir a
    pre-lib plan left mounted across an app update gets it late, where the
-   session is revisited (:func:`ensure_lib_bind`).
+   session is revisited (:func:`ensure_lib_bind`). The one mount a
+   capability grants (:mod:`app.caps`).
 6. **models.json single-file RO bind** — over the merged agent dir (the
    agent could otherwise shadow it in the upper and steer the NEXT run's
    endpoint; the bearer key rides along).
@@ -196,6 +197,7 @@ def mount_session(
     slot_gid: int,
     toolkit_dir: str = TOOLKIT_DIR,
     agent_dir_ro: bool = False,
+    lib: bool = True,
 ) -> list[MountOp]:
     """The full ordered mount sequence. Returns the ops (for reverse-order
     teardown at release).
@@ -236,7 +238,7 @@ def mount_session(
     ):
         _chown_tree(root, slot_uid, slot_gid)
     _make_agent_readonly(state.inbox_for(sp.session_id))
-    ops = plan_session_mounts(sp, config_lower, state, toolkit_dir, agent_dir_ro)
+    ops = plan_session_mounts(sp, config_lower, state, toolkit_dir, agent_dir_ro, lib)
     # 1: workdir overlay
     ops[0].mount()
     try:
@@ -255,10 +257,9 @@ def mount_session(
         os.makedirs(outbox_target, exist_ok=True)
         _assert_real_dir(outbox_target)
         lib_target = f"{sp.workdir}/lib"
-        os.makedirs(lib_target, exist_ok=True)
-        _assert_real_dir(lib_target)
-        # 2-6: agent-dir overlay, inbox bind, outbox bind, lib RO bind,
-        # models.json RO bind
+        if lib:
+            os.makedirs(lib_target, exist_ok=True)
+            _assert_real_dir(lib_target)
         for op in ops[1:]:
             op.mount()
     except Exception:
@@ -281,8 +282,9 @@ def plan_session_mounts(
     state: StatePaths,
     toolkit_dir: str = TOOLKIT_DIR,
     agent_dir_ro: bool = False,
+    lib: bool = True,
 ) -> list[MountOp]:
-    """The six mounts, in mount order (teardown is the reverse).
+    """The mounts, in mount order (teardown is the reverse).
 
     ``toolkit_dir`` defaults to the image-baked constant; tests inject a
     scratch toolkit (the production path always uses the constant).
@@ -295,7 +297,7 @@ def plan_session_mounts(
     agent_opts = f"lowerdir={config_lower},upperdir={sp.agent_upper},workdir={sp.agent_work}"
     if agent_dir_ro:
         agent_opts += ",ro"
-    return [
+    ops = [
         MountOp(
             kind="overlay",
             target=sp.workdir,
@@ -316,17 +318,19 @@ def plan_session_mounts(
             target=f"{sp.workdir}/outbox",
             options=state.outbox_for(sp.session_id),
         ),
-        MountOp(
+    ]
+    if lib:
+        ops.append(MountOp(
             kind="ro-bind",
             target=f"{sp.workdir}/lib",
             options=f"{state.lib}::{sp.workdir}/lib",
-        ),
-        MountOp(
-            kind="ro-bind",
-            target=f"{sp.agent_dir}/models.json",
-            options=f"{config_lower}/models.json::{sp.agent_dir}/models.json",
-        ),
-    ]
+        ))
+    ops.append(MountOp(
+        kind="ro-bind",
+        target=f"{sp.agent_dir}/models.json",
+        options=f"{config_lower}/models.json::{sp.agent_dir}/models.json",
+    ))
+    return ops
 
 
 def ensure_lib_bind(sp: SessionMountPaths, state: StatePaths) -> list[MountOp]:
@@ -469,6 +473,27 @@ def overlay_lower_dir(mountpoint: str) -> str | None:
                     if opt.startswith("lowerdir="):
                         return opt[len("lowerdir="):]
     return None
+
+
+def overlay_lower_map() -> dict[str, str]:
+    """Every overlay mount as ``target -> lowerdir`` — the batched form of
+    :func:`overlay_lower_dir` for a pass over many sessions (the listing):
+    ONE /proc/mounts read for the whole pass, never one per row. First
+    mount at a target wins, the same order :func:`overlay_lower_dir`
+    scans."""
+    out: dict[str, str] = {}
+    try:
+        with open("/proc/mounts", "r", encoding="ascii") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 4 and parts[0] == "overlay":
+                    for opt in parts[3].split(","):
+                        if opt.startswith("lowerdir="):
+                            out.setdefault(parts[1], opt[len("lowerdir="):])
+                            break
+    except OSError:
+        pass
+    return out
 
 
 async def aunmount_all(ops: list[MountOp]) -> list[str]:

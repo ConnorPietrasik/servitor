@@ -700,7 +700,7 @@ want_file /etc/zram-generator.conf "the swap the slice sizing assumes"
 want_file /etc/servitor/servitor.env "the unit's EnvironmentFile: the app cannot start"
 want_grep /etc/servitor/servitor.env "^SERVITOR_BIND=" "ConfigError: the bind address has no default"
 want_grep /etc/servitor/servitor.env "^SERVITOR_EDGE_KEY=." "an unkeyed first boot (DESIGN.md 'The API authenticates no user': fail closed)"
-want_grep /etc/servitor/servitor.env "^SERVITOR_PI_WRITE_PROSE_DIR=/opt/pi-ext/pi-write-prose" "the app never sees the installed write-prose extension (no baseline -e on any launch, the doctor's check has no dir to read)"
+want_grep /etc/servitor/servitor.env "^SERVITOR_PI_WRITE_PROSE_DIR=/opt/pi-ext/pi-write-prose" "the app never sees the installed write-prose extension (a grant that names it has no dir to load, and the doctor's check has no dir to read)"
 # the synced/spawned shape the doctor certifies
 want_file /opt/servitor/app/.venv/bin/python "the unit's interpreter is gone"
 want_file /usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js "SERVITOR_PI_CLI_JS points at nothing: every spawn fails"
@@ -719,7 +719,30 @@ want_file /usr/share/fonts/TTF/DejaVuSans.ttf \
   "no font file: every page renders as blank boxes (fontconfig alone resolves)"
 grep -q '^browser:x:9020:' "$CHK/etc/passwd" 2>/dev/null \
   || BAD+=("no 'browser' user (uid 9020): the golden seed has no owner that is not a slot")
-want_file /opt/servitor/agent-config/STRICT_SYSTEM.md "strict sessions cannot start on a first-boot config (the doctor would flag it too)"
+want_file /opt/servitor/agent-config/capabilities.json "no capability catalogue: no session can resolve a grant on a first-boot config (the doctor would refuse it too)"
+# present but corrupt is its own failure: every gate that reads the
+# catalogue (the app, the doctor, the prompt loop below) would die on it
+if test -f "$CHK/opt/servitor/agent-config/capabilities.json"; then
+  python3 -c "import json,sys; json.load(open(sys.argv[1]))" \
+    "$CHK/opt/servitor/agent-config/capabilities.json" >/dev/null 2>&1 \
+    || BAD+=("capabilities.json is present but does not parse as JSON: no session can resolve a grant on a first-boot config")
+fi
+# the catalogue owns its prompt names: every prompt a shipped preset names
+# must be in the image (nothing here hardcodes one)
+while read -r _prompt; do
+  want_file "/opt/servitor/agent-config/${_prompt}" \
+    "a shipped preset names it but the image config lacks it: those sessions cannot start on a first-boot config (the doctor would flag it too)"
+done < <(python3 - "$CHK" <<'EOF'
+import json, sys
+try:
+    cat = json.load(open(sys.argv[1] + "/opt/servitor/agent-config/capabilities.json"))
+except Exception:
+    sys.exit(0)  # the want_file/parse gate above already flags it
+for p in cat.get("presets", []):
+    if p.get("prompt"):
+        print(p["prompt"])
+EOF
+)
 want_file /opt/toolkit/bin/gen "media generation is a broken image (the toolkit carries no gen CLI)"
 want_file /opt/servitor/pkglist.txt "a step-[6/7] write is absent: the image was read while still mounted"
 # the verifier holds the same hazard it exists to catch: a lazy release here

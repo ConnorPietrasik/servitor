@@ -23,6 +23,7 @@ from app.doctor import FAIL, PASS, SKIP, Report, check_browser_pool
 from app.iso.layout import state_paths
 from app.iso.spawn import SlotIdentity
 from app.registry import LIVE, Registry
+from _grants import BROWSER_CAPS
 
 CDP1, VNC1 = 9301, 5901  # the pair slot1 derives on the .env.example bases
 
@@ -85,7 +86,7 @@ def _connects(monkeypatch, *ports: int) -> None:
 def test_a_browser_row_on_an_unindexable_slot_reports_instead_of_crashing(
     state, reg, args, monkeypatch
 ):
-    reg.upsert_session("s0", slot="slot0", state=LIVE, browser=True)
+    reg.upsert_session("s0", slot="slot0", state=LIVE, capabilities=BROWSER_CAPS)
     _slot_users(monkeypatch)
     _ruleset(monkeypatch, "table inet servitor { }")
     _connects(monkeypatch)
@@ -104,7 +105,7 @@ def test_the_uid_pin_is_still_checked_for_a_slot_the_pool_can_index(
 ):
     """The guard must not blunt the check it sits in: CDP answering, no uid rule
     in the ruleset is red, named by slot and port."""
-    reg.upsert_session("s1", slot="slot1", state=LIVE, browser=True)
+    reg.upsert_session("s1", slot="slot1", state=LIVE, capabilities=BROWSER_CAPS)
     os.makedirs(state.browser_for("slot1") + "/profile", exist_ok=True)
     _slot_users(monkeypatch)
     _ruleset(monkeypatch, "table inet servitor { chain input { tcp dport 9999 accept } }")
@@ -124,7 +125,7 @@ def test_the_pin_is_satisfied_by_the_rule_the_firewall_installs(
 ):
     """And the same row is not red when the rule is the one
     deploy/guest/firewall-nftables.sh writes."""
-    reg.upsert_session("s1", slot="slot1", state=LIVE, browser=True)
+    reg.upsert_session("s1", slot="slot1", state=LIVE, capabilities=BROWSER_CAPS)
     os.makedirs(state.browser_for("slot1") + "/profile", exist_ok=True)
     _slot_users(monkeypatch)
     _ruleset(monkeypatch,
@@ -157,7 +158,7 @@ def test_a_settled_idle_session_is_quiet_not_red(state, reg, args, monkeypatch):
     row stays LIVE, nothing answers, and that is the documented steady state
     (the next pickup raises both). A doctor that calls it a failure blocks
     make update's preflight on a healthy system."""
-    reg.upsert_session("s1", slot="slot1", state=LIVE, browser=True)
+    reg.upsert_session("s1", slot="slot1", state=LIVE, capabilities=BROWSER_CAPS)
     os.makedirs(state.browser_for("slot1") + "/profile", exist_ok=True)
     _slot_users(monkeypatch)
     _ruleset(monkeypatch, "table inet servitor { }")
@@ -174,7 +175,7 @@ def test_a_running_session_with_no_browser_is_red(state, reg, args, monkeypatch)
     """...but the process alive with a dead CDP port past the start grace is a
     raise failure the session has already noticed — that is what the check is
     for."""
-    reg.upsert_session("s1", slot="slot1", state=LIVE, browser=True)
+    reg.upsert_session("s1", slot="slot1", state=LIVE, capabilities=BROWSER_CAPS)
     os.makedirs(state.browser_for("slot1") + "/profile", exist_ok=True)
     _slot_users(monkeypatch)
     _ruleset(monkeypatch, "table inet servitor { }")
@@ -194,7 +195,7 @@ def test_a_busy_session_cannot_hide_a_failed_raise(state, reg, args, monkeypatch
     stays red no matter how busy the session stays — the doctor is the
     operator's view of a chain the UI cannot see, and a green here would
     certify a pool the session has already noticed is broken."""
-    reg.upsert_session("s1", slot="slot1", state=LIVE, browser=True)
+    reg.upsert_session("s1", slot="slot1", state=LIVE, capabilities=BROWSER_CAPS)
     reg.touch("s1")  # last_activity is now: the session is as busy as it gets
     os.makedirs(state.browser_for("slot1") + "/profile", exist_ok=True)
     _slot_users(monkeypatch)
@@ -219,7 +220,7 @@ def test_a_young_process_gets_the_browser_start_grace(state, reg, args, monkeypa
     activity-based measure got backwards on both sides."""
     import time as _time
 
-    reg.upsert_session("s1", slot="slot1", state=LIVE, browser=True)
+    reg.upsert_session("s1", slot="slot1", state=LIVE, capabilities=BROWSER_CAPS)
     reg.db.execute("UPDATE sessions SET last_activity=? WHERE id=?",
                    (_time.time() - 3600, "s1"))  # activity an hour old
     reg.db.commit()
@@ -242,7 +243,7 @@ def test_a_release_in_flight_is_not_a_stray(state, reg, args, monkeypatch):
     window is an in-flight release, not a failed kill."""
     from app.registry import CLEANING
 
-    reg.upsert_session("s1", slot="slot1", state=CLEANING, browser=True)
+    reg.upsert_session("s1", slot="slot1", state=CLEANING, capabilities=BROWSER_CAPS)
     _slot_users(monkeypatch)
     _ruleset(monkeypatch, "table inet servitor { }")
     _connects(monkeypatch, CDP1)  # the browser is still answering, dying at step 3

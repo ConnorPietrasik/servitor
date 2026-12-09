@@ -36,6 +36,7 @@ from app.lifecycle import (
     PiInstall,
 )
 from app.registry import Registry
+from _grants import CAPS
 
 OLD = 30 * 86400  # gc_idle_days defaults to 14: 30 days back is always idle
 
@@ -121,7 +122,7 @@ def _app(lc: Lifecycle):
 def _add_orphan_row(lc: Lifecycle, sid: str = "s9", slot: str = "slot9") -> None:
     """The trigger: --slots shrank/renamed, leaving an old LIVE row whose
     slot name the pool no longer holds."""
-    lc.cfg.registry.upsert_session(sid, slot=slot, state=LIVE)
+    lc.cfg.registry.upsert_session(sid, slot=slot, state=LIVE, capabilities=CAPS)
     _backdate(lc.cfg.registry, sid, OLD)
 
 
@@ -150,7 +151,7 @@ def test_gc_tick_off_pool_row_does_not_abort_disk_pressure(tmp_path, monkeypatch
     itself survives unharmed."""
     lc = _make_lc(tmp_path, monkeypatch, ("slot1", "slot2"))
     _add_orphan_row(lc)  # LIVE, slot9, 30 days idle: the would-be killer
-    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)
     lc.cfg.pool.allocate("s1")
     # s1 is NOT an idle candidate (fresh last_activity): only the disk-
     # pressure pass may release it
@@ -171,7 +172,7 @@ def test_gc_tick_idle_gc_still_releases_owned_idle_rows(tmp_path, monkeypatch):
     released by the idle pass as before (and nothing is released off-pool
     or from the disk pass while the disk has headroom)."""
     lc = _make_lc(tmp_path, monkeypatch, ("slot1",))
-    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)
     lc.cfg.pool.allocate("s1")
     _backdate(lc.cfg.registry, "s1", OLD)
     monkeypatch.setattr(lc, "_disk_near_full", lambda: False)
@@ -257,8 +258,8 @@ def test_doctor_flags_rows_on_slots_outside_the_pool(tmp_path, monkeypatch):
     is a WARN with the remedy (check_quarantined_slots is the pool -> rows
     view)."""
     reg = Registry(str(tmp_path / "registry.db"))
-    reg.upsert_session("s9", slot="slot9", state=LIVE)      # off-pool, active
-    reg.upsert_session("s1", slot="slot1", state=LIVE)      # on-pool: clean
+    reg.upsert_session("s9", slot="slot9", state=LIVE, capabilities=CAPS)      # off-pool, active
+    reg.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)      # on-pool: clean
     args = SimpleNamespace(slots=["slot1", "slot2"])
     rep = Report()
     check_off_pool_rows(rep, args, reg)
@@ -272,8 +273,8 @@ def test_doctor_flags_rows_on_slots_outside_the_pool(tmp_path, monkeypatch):
 def test_doctor_passes_when_all_rows_on_pool_slots(tmp_path):
     """The steady state: every active row's slot is in --slots -> PASS."""
     reg = Registry(str(tmp_path / "registry.db"))
-    reg.upsert_session("s1", slot="slot1", state=LIVE)
-    reg.upsert_session("s2", slot="slot2", state=FREE)  # terminal: never flagged
+    reg.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)
+    reg.upsert_session("s2", slot="slot2", state=FREE, capabilities=CAPS)  # terminal: never flagged
     args = SimpleNamespace(slots=["slot1", "slot2"])
     rep = Report()
     check_off_pool_rows(rep, args, reg)

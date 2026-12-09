@@ -99,10 +99,10 @@ async def test_unknown_pair_is_a_refusal_not_a_dead_child(harness):
     await harness.release(live)
 
 
-async def test_a_strict_session_switches_too(harness):
-    """The strict launch line gains no --model, but the session can still be
-    switched."""
-    live = await harness.start_session(strict=True)
+async def test_a_read_only_session_switches_too(harness):
+    """A read-only grant's launch line gains no --model, but the session can
+    still be switched."""
+    live = await harness.start_session(preset="strict")
     argv = " ".join(live.driver.launch.argv)
     assert "--model" not in argv and "--tools" in argv
     await live.driver.set_model("omnissiah-tp4", "Qwen3.8-Flash-Next")

@@ -17,6 +17,7 @@ import Message, { CompactionRow } from "../components/Message";
 import Files, { type FileEvent } from "../components/Files";
 import { BrowserPanel } from "../components/Browser";
 import { FrameThumb, useFrames } from "../components/Frames";
+import Capabilities from "../components/Capabilities";
 import Dialogs from "../components/Dialogs";
 import ModelPicker from "../components/ModelPicker";
 import { charCount, fmtBytes } from "../format";
@@ -298,6 +299,7 @@ export default function Chat() {
   const [msgModel, setMsgModel] = useState<ModelSel | null>(null);
   const [picking, setPicking] = useState(false);
   const [modelBusy, setModelBusy] = useState(false);
+  const [showCaps, setShowCaps] = useState(false);
   const [modelErr, setModelErr] = useState<string | null>(null);
 
   const msgsRef = useRef<Msg[]>([]);
@@ -1873,10 +1875,21 @@ export default function Chat() {
               {row?.display_name || sid.slice(0, 8)}
             </button>
           )}
-          {row?.strict && (
-            <span className="chip stable" title="strict session: read-only tools, no web">
-              🔒
-            </span>
+          {row?.capabilities && (
+            <button
+              className="chip stable"
+              title={
+                `capability set: ${row.capabilities.preset ?? "custom"}` +
+                (row.read_only ? " (read-only)" : "") +
+                (row.capabilities.prompt
+                  ? ` — its own prompt: ${row.capabilities.prompt}`
+                  : "") +
+                " — tap to see what this session can do"
+              }
+              onClick={() => setShowCaps(true)}
+            >
+              {row.read_only ? "🔒" : "◆"} {row.capabilities.preset ?? "custom"}
+            </button>
           )}
           {row?.browser && (
             <button
@@ -2256,9 +2269,9 @@ export default function Chat() {
               the run streams and the human types — one tap for the real
               screen. It renders nothing until this viewer turns frames on
               (the "live frames" toggle on the browser tab); the 🌐 chip in
-              the header is the way in either way. A strict or plain session
-              has no browser to film, and a placeholder that opens an absent
-              panel is worse than nothing */}
+              the header is the way in either way. A session with no browser in
+              its grant has nothing to film, and a placeholder that opens an
+              absent panel is worse than nothing */}
           {row?.browser && frames.enabled ? (
             <div className="frame-strip">
               <FrameThumb frames={frames} onOpen={() => setSubview("browser")} />
@@ -2308,6 +2321,9 @@ export default function Chat() {
             }
           }}
         />
+      )}
+      {showCaps && (
+        <Capabilities sid={sid} onClose={() => setShowCaps(false)} />
       )}
       {picking && catalog && (
         <ModelPicker

@@ -30,6 +30,7 @@ from app.lifecycle import (
 from app.registry import Registry
 from app.rpc.session import ModelSwitchFailed
 from app.iso.models import read_catalog
+from _grants import CAPS
 
 SLOT = "slot1"
 SID = "s1"
@@ -128,7 +129,7 @@ def _stage2(lc: Lifecycle, tmp_path, models) -> str:
 
 def _row(lc, *, state=LIVE, session_file=f"/x/{SID}.jsonl", config_version=None):
     lc.cfg.registry.upsert_session(
-        SID, slot=SLOT, state=state, config_version=config_version)
+        SID, slot=SLOT, state=state, config_version=config_version, capabilities=CAPS)
     if session_file:
         lc.cfg.registry.set_session_file(SID, session_file)
 
@@ -228,7 +229,7 @@ def test_catalog_route_under_production_threading(tmp_path):
                 str(_config_src(tmp_path / "src",
                                 [("provA", "one"), ("provB", "two")])))
             lc.cfg.registry.upsert_session(
-                SID, slot=SLOT, state=LIVE, config_version=v)
+                SID, slot=SLOT, state=LIVE, config_version=v, capabilities=CAPS)
 
             async def drive() -> None:
                 # the route's two phases, in the route's order

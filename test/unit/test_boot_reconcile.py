@@ -39,6 +39,7 @@ from app.lifecycle import (
     PiInstall,
 )
 from app.registry import Registry
+from _grants import stage_config, CAPS
 
 SLOTS = ("slot1", "slot2")
 OLD = "old-session"
@@ -86,6 +87,7 @@ def _make_lc(tmp_path, monkeypatch, *, pids=None, killed=None):
         pi=PiInstall(node_bin="/usr/bin/node", cli_js="/x/cli.js"),
         api_key="k",
     )
+    stage_config(cfg.state)  # a row resolves its grant against a version
     return Lifecycle(cfg), calls
 
 
@@ -93,7 +95,7 @@ def _add_crashed_release(lc: Lifecycle, state: str) -> None:
     """A session whose release started, then the app crashed: the row is
     DRAINING/CLEANING while the sweep never ran."""
     reg = lc.cfg.registry
-    reg.upsert_session(OLD, slot="slot1", state=LIVE)
+    reg.upsert_session(OLD, slot="slot1", state=LIVE, capabilities=CAPS)
     reg.set_state(OLD, state, cause="release: user close")
     assert reg.get(OLD).state == state
 
@@ -168,7 +170,7 @@ async def test_live_row_still_rebuilt(tmp_path, monkeypatch):
     died mid-run, not mid-release) is unchanged: the slot is re-attached
     for respawn, no quarantine, and the untouched slot stays free."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
-    lc.cfg.registry.upsert_session("live-sess", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("live-sess", slot="slot1", state=LIVE, capabilities=CAPS)
     await lc.boot_reconcile()
 
     s1 = lc.cfg.pool.get("slot1")
@@ -183,7 +185,7 @@ async def test_released_slot_stays_free(tmp_path, monkeypatch):
     """A completed release (FREE row) leaves its slot free and unowned —
     and out of the boot report entirely."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
-    lc.cfg.registry.upsert_session("done", slot="slot1", state=FREE)
+    lc.cfg.registry.upsert_session("done", slot="slot1", state=FREE, capabilities=CAPS)
     report = await lc.boot_reconcile()
 
     s1 = lc.cfg.pool.get("slot1")
@@ -204,7 +206,7 @@ async def test_boot_adds_the_missing_lib_bind_to_a_mounted_workdir(tmp_path, mon
     the one thing boot owes a mounted session. The teardown rides no
     record: release() reconstructs the whole plan from the mount table."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
-    lc.cfg.registry.upsert_session("live-sess", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("live-sess", slot="slot1", state=LIVE, capabilities=CAPS)
 
     sp = SessionMountPaths.for_session("live-sess", str(lc.cfg.state.scratch))
     # the workdir is up (a pre-lib plan's), the lib bind is not
@@ -230,7 +232,7 @@ async def test_boot_mints_no_live_for_a_mounted_workdir(tmp_path, monkeypatch):
     release() reconstructs from it — so a mounted workdir whose lib bind
     is up costs one ismount and no Live entry."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
-    lc.cfg.registry.upsert_session("live-sess", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("live-sess", slot="slot1", state=LIVE, capabilities=CAPS)
 
     sp = SessionMountPaths.for_session("live-sess", str(lc.cfg.state.scratch))
     os.makedirs(sp.workdir, exist_ok=True)
@@ -249,7 +251,7 @@ async def test_boot_skips_an_unmounted_workdir(tmp_path, monkeypatch):
     """A session that is not mounted at all (rebooted VM, unprivileged dev)
     says nothing: the full plan mounts it fresh on pickup."""
     lc, _ = _make_lc(tmp_path, monkeypatch)
-    lc.cfg.registry.upsert_session("live-sess", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("live-sess", slot="slot1", state=LIVE, capabilities=CAPS)
 
     calls = []
     monkeypatch.setattr(M, "ensure_lib_bind", lambda sp_, state: calls.append(1))

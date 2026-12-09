@@ -1,0 +1,242 @@
+{
+  "capabilities": [
+    {
+      "id": "read",
+      "title": "Read files",
+      "group": "reach",
+      "doc": "the read tool: text files and images",
+      "tools": [
+        "read"
+      ]
+    },
+    {
+      "id": "grep",
+      "title": "Search contents",
+      "group": "reach",
+      "doc": "the grep tool",
+      "tools": [
+        "grep"
+      ]
+    },
+    {
+      "id": "find",
+      "title": "Find paths",
+      "group": "reach",
+      "doc": "the find tool (glob patterns)",
+      "tools": [
+        "find"
+      ]
+    },
+    {
+      "id": "ls",
+      "title": "List directories",
+      "group": "reach",
+      "doc": "the ls tool",
+      "tools": [
+        "ls"
+      ]
+    },
+    {
+      "id": "bash",
+      "title": "Shell",
+      "group": "reach",
+      "tools": [
+        "bash"
+      ],
+      "doc": "the bash tool"
+    },
+    {
+      "id": "edit",
+      "title": "Edit files",
+      "group": "reach",
+      "doc": "the edit tool",
+      "tools": [
+        "edit"
+      ]
+    },
+    {
+      "id": "write",
+      "title": "Create files",
+      "group": "reach",
+      "doc": "the write tool",
+      "tools": [
+        "write"
+      ]
+    },
+    {
+      "id": "codemode",
+      "title": "Codemode",
+      "group": "reach",
+      "doc": "the codemode tool: QuickJS scripts that call the other tools",
+      "tools": [
+        "codemode"
+      ],
+      "builtins": [
+        "builtin:codemode"
+      ]
+    },
+    {
+      "id": "tool_search",
+      "title": "Tool search",
+      "group": "reach",
+      "doc": "the tool_search tool: declare undeclared tools on demand",
+      "tools": [
+        "tool_search"
+      ],
+      "builtins": [
+        "builtin:tool-search"
+      ]
+    },
+    {
+      "id": "mcp",
+      "title": "MCP servers",
+      "group": "reach",
+      "doc": "built-in MCP support: mcp.json servers connect (the config ships none)",
+      "builtins": [
+        "builtin:mcp"
+      ]
+    },
+    {
+      "id": "web",
+      "title": "Web access",
+      "group": "network",
+      "doc": "the pi-web-access extension: search, source checks, page fetches",
+      "tools": [
+        "web_search",
+        "source_check",
+        "fetch_content",
+        "get_search_content"
+      ],
+      "extensions": [
+        "web-access"
+      ],
+      "env": [
+        "PI_WEB_ACCESS_CACHE_ROOT"
+      ]
+    },
+    {
+      "id": "search",
+      "title": "Web search (EXA)",
+      "group": "network",
+      "doc": "the key web_search calls; env-only, per subprocess",
+      "requires": [
+        "web"
+      ],
+      "env": [
+        "EXA_API_KEY"
+      ]
+    },
+    {
+      "id": "browser",
+      "title": "Browser",
+      "group": "network",
+      "doc": "this session's own headed chromium on its slot: durable profile, viewer",
+      "requires": [
+        "bash"
+      ],
+      "skills": [
+        "browser"
+      ],
+      "env": [
+        "SERVITOR_BROWSER_CDP_URL"
+      ],
+      "browser": true
+    },
+    {
+      "id": "write_prose",
+      "title": "Write prose",
+      "group": "reach",
+      "doc": "the write_prose tool: long-form prose on a separate writing model",
+      "tools": [
+        "write_prose"
+      ],
+      "extensions": [
+        "write-prose"
+      ]
+    },
+    {
+      "id": "gen",
+      "title": "Media generation",
+      "group": "network",
+      "doc": "the panel machine's gen surface, through the toolkit's gen CLI",
+      "requires": [
+        "bash"
+      ],
+      "skills": [
+        "media-gen"
+      ],
+      "env": [
+        "SERVITOR_GEN_BASE_URL"
+      ]
+    },
+    {
+      "id": "job_apply",
+      "title": "Job-apply skills",
+      "group": "knowledge",
+      "doc": "the job-apply skill: the board, the outbox, the learning ledger",
+      "skills": [
+        "job-apply"
+      ]
+    },
+    {
+      "id": "lib",
+      "title": "The library",
+      "group": "knowledge",
+      "doc": "./lib: the human-curated library, read-only, learnings included",
+      "mount_lib": true
+    }
+  ],
+  "presets": [
+    {
+      "id": "normal",
+      "title": "Normal",
+      "doc": "the config's default tools plus the shipped extensions; no browser",
+      "tools": "*",
+      "capabilities": [
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "web",
+        "search",
+        "write_prose",
+        "gen",
+        "job_apply",
+        "lib"
+      ]
+    },
+    {
+      "id": "browser",
+      "title": "Browser",
+      "doc": "normal plus this session's own chromium (durable profile, viewer)",
+      "tools": "*",
+      "capabilities": [
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "web",
+        "search",
+        "write_prose",
+        "gen",
+        "job_apply",
+        "lib",
+        "browser"
+      ]
+    },
+    {
+      "id": "strict",
+      "title": "Strict",
+      "doc": "read-only: no shell, no writes, no web, no skills, no browser, and a prompt that says so",
+      "tools": null,
+      "capabilities": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "lib"
+      ],
+      "prompt": "STRICT_SYSTEM.md"
+    }
+  ]
+}

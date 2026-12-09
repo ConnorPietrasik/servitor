@@ -93,9 +93,10 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   where it outlives the session that found it. Only a human's accept makes a
   fact durable, in the library:
   `lib/jobs/apply/learnings/<host>.jsonl`, one atomic replace per host,
-  mounted read-only into every session as `./lib` — so an accept reaches
-  running sessions too. There is no promote command, and the guest commits
-  nothing. A fact's id is the hash of its command and the failure it avoids,
+  mounted read-only into every session granted the library as `./lib` — so
+  an accept reaches the running ones too. There is no promote command, and
+  the guest commits nothing. A fact's id is the hash of its command and the
+  failure it avoids,
   so two sessions that met the same quirk make one row. The host is not part
   of the id either: one fact is filed under one host. A retarget at accept
   MOVES it — the copy under the old host is dropped in the same call — so the
@@ -109,12 +110,15 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   category (`?want=`); a collapsed panel gets the size, and expanding
   is a resubscribe (the ring keeps the full events).
 
-- **A strict session is a launch-line boundary, set at creation.**
-  The opt-in pins the launch line: `--tools read,grep,find,ls`,
-  `--exclude-tools mcp__*`, `--system-prompt <config>/STRICT_SYSTEM.md`,
-  no search extension, no EXA key — the argv is the one surface the
-  agent cannot rewrite — recorded in the registry row and re-applied
-  identically on every respawn and probe.
+- **A capability set is a launch-line boundary, set at creation.** A
+  session's surface is a create-time choice (a saved set, an explicit atom
+  list, or nothing — the config's narrowest read-only set), resolved into
+  the registry row as the grant and re-applied verbatim on every
+  spawn/respawn/probe — re-materialized against the session's own config
+  version, so editing or deleting a saved set cannot move a running
+  session. `agent-config/capabilities.json` is the catalogue; an atom's
+  meaning is code (`app/caps.py`). Not a network boundary (a session
+  granted `bash` has egress).
 
 - **A build never predates its own gate.** The image's app venv is
   installed from `pyproject.toml` — never a parallel hand-maintained
@@ -124,27 +128,25 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   tree that does not import under the guest's venv. The deployed
   world is always one the repo's contract describes.
 
-- **A browser is a slot resource, and its profile is durable.** One
-  headed chromium per session that asks, started **as the slot uid** —
-  so `release()`'s uid kill is the only cleanup path, and stop finds
-  the stack again by uid plus argv after an app restart empties the
-  children list. It belongs to the session's process: raised with it,
-  stopped through the same `stop()` the human's stop button calls —
-  never a second teardown. Display, CDP/VNC ports and profile path
-  derive from the registry row's slot, never a caller; every endpoint
-  is loopback-only and the firewall pins it to that uid, so no
-  session can drive another's browser (the standard VNC port is
-  firewalled for everyone: x11vnc's libvncserver opens it on IPv6
-  whatever `-rfbport` says). The plan covers `slot1`–`slot16`; a
-  wider pool is refused, not handed a port every other slot could
-  reach. `browser/<slot>` is a durable profile — its logins are what
-  warm the slot — so `release()` spares it and a human `wipe` is the
-  only deletion; `browser/golden` is an optional seed, never written
-  back to. Live frames are transient: a watching-only
-  CDP client (observation verbs only — no input, navigation, or
-  script evaluation) and a two-frame RAM ring, behind an explicit
-  viewer ask, never on disk, in the registry, or in a transcript. A
-  strict session gets no browser and no CDP URL (the strict-session rule).
+- **A browser is a slot resource, and its profile is durable.** One headed
+  chromium per session that asks, started **as the slot uid** — so
+  `release()`'s uid kill is the only cleanup path, and stop finds the stack
+  again by uid plus argv after an app restart empties the children list. It
+  belongs to the session's process: raised with it, stopped through the same
+  `stop()` the human's stop button calls — never a second teardown. Display,
+  CDP/VNC ports and profile path derive from the registry row's slot, never
+  a caller; every endpoint is loopback-only and the firewall pins it to that
+  uid, so no session can drive another's browser (the standard VNC port is
+  firewalled for everyone: x11vnc's libvncserver opens it on IPv6 whatever
+  `-rfbport` says). The plan covers `slot1`–`slot16`; a wider pool is
+  refused, not handed a port every other slot could reach. `browser/<slot>`
+  is a durable profile — its logins are what warm the slot — so `release()`
+  spares it and a human `wipe` is the only deletion; `browser/golden` is an
+  optional seed, never written back to. Live frames are transient: a
+  watching-only CDP client (observation verbs only — no input, navigation,
+  or script evaluation) and a two-frame RAM ring, behind an explicit viewer
+  ask, never on disk, in the registry, or in a transcript. The capability
+  grant is the only browser decision.
 
 - **A model is a session's choice, not the config's.** The default is
   a pin in `settings.json` (unpinned, pi takes the first model in

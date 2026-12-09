@@ -65,9 +65,11 @@ is [DESIGN.md](DESIGN.md). The ones that shape everything else:
 - **A learned fact is a proposal until a human accepts it.** The agent stages
   what it verifies in its own outbox; a human's accept on the **Findings**
   screen is the only thing that makes it durable, and it lands in `lib/` — which
-  every session already reads read-only, running ones included.
-- **A strict session is a launch-line boundary**: the read-only tool set
-  rides the process argv, the one surface the agent cannot rewrite.
+  the sessions granted the library already read read-only, running ones included.
+- **A capability set is a launch-line boundary**: a create-time choice — a
+  saved set, an explicit atom list, or nothing — resolved into the registry
+  row and re-applied verbatim on every spawn/respawn/probe. The argv is the
+  one surface the agent cannot rewrite.
 
 ## Repo layout
 
@@ -75,8 +77,8 @@ is [DESIGN.md](DESIGN.md). The ones that shape everything else:
 |---|---|
 | `app/` | the guest-side app: API, lifecycle, isolation core, pi rpc driver, delivery (blob store, keep shelf, library save, file watch, byte meters), doctor |
 | `ui/` | chat UI (React/Vite, static, served by the app on the same port) |
-| `agent-config/` | agent system prompt, model config, skills — synced read-only |
-| `lib/` | durable human-curated library — synced read-only to the agent, mounted RO in every session's workdir; the UI can save an outbox/upload file there, and it holds the accepted learning ledgers (`lib/jobs/apply/learnings/`, app-written, never repo-pushed) |
+| `agent-config/` | agent system prompt, model config, skills, `capabilities.json` (the capability catalogue) — synced read-only |
+| `lib/` | durable human-curated library — synced read-only to the agent, mounted RO in the workdir of every session granted the library; the UI can save an outbox/upload file there, and it holds the accepted learning ledgers (`lib/jobs/apply/learnings/`, app-written, never repo-pushed) |
 | `deploy/` | guest image build, systemd units, firewall, sync/update/doctor, portcullis install |
 | `test/` | the gate stack: contract + python lint, unit, conformance, stage2, sandbox-smoke |
 

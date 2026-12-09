@@ -8,8 +8,9 @@ Protocol (stdio mode): one JSON object per line on stdin/stdout:
     {"id": 1, "cmd": "start_session", "args": {"display_name": "x"}}
     -> {"id": 1, "ok": true, "result": {...}}
 
-Commands: start_session, prompt, settle, steer, follow_up, abort,
-list_sessions, probe, release, events, idle_kill_tick, gc_tick,
+Commands: start_session (display_name?, preset? xor capabilities? + prompt?),
+prompt, settle, steer, follow_up, abort, list_sessions, list_capabilities,
+session_capabilities, probe, release, events, idle_kill_tick, gc_tick,
 boot_report, shutdown, exit.
 
 CLI (env contract wins for keys — the key rides env only, never argv;
@@ -35,9 +36,10 @@ import sys
 from pathlib import Path
 
 from app.delivery.service import Delivery
+from app import caps
 from app.env import ConfigError, deployment_env, deployment_ints, drain_grace_secs
 from app.iso.browser import BrowserPorts, ensure_golden
-from app.iso.configswap import active_version, next_version, stage_and_swap
+from app.iso.configswap import active_version, next_version, require_active_dir, stage_and_swap
 from app.iso.layout import state_paths
 from app.iso.slots import SlotPool
 from app.lifecycle import Lifecycle, LifecycleConfig, PiInstall
@@ -135,10 +137,13 @@ class App:
         golden_note = ensure_golden(self.state)
         if golden_note:
             log.info("golden browser profile: %s", golden_note)
-        self.registry = Registry(args.registry or f"{args.state}/registry.db")
+        # the config stages BEFORE the registry opens: a boot from scratch
+        # has no active version yet, and the capability catalogue lives in
+        # the config
         staged = _stage_config(self.state.config, args.config_src, args.router_url)
         if staged:
             log.info("staged config version %s at boot", staged)
+        self.registry = Registry(args.registry or f"{args.state}/registry.db")
         self.pool = SlotPool(tuple(s.strip() for s in args.slots.split(",") if s.strip()))
         self.delivery = Delivery(args.state)
         self.lc = Lifecycle(
@@ -172,11 +177,43 @@ class App:
     async def handle(self, cmd: str, args: dict) -> object:
         lc = self.lc
         if cmd == "start_session":
+            # the stdio door has no pydantic: the HTTP door's shapes are
+            # enforced here, or a bare string reads as a set of characters
+            for key in ("preset", "prompt"):
+                if args.get(key) is not None and not isinstance(args[key], str):
+                    raise ValueError(f"{key} must be a string or absent")
+            choice = args.get("capabilities")
+            if choice is not None and (
+                not isinstance(choice, list)
+                or not all(isinstance(c, str) for c in choice)
+            ):
+                raise ValueError("capabilities must be a list of capability ids")
             return await lc.start_session(
                 args.get("display_name"),
-                strict=bool(args.get("strict")),
-                browser=bool(args.get("browser")),
+                preset=args.get("preset"),
+                capabilities=args.get("capabilities"),
+                prompt=args.get("prompt"),
             )
+        if cmd == "list_capabilities":
+            lower = await asyncio.to_thread(
+                require_active_dir, str(self.state.config))
+            cat, prompts = await asyncio.gather(
+                asyncio.to_thread(caps.load, lower),
+                asyncio.to_thread(caps.prompt_names, lower),
+            )
+            # the registry's sqlite connection is pinned to THIS thread
+            # (one event loop owns it) — never hand a query to a worker
+            presets = self.registry.list_presets()
+            return {
+                "config_version": active_version(str(self.state.config)),
+                # the ONE picker shape, shared with the HTTP door
+                **caps.picker_payload(cat, prompts, presets),
+            }
+        if cmd == "session_capabilities":
+            row = self.registry.get(args["session_id"])
+            if row is None:
+                raise KeyError(args["session_id"])
+            return await asyncio.to_thread(lc.capabilities_of, row)
         if cmd == "prompt":
             return {"disposition": await lc.prompt(args["session_id"], args["text"])}
         if cmd == "settle":
@@ -220,7 +257,8 @@ class App:
                         "slot": r.slot,
                         "state": r.state,
                         "stable": r.stable,
-                        "strict": r.strict,
+                        "capabilities": r.capabilities.to_json(),
+                        "browser": r.browser,
                         "interrupted": r.interrupted,
                         "session_file": r.session_file,
                         "config_version": r.config_version,

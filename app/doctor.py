@@ -39,6 +39,7 @@ import urllib.request
 import uuid
 
 from app.env import ConfigError, deployment_env, deployment_ints, optional_env
+from app import caps
 from app.iso import mounts as M
 from app.iso.layout import (
     CONTEXT_FILE_NAMES,
@@ -322,11 +323,45 @@ def check_config_version(rep: Report, config_root: str) -> None:
         "(active + rollback target + live-session lowers are kept; "
         "unreferenced versions are pruned by release/GC)",
     )
-    for name in ("SYSTEM.md", "STRICT_SYSTEM.md", "models.json", "settings.json"):
+    for name in ("SYSTEM.md", "models.json", "settings.json", caps.CATALOGUE_NAME):
         if not (Path(d) / name).exists():
             rep.add(f"config.file.{name}", FAIL, f"{d}/{name} missing from the active config")
             return
-    rep.add("config.files", PASS, "SYSTEM.md + STRICT_SYSTEM.md + models.json + settings.json present")
+    rep.add(
+        "config.files",
+        PASS,
+        "SYSTEM.md + models.json + settings.json + capabilities.json present",
+    )
+    try:
+        catalogue = caps.load(d)
+    except caps.CapabilityError as e:
+        rep.add("config.capabilities", FAIL, str(e))
+    else:
+        rep.add(
+            "config.capabilities", PASS,
+            f"{len(catalogue.capabilities)} capabilities, "
+            f"{len(catalogue.presets)} preset(s) (sha {catalogue.sha})",
+        )
+        absent = [
+            f"{p.id}: prompt {p.prompt}"
+            for p in catalogue.presets.values()
+            if p.prompt and not (Path(d) / p.prompt).is_file()
+        ] + [
+            f"{a.id}: skill {s}"
+            for a in catalogue.capabilities.values()
+            for s in a.skills
+            if not (Path(d) / caps.SKILLS_DIR / s).is_dir()
+        ]
+        if absent:
+            rep.add(
+                "config.capability_files", FAIL,
+                f"a preset names what this version does not carry: {absent}",
+            )
+        else:
+            rep.add(
+                "config.capability_files", PASS,
+                "every preset's prompt and skill ships in this version",
+            )
     # JSON validity: a truncated artifact must fail HERE with a named
     # check, not inside the spawn check's models parse
     bad_json: list[str] = []
@@ -1046,33 +1081,31 @@ def check_session_mounts(rep: Report, root: str, registry) -> None:
     mounted and the bind is not, the agent writes into the overlay upper:
     the app never sees the artifacts, and they die with the scratch
     instead of waiting for a keep. The lib bind is the same failure in
-    the other direction: mounted workdir, missing ``lib/``. Both are a
-    broken mount plan — so they FAIL when a session is mounted without
-    them, and say nothing when the session is simply not mounted.
+    the other direction: mounted workdir, missing ``lib/`` — but ONLY
+    for a session whose grant carries the library; a session granted
+    without it has no lib bind by design, and that is not a failure.
+    Both are a broken mount plan — so they FAIL when a session is mounted
+    without what its plan owes, and say nothing when the session is
+    simply not mounted.
     """
-    # (bind name, why its absence matters)
-    binds = (
-        (
-            "outbox",
-            "artifacts would land in the overlay and be lost at release",
-        ),
-        (
-            "lib",
-            "the shared library the prompt advertises is missing from the workdir",
-        ),
-    )
-    missing: dict[str, list[str]] = {name: [] for name, _why in binds}
+    outbox_missing: list[str] = []
+    lib_missing: list[str] = []
     for row in registry.list_sessions():
         if row.state != LIVE or not row.slot:
             continue
         m = SessionMountPaths.for_session(row.id, f"{root.rstrip('/')}/scratch")
         if not os.path.isdir(m.workdir) or not os.path.ismount(m.workdir):
             continue  # not mounted at all: nothing to say
-        for name, _why in binds:
-            if not os.path.ismount(f"{m.workdir}/{name}"):
-                missing[name].append(row.id)
-    for name, why in binds:
-        gone = missing[name]
+        if not os.path.ismount(f"{m.workdir}/outbox"):
+            outbox_missing.append(row.id)
+        if row.capabilities.lib and not os.path.ismount(f"{m.workdir}/lib"):
+            lib_missing.append(row.id)
+    for name, gone, why in (
+        ("outbox", outbox_missing,
+         "artifacts would land in the overlay and be lost at release"),
+        ("lib", lib_missing,
+         "the shared library its grant carries is missing from the workdir"),
+    ):
         if gone:
             rep.add(
                 f"mounts.{name}", FAIL,
@@ -1440,7 +1473,6 @@ async def check_no_prompt_spawn(rep: Report, args: argparse.Namespace) -> None:
     """
     from app.iso.configswap import require_active_dir
     from app.iso.spawn import slot_identity
-    from app.lifecycle import extension_names
     from app.rpc.launch import build_launch
     from app.rpc.session import PiSession
 
@@ -1503,15 +1535,35 @@ async def check_no_prompt_spawn(rep: Report, args: argparse.Namespace) -> None:
         home = f"{sp.scratch}/home"
         os.makedirs(home, exist_ok=True)
         os.chown(home, ident.uid, ident.gid)
+        # the probe runs the widest shipped preset (it has no browser pool)
+        try:
+            cat = caps.load(lower)
+        except caps.CapabilityError as e:
+            rep.add("spawn.plan", FAIL, str(e))
+            return
+        probe_preset = caps.widest_preset(cat)
+        if probe_preset is None:
+            rep.add("spawn.plan", FAIL,
+                    f"{caps.CATALOGUE_NAME} ships no preset the probe can run")
+            return
+        probe_plan = caps.materialize(
+            caps.Grant.of(cat, preset=probe_preset),
+            lower=lower,
+            extension_paths={
+                "web-access": args.pi_ext or None,
+                "write-prose": args.pi_write_prose or None,
+            },
+        )
         ops = await asyncio.to_thread(
-            M.mount_session, sp, lower, state, ident.uid, ident.gid, args.toolkit
+            M.mount_session, sp, lower, state, ident.uid, ident.gid, args.toolkit,
+            False, probe_plan.lib,
         )
         launch = build_launch(
             node_bin=args.pi_node,
             cli_js=args.pi_cli,
             session_dir=state.sessions_for(probe_sid),
             session_id=probe_sid,
-            extension_paths=tuple(p for p in (args.pi_ext, args.pi_write_prose) if p),
+            plan=probe_plan,
             home=home,
             user=args.probe_slot,
             agent_dir=sp.agent_dir,
@@ -1615,9 +1667,14 @@ async def check_no_prompt_spawn(rep: Report, args: argparse.Namespace) -> None:
                     rep.add("spawn.ro_bind.unlink", PASS, "unlink on RO bind -> EBUSY")
                 else:
                     rep.add("spawn.ro_bind.unlink", FAIL, f"unlink on RO bind -> {e}")
-        # extension baseline (drift = warning)
-        loaded = extension_names(sp, args.pi_ext, args.pi_write_prose)
-        extra = tuple(sorted(set(loaded) - set(baseline)))
+        # extension baseline (drift = warning). pi's own built-ins ride the
+        # -e set too, but they are the build, not drift — the registry
+        # recorder's rule applies here as well
+        loaded = probe_plan.extension_names
+        extra = tuple(sorted(
+            n for n in set(loaded) - set(baseline)
+            if not n.startswith("builtin:")
+        ))
         if extra:
             rep.add("spawn.extensions", WARN, f"loaded beyond image baseline: {extra} (drift)")
         else:

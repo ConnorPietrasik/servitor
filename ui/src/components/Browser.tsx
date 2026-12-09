@@ -270,8 +270,8 @@ export function BrowserPanel({
 
       {s && !s.wanted && (
         <div className="banner info">
-          this session was created without a browser — it is create-time, like
-          strict. Start a new session with the browser checkbox on.
+          this session was created without a browser — its capability grant has
+          none. Start a new session with a set that includes the browser.
         </div>
       )}
       {s && s.wanted && s.problems.length > 0 && (

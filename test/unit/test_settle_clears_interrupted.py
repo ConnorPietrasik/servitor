@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 from app.lifecycle import Lifecycle
 from app.registry import LIVE, Registry
+from _grants import CAPS
 
 
 def _lc(tmp_path) -> Lifecycle:
@@ -37,7 +38,7 @@ def test_settled_run_clears_interrupted(tmp_path):
     """A row marked interrupted (as boot reconcile / shutdown drain do)
     goes back to clean when its next run settles."""
     lc = _lc(tmp_path)
-    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)
     lc.cfg.registry.mark_interrupted("s1")  # the default-True call sites
     _add(lc, "s1")
     assert lc.cfg.registry.get("s1").interrupted is True
@@ -53,7 +54,7 @@ def test_settle_never_sets_the_flag(tmp_path):
     """A clean settle on a clean session must not touch the flag (no
     spurious 'interrupted' from the clear path)."""
     lc = _lc(tmp_path)
-    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)
     _add(lc, "s1")
 
     lc._on_settled("s1")
@@ -68,7 +69,7 @@ def test_aborted_settle_keeps_the_drain_mark(tmp_path):
     interrupted on purpose, and the flag is the parked session's only
     meter."""
     lc = _lc(tmp_path)
-    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)
     lc.cfg.registry.mark_interrupted("s1")  # the drain's mark
     _add(lc, "s1")
 
@@ -84,7 +85,7 @@ def test_aborted_settle_on_clean_session_stays_clean(tmp_path):
     """The aborted gate must not be a SETTER either: an aborted settle
     on a session nobody marked stays clean."""
     lc = _lc(tmp_path)
-    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)
     _add(lc, "s1")
 
     lc._on_settled("s1", aborted=True)

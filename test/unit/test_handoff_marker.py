@@ -20,13 +20,14 @@ import pytest
 from app.iso.layout import state_paths
 from app.lifecycle import EventFeed, Lifecycle
 from app.registry import ALLOCATED, Registry
+from _grants import BROWSER_CAPS, CAPS
 
 SID = "11111111-2222-3333-4444-555555555555"
 
 
 def _lc(tmp_path, browser: bool = True, uid: int | None = None) -> Lifecycle:
     reg = Registry(tmp_path / "registry.db")
-    reg.upsert_session(SID, slot="slot1", state=ALLOCATED, browser=browser)
+    reg.upsert_session(SID, slot="slot1", state=ALLOCATED, capabilities=BROWSER_CAPS if browser else CAPS)
     lc = Lifecycle.__new__(Lifecycle)
     lc.cfg = SimpleReg(reg, state_paths(str(tmp_path / "state")))
     lc.live, lc._hubs, lc._casts = {}, {}, {}

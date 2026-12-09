@@ -16,6 +16,7 @@ from app.iso.models import CatalogError, PINNED_DEFAULT, read_catalog
 from app.iso.slots import Slot, SlotPool
 from app.lifecycle import Lifecycle, LifecycleConfig, Live, PiInstall
 from app.registry import Registry
+from _grants import CAPS
 
 
 def _config_src(tmp_path, models: list[tuple[str, str]], pin=("provA", "one")) -> Path:
@@ -131,7 +132,7 @@ def test_catalog_for_is_the_rows_version_never_active(tmp_path, monkeypatch):
     sid = "s" * 32
     # a session that booted the OLD version: "two" does not exist for its
     # process
-    lc.cfg.registry.upsert_session(sid, slot="slot1", config_version=old)
+    lc.cfg.registry.upsert_session(sid, slot="slot1", config_version=old, capabilities=CAPS)
     lc.cfg.registry.set_session_file(sid, f"/x/{sid}.jsonl")
     lower = lc.catalog_lower(sid)
     cat = read_catalog(lower, Path(lower).name)
@@ -148,7 +149,7 @@ def test_catalog_follows_the_live_process(tmp_path, monkeypatch):
     old = _stage(lc, _config_src(tmp_path, [("provA", "one")]))
     _stage(lc, _config_src(tmp_path, [("provA", "one"), ("provA", "two")]))
     sid = "t" * 32
-    lc.cfg.registry.upsert_session(sid, slot="slot1", config_version=old)
+    lc.cfg.registry.upsert_session(sid, slot="slot1", config_version=old, capabilities=CAPS)
     sp = SessionMountPaths.for_session(sid, str(lc.cfg.state.scratch))
     lc.live[sid] = Live(
         session_id=sid, sp=sp, driver=None,

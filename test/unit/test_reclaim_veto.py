@@ -48,6 +48,7 @@ from app.lifecycle import (
     PiInstall,
 )
 from app.registry import Registry
+from _grants import stage_config, CAPS
 
 OLD = 30 * 86400  # gc_idle_days defaults to 14: 30 days back is always idle
 
@@ -86,6 +87,7 @@ def _make_lc(tmp_path, monkeypatch, pool_names) -> Lifecycle:
         pi=PiInstall(node_bin="/usr/bin/node", cli_js="/x/cli.js", ext_path=None),
         api_key="k",
     )
+    stage_config(cfg.state)  # a row resolves its grant against a version
     return Lifecycle(cfg)
 
 
@@ -129,7 +131,7 @@ class FakeDriver:
 
 
 def _add_row(lc: Lifecycle, sid: str, slot: str) -> None:
-    lc.cfg.registry.upsert_session(sid, slot=slot, state=LIVE)
+    lc.cfg.registry.upsert_session(sid, slot=slot, state=LIVE, capabilities=CAPS)
     lc.cfg.pool.allocate(sid)
 
 

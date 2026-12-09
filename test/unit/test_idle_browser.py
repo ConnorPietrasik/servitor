@@ -31,6 +31,7 @@ from app.lifecycle import (
     PiInstall,
 )
 from app.registry import DRAINING, FREE, Registry
+from _grants import stage_config, BROWSER_CAPS, CAPS
 
 IDLE = 2 * 3600  # idle_kill_sec defaults to 1 h: 2 h back is always idle
 
@@ -52,6 +53,7 @@ def _make_lc(tmp_path, monkeypatch, pool_names=("slot1",)):
         api_key="k",
         browser_ports=BrowserPorts(cdp_base=9300, vnc_base=5900),
     )
+    stage_config(cfg.state)  # a row resolves its grant against a version
     return Lifecycle(cfg)
 
 
@@ -111,7 +113,7 @@ def _stopper(monkeypatch):
 
 
 def _add_browser_row(lc, sid="s1", slot="slot1", *, browser=True, handoff=None):
-    lc.cfg.registry.upsert_session(sid, slot=slot, state=LIVE, browser=browser)
+    lc.cfg.registry.upsert_session(sid, slot=slot, state=LIVE, capabilities=BROWSER_CAPS if browser else CAPS)
     lc.cfg.pool.allocate(sid)
     if handoff:
         lc.cfg.registry.set_browser_handoff(sid, handoff)
@@ -276,7 +278,7 @@ def test_a_raise_that_outraces_a_release_stops_its_own_browser(tmp_path, monkeyp
 
     async def fake_ensure(sid):
         # the release lands while chromium is still coming up
-        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, browser=True)
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
         return {"started": True}
 
     monkeypatch.setattr(lc, "browser_ensure", fake_ensure)
@@ -300,8 +302,8 @@ def test_a_raise_outraced_by_a_realloc_keeps_the_browser(tmp_path, monkeypatch):
     stopped = _stopper(monkeypatch)
 
     async def fake_ensure(sid):
-        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, browser=True)
-        lc.cfg.registry.upsert_session("s2", slot="slot1", state=LIVE, browser=True)
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
+        lc.cfg.registry.upsert_session("s2", slot="slot1", state=LIVE, capabilities=BROWSER_CAPS)
         return {"started": True}
 
     monkeypatch.setattr(lc, "browser_ensure", fake_ensure)
@@ -331,7 +333,7 @@ def test_an_orphan_stop_decides_under_the_slot_lock(tmp_path, monkeypatch):
     stopped = _stopper(monkeypatch)
 
     async def fake_ensure(sid):
-        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, browser=True)
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
         return {"started": True}
 
     monkeypatch.setattr(lc, "browser_ensure", fake_ensure)
@@ -344,7 +346,7 @@ def test_an_orphan_stop_decides_under_the_slot_lock(tmp_path, monkeypatch):
             # decision is parked on it
             await asyncio.sleep(0.05)
             # the successor lands in the gap — its row first, as always
-            lc.cfg.registry.upsert_session("s2", slot="slot1", state=LIVE, browser=True)
+            lc.cfg.registry.upsert_session("s2", slot="slot1", state=LIVE, capabilities=BROWSER_CAPS)
         await asyncio.gather(*list(lc._browser_raises))
 
     asyncio.run(scenario())
@@ -363,8 +365,8 @@ def test_a_raise_outraced_by_a_plain_successor_stops_its_own_browser(tmp_path, m
     stopped = _stopper(monkeypatch)
 
     async def fake_ensure(sid):
-        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, browser=True)
-        lc.cfg.registry.upsert_session("s2", slot="slot1", state=LIVE, browser=False)
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
+        lc.cfg.registry.upsert_session("s2", slot="slot1", state=LIVE, capabilities=CAPS)
         return {"started": True}
 
     monkeypatch.setattr(lc, "browser_ensure", fake_ensure)
@@ -388,8 +390,8 @@ def test_a_raise_outraced_by_a_releasing_successor_stops_its_own_browser(tmp_pat
     stopped = _stopper(monkeypatch)
 
     async def fake_ensure(sid):
-        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, browser=True)
-        lc.cfg.registry.upsert_session("s2", slot="slot1", state=DRAINING, browser=True)
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
+        lc.cfg.registry.upsert_session("s2", slot="slot1", state=DRAINING, capabilities=BROWSER_CAPS)
         return {"started": True}
 
     monkeypatch.setattr(lc, "browser_ensure", fake_ensure)

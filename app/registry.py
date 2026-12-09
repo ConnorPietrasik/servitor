@@ -20,6 +20,12 @@ recently ran on a slot — until a registry GC deletes it (Lifecycle.gc_tick
 The `learnings` table is the job-apply review queue (:mod:`app.learn`).
 Its rows are never GC'd with their session: a fact outlives the session
 that found it, and the queue IS the record — the doctor meters it.
+
+The `presets` table holds the capability sets (:mod:`app.caps`): the shipped
+sets (``origin='repo'``, seeded from the active config version) plus the
+``origin='human'`` sets saved from the UI. A registry volume that predates
+capability grants is refused at open — a grant is create-time, and nothing
+may invent or translate one.
 """
 from __future__ import annotations
 
@@ -30,6 +36,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+from app.caps import Grant, Preset
 
 # registry states
 ALLOCATED = "allocated"
@@ -85,6 +93,8 @@ class SessionRow:
     display_name: str
     slot: str
     state: str
+    #: the resolved capability grant (app.caps)
+    capabilities: Grant
     stable: bool = False
     interrupted: bool = False
     session_file: Optional[str] = None
@@ -95,11 +105,6 @@ class SessionRow:
     update_waiting: bool = False
     loaded_extensions: tuple[str, ...] = ()
     new_extensions: tuple[str, ...] = ()
-    strict: bool = False
-    #: create-time, like strict: this session gets its own browser (a slot-
-    #: owned chromium on its own display, reachable only by this slot and the
-    #: app). Immutable — a session never gains or loses a browser mid-life.
-    browser: bool = False
     #: the agent's "I need a human" marker (a captcha, a login, an irreversible
     #: submit). None = nothing pending.
     browser_handoff: Optional[str] = None
@@ -107,6 +112,10 @@ class SessionRow:
     #: the one the auto-namer landed. False = still on the minted-id default,
     #: which the auto-namer may name exactly once (naming.py).
     named: bool = False
+
+    @property
+    def browser(self) -> bool:
+        return self.capabilities.browser
 
     def is_running_or_awaiting_release(self) -> bool:
         """'16 slots = 16 live sessions (running OR awaiting release)'."""
@@ -143,12 +152,21 @@ class Registry:
                 update_waiting INTEGER NOT NULL DEFAULT 0,
                 loaded_extensions TEXT NOT NULL DEFAULT '[]',
                 new_extensions TEXT NOT NULL DEFAULT '[]',
-                strict INTEGER NOT NULL DEFAULT 0,
-                browser INTEGER NOT NULL DEFAULT 0,
+                capabilities TEXT NOT NULL,
                 browser_handoff TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_slot ON sessions(slot);
             CREATE INDEX IF NOT EXISTS idx_sessions_state ON sessions(state);
+            CREATE TABLE IF NOT EXISTS presets (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                doc TEXT NOT NULL,
+                tools TEXT,
+                capabilities TEXT NOT NULL,
+                prompt TEXT,
+                origin TEXT NOT NULL,
+                ts REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS learnings (
                 id TEXT PRIMARY KEY,
                 sid TEXT NOT NULL,
@@ -184,19 +202,12 @@ class Registry:
             """
         )
         self.db.commit()
-        # schema evolution: pre-strict volumes lack the column. ALTER TABLE is
-        # sqlite's only cheap path; the DEFAULT 0 backfills existing rows — a
-        # pre-existing session was never strict (the flag is create-time).
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(sessions)")}
-        if "strict" not in cols:
-            self.db.execute(
-                "ALTER TABLE sessions ADD COLUMN strict INTEGER NOT NULL DEFAULT 0"
-            )
-        # the browser flag is create-time too (a pre-existing session never had
-        # a browser); the handoff note is transient and NULL by default.
-        if "browser" not in cols:
-            self.db.execute(
-                "ALTER TABLE sessions ADD COLUMN browser INTEGER NOT NULL DEFAULT 0"
+        if "capabilities" not in cols:
+            raise RegistryError(
+                f"{self.path}: the registry predates capability grants — its "
+                "rows record no grant to honour (a capability set is "
+                "create-time; nothing may invent one). Archive the file"
             )
         if "browser_handoff" not in cols:
             self.db.execute("ALTER TABLE sessions ADD COLUMN browser_handoff TEXT")
@@ -240,8 +251,7 @@ class Registry:
             update_waiting=bool(r["update_waiting"]),
             loaded_extensions=tuple(json.loads(r["loaded_extensions"])),
             new_extensions=tuple(json.loads(r["new_extensions"])),
-            strict=bool(r["strict"]),
-            browser=bool(r["browser"]),
+            capabilities=Grant.from_json(r["capabilities"]),
             browser_handoff=r["browser_handoff"],
             named=bool(r["named"]),
         )
@@ -254,8 +264,7 @@ class Registry:
         slot: str,
         state: str = ALLOCATED,
         config_version: str | None = None,
-        strict: bool = False,
-        browser: bool = False,
+        capabilities: Grant,
     ) -> SessionRow:
         now = time.time()
         existing = self.get(session_id)
@@ -263,8 +272,8 @@ class Registry:
             name = normalize_name(display_name) if display_name else ""
             self.db.execute(
                 "INSERT INTO sessions (id, display_name, slot, state, created_at,"
-                " updated_at, last_activity, config_version, strict, browser, named)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                " updated_at, last_activity, config_version, capabilities, named)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
                     session_id,
                     name or session_id[:8],
@@ -274,8 +283,7 @@ class Registry:
                     now,
                     now,
                     config_version,
-                    int(strict),
-                    int(browser),
+                    json.dumps(capabilities.to_json()),
                     # a create-time name is the human's choice: the auto-namer
                     # never touches it
                     int(bool(name)),
@@ -283,8 +291,7 @@ class Registry:
             )
         else:
             # a released row is never re-allocated: session ids are uuids,
-            # minted once. strict and browser are create-time: the update branch
-            # never touches them (a respawn keeps the session it is).
+            # minted once.
             if existing.state == FREE:
                 raise RegistryError(f"session {session_id} is released; mint a new id")
             self.db.execute(
@@ -458,6 +465,103 @@ class Registry:
         )
         self.db.commit()
         return cur.rowcount
+
+    # -- the capability presets (app/caps) -------------------------------- #
+
+    @staticmethod
+    def _row_to_preset(r: sqlite3.Row) -> Preset:
+        return Preset(
+            id=r["id"],
+            title=r["title"],
+            doc=r["doc"],
+            capabilities=tuple(json.loads(r["capabilities"])),
+            tools=r["tools"],  # NULL (derive) or "*" (inherit) — stored plainly
+            prompt=r["prompt"],
+            origin=r["origin"],
+        )
+
+    def list_presets(self) -> list[Preset]:
+        return [
+            self._row_to_preset(r)
+            for r in self.db.execute("SELECT * FROM presets ORDER BY rowid")
+        ]
+
+    def get_preset(self, preset_id: str) -> Optional[Preset]:
+        r = self.db.execute("SELECT * FROM presets WHERE id=?", (preset_id,)).fetchone()
+        return self._row_to_preset(r) if r else None
+
+    def upsert_preset(self, preset: Preset) -> Preset:
+        """Store a set; the caller validates it against the catalogue."""
+        self.db.execute(
+            "INSERT INTO presets (id, title, doc, tools, capabilities, prompt,"
+            " origin, ts) VALUES (?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(id) DO UPDATE SET title=excluded.title, doc=excluded.doc,"
+            " tools=excluded.tools, capabilities=excluded.capabilities,"
+            " prompt=excluded.prompt, origin=excluded.origin,"
+            " ts=excluded.ts",
+            (
+                preset.id,
+                preset.title,
+                preset.doc,
+                preset.tools,
+                json.dumps(list(preset.capabilities)),
+                preset.prompt,
+                preset.origin,
+                time.time(),
+            ),
+        )
+        self.db.commit()
+        got = self.get_preset(preset.id)
+        assert got is not None
+        return got
+
+    def delete_preset(self, preset_id: str) -> bool:
+        cur = self.db.execute("DELETE FROM presets WHERE id=?", (preset_id,))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def seed_presets(self, presets: list[Preset]) -> dict:
+        """Apply a config version's shipped set: upsert every shipped id, drop
+        repo-origin ids this version no longer ships, leave human sets alone.
+        A shipped id a HUMAN set already owns is skipped, never overwritten:
+        the human's set is their save, and a config release cannot take it
+        back by shipping the same id."""
+        seeded = [Preset(**{**p.__dict__, "origin": "repo"}) for p in presets]
+        upserted: list[str] = []
+        unchanged: list[str] = []
+        skipped: list[str] = []
+        for preset in seeded:
+            existing = self.get_preset(preset.id)
+            if existing is not None and existing.origin == "human":
+                skipped.append(preset.id)
+                continue
+            if existing is not None and existing == preset:
+                unchanged.append(preset.id)  # re-seeding every boot must not churn ts
+                continue
+            self.upsert_preset(preset)
+            upserted.append(preset.id)
+        keep = [p.id for p in seeded]
+        # an empty shipped list retires EVERY repo row (NOT IN () is a syntax
+        # error and NOT IN (NULL) matches nothing — delete plainly instead)
+        if keep:
+            stale = [
+                r["id"]
+                for r in self.db.execute(
+                    "SELECT id FROM presets WHERE origin='repo'"
+                    f" AND id NOT IN ({','.join('?' * len(keep))})", keep
+                ).fetchall()
+            ]
+        else:
+            stale = [
+                r["id"]
+                for r in self.db.execute(
+                    "SELECT id FROM presets WHERE origin='repo'"
+                ).fetchall()
+            ]
+        for preset_id in stale:
+            self.delete_preset(preset_id)
+        return {"seeded": upserted, "unchanged": unchanged,
+                "removed": stale, "skipped": skipped}
 
     # -- the learning queue (app/learn.py) --------------------------------- #
 

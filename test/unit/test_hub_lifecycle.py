@@ -46,6 +46,7 @@ from app.lifecycle import (
 )
 from app.registry import Registry
 from app.rpc.session import SpawnFailure
+from _grants import stage_config, CAPS
 
 SLOT = "slot1"
 
@@ -139,11 +140,12 @@ def _make_lc(tmp_path, monkeypatch, idle_kill_sec=3600.0) -> Lifecycle:
         api_key="k",
         idle_kill_sec=idle_kill_sec,
     )
+    stage_config(cfg.state)  # a row resolves its grant against a version
     return Lifecycle(cfg)
 
 
 def _add_row(lc: Lifecycle, session_id: str, state=ALLOCATED, session_file=None):
-    lc.cfg.registry.upsert_session(session_id, slot=SLOT, state=state)
+    lc.cfg.registry.upsert_session(session_id, slot=SLOT, state=state, capabilities=CAPS)
     if session_file is not None:
         lc.cfg.registry.set_session_file(session_id, session_file)
 

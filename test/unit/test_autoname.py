@@ -16,6 +16,7 @@ import pytest
 from app import naming
 from app.lifecycle import Lifecycle
 from app.registry import CLEANING, DRAINING, Registry
+from _grants import CAPS
 
 SID_A = "aaaaaaaa-1111-2222-3333-444444444444"
 SID_B = "bbbbbbbb-5555-6666-7777-888888888888"
@@ -70,7 +71,7 @@ def test_shutdown_refuses_the_ask(tmp_path, monkeypatch):
     for work its pump would drop on its own guard."""
     lc = _lc(tmp_path)
     reg = lc.cfg.registry
-    reg.upsert_session(SID_A, slot="slot1")
+    reg.upsert_session(SID_A, slot="slot1", capabilities=CAPS)
     _stub_messages(lc, monkeypatch, MESSAGES)
     _stub_run(monkeypatch, _ok_namer)
     lc.shutting_down = True
@@ -91,8 +92,8 @@ async def _ok_namer(launch, prompt, *, ident, cwd):
 def test_busy_namer_queues_instead_of_dropping(tmp_path, monkeypatch):
     lc = _lc(tmp_path)
     reg = lc.cfg.registry
-    reg.upsert_session(SID_A, slot="slot1")
-    reg.upsert_session(SID_B, slot="slot2")
+    reg.upsert_session(SID_A, slot="slot1", capabilities=CAPS)
+    reg.upsert_session(SID_B, slot="slot2", capabilities=CAPS)
     _stub_messages(lc, monkeypatch, MESSAGES)
     prompts: list[str] = []
 
@@ -121,7 +122,7 @@ def test_busy_namer_queues_instead_of_dropping(tmp_path, monkeypatch):
 def test_failed_run_is_retried(tmp_path, monkeypatch):
     lc = _lc(tmp_path)
     reg = lc.cfg.registry
-    reg.upsert_session(SID_A, slot="slot1")
+    reg.upsert_session(SID_A, slot="slot1", capabilities=CAPS)
     _stub_messages(lc, monkeypatch, MESSAGES)
     attempts: list[int] = []
 
@@ -145,7 +146,7 @@ def test_persistent_failure_keeps_retrying(tmp_path, monkeypatch):
     failure is treated as transient and the ask survives until it lands."""
     lc = _lc(tmp_path)
     reg = lc.cfg.registry
-    reg.upsert_session(SID_A, slot="slot1")
+    reg.upsert_session(SID_A, slot="slot1", capabilities=CAPS)
     _stub_messages(lc, monkeypatch, MESSAGES)
     attempts: list[int] = []
 
@@ -167,7 +168,7 @@ def test_persistent_failure_keeps_retrying(tmp_path, monkeypatch):
 def test_no_exchange_yet_is_not_a_failure(tmp_path, monkeypatch):
     lc = _lc(tmp_path)
     reg = lc.cfg.registry
-    reg.upsert_session(SID_A, slot="slot1")
+    reg.upsert_session(SID_A, slot="slot1", capabilities=CAPS)
     _stub_messages(lc, monkeypatch, [])  # nothing to name yet
     calls: list[int] = []
 
@@ -192,7 +193,7 @@ def test_no_exchange_yet_is_not_a_failure(tmp_path, monkeypatch):
 def test_human_naming_mid_run_settles_it(tmp_path, monkeypatch):
     lc = _lc(tmp_path)
     reg = lc.cfg.registry
-    reg.upsert_session(SID_A, slot="slot1")
+    reg.upsert_session(SID_A, slot="slot1", capabilities=CAPS)
     _stub_messages(lc, monkeypatch, MESSAGES)
 
     async def late_human(launch, prompt, *, ident, cwd):
@@ -213,8 +214,8 @@ def test_human_naming_mid_run_settles_it(tmp_path, monkeypatch):
 def test_named_and_released_rows_are_not_queued(tmp_path, monkeypatch):
     lc = _lc(tmp_path)
     reg = lc.cfg.registry
-    reg.upsert_session(SID_A, slot="slot1")
-    reg.upsert_session(SID_B, slot="slot2")
+    reg.upsert_session(SID_A, slot="slot1", capabilities=CAPS)
+    reg.upsert_session(SID_B, slot="slot2", capabilities=CAPS)
     reg.set_display_name(SID_A, "Already mine", user=True)
     reg.set_state(SID_B, DRAINING)
     reg.set_state(SID_B, CLEANING)
@@ -236,8 +237,8 @@ def test_pump_side_fault_keeps_the_queue(tmp_path, monkeypatch):
     lost — and the pump SURVIVES it: the other sessions' asks still run."""
     lc = _lc(tmp_path)
     reg = lc.cfg.registry
-    reg.upsert_session(SID_A, slot="slot1")
-    reg.upsert_session(SID_B, slot="slot2")
+    reg.upsert_session(SID_A, slot="slot1", capabilities=CAPS)
+    reg.upsert_session(SID_B, slot="slot2", capabilities=CAPS)
 
     calls: list[str] = []
 

@@ -36,6 +36,7 @@ from app.delivery.watch import FileWatch
 from app.iso.layout import state_paths
 from app.lifecycle import Lifecycle
 from app.registry import CLEANING, DRAINING, FREE, LIVE, Registry
+from _grants import CAPS
 
 
 def _files(tmp_path, grace: float = 0.0) -> tuple[FileWatch, SessionFiles]:
@@ -242,7 +243,7 @@ def _lc(tmp_path) -> Lifecycle:
 
 
 def _row(lc: Lifecycle, sid: str) -> None:
-    lc.cfg.registry.upsert_session(session_id=sid, display_name=sid, slot="slot1")
+    lc.cfg.registry.upsert_session(session_id=sid, display_name=sid, slot="slot1", capabilities=CAPS)
     lc.cfg.registry.set_state(sid, LIVE)
 
 
@@ -323,7 +324,7 @@ def test_tick_skips_a_session_whose_slot_this_host_cannot_resolve(tmp_path, monk
     keeps its dev/no-slot fallback for interactive reads; the timer skips."""
     lc = _lc(tmp_path)
     lc.cfg.registry.upsert_session(
-        session_id="s1", display_name="s1", slot="slot404"
+        session_id="s1", display_name="s1", slot="slot404", capabilities=CAPS
     )
     lc.cfg.registry.set_state("s1", LIVE)
     sf = lc.cfg.delivery.files(lc.cfg.state, "s1", None)

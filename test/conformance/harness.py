@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app import caps
 from app.iso import configswap, mounts as M
 from app.iso.layout import STATE_AREAS, SessionMountPaths, state_paths
 from app.iso.release import release_session
@@ -45,7 +46,7 @@ class LiveSession:
     config_lower: str
     events: list = field(default_factory=list)
     dialogs: list = field(default_factory=list)
-    strict: bool = False  # the launch-line mode is create-time: respawn carries it
+    preset: str = "normal"
 
 
 @dataclass
@@ -105,43 +106,56 @@ class Harness:
         version = configswap.stage_and_swap(str(self.state.config), str(stage))
         return version
 
-    def launch_args(self, *, session_id: str, session_file: str | None = None, strict: bool = False):
+    def plan_for(self, session_id: str, preset: str) -> "caps.CapabilityPlan":
+        """The session's grant, materialized under the config version it runs."""
+        assert self.state is not None
+        sp = SessionMountPaths.for_session(session_id, str(self.state.scratch))
+        lower = (
+            M.overlay_lower_dir(sp.agent_dir)
+            or configswap.active_dir(str(self.state.config))
+        )
+        assert lower is not None, "no active config version"
+        catalogue = caps.load(lower)
+        found = catalogue.presets.get(preset)
+        assert found is not None, f"no shipped capability preset {preset!r}"
+        # a harness world WITHOUT the baseline extensions would silently
+        # record them missing in every plan — misconfiguration is a harness
+        # error, never a plan note
+        ext_paths = {"web-access": self.pi.ext_path, "write-prose": self.pi.wp_path}
+        assert all(ext_paths.values()), f"the conformance world needs both extensions: {ext_paths}"
+        return caps.materialize(
+            caps.Grant.of(catalogue, preset=found),
+            lower=lower,
+            extension_paths={k: str(v) for k, v in ext_paths.items()},
+        )
+
+    def launch_args(
+        self,
+        *,
+        session_id: str,
+        session_file: str | None = None,
+        preset: str = "normal",
+    ):
         """The exact launch for a session. ``session_file`` set = respawn/
         probe (the recorded path, verbatim); else first spawn
         (``--session-id``). The session dir is IDENTICAL across
         spawn/respawn/probe: ``sessions/<s>/`` — with an explicit session
-        dir, transcripts land flat inside it. ``strict`` pins the
-        read-only launch line (no extension, the replacement prompt from
-        the session's mounted config lower — the mount pins the version
-        the session runs and outlives the process and the app — the active
-        pointer only when unmounted, the app's resolution order)."""
+        dir, transcripts land flat inside it."""
         assert self.state is not None
         sp = SessionMountPaths.for_session(session_id, str(self.state.scratch))
-        strict_system_path = None
-        if strict:
-            lower = (
-                M.overlay_lower_dir(sp.agent_dir)
-                or configswap.active_dir(str(self.state.config))
-            )
-            assert lower is not None, "no active config version"
-            strict_system_path = f"{lower}/STRICT_SYSTEM.md"
         return build_launch(
             node_bin=self.pi.node_bin,
             cli_js=str(self.pi.cli_js),
             session_dir=f"{self.state.sessions}/{session_id}",
             session_id=None if session_file else session_id,
             session_file=session_file,
-            extension_paths=()
-            if strict
-            else (str(self.pi.ext_path), str(self.pi.wp_path)),
+            plan=self.plan_for(session_id, preset),
             home=f"/home/{self.slot_name}",
             user=self.slot_name,
             agent_dir=sp.agent_dir,
             omnissiah_api_key=self.config_key,
-            exa_api_key=None if strict else self.exa_key,
+            exa_api_key=self.exa_key,
             web_cache_root=sp.web_cache,
-            strict=strict,
-            strict_system_path=strict_system_path,
         )
 
     async def start_session(
@@ -153,7 +167,7 @@ class Harness:
         extra_exts: tuple[str, ...] = (),
         expect_startup: bool = True,
         agent_dir_ro: bool = False,
-        strict: bool = False,
+        preset: str = "normal",
     ) -> LiveSession:
         """Allocate the slot, mount, spawn, and (unless told otherwise)
         verify the protocol came up: get_state + model usable.
@@ -175,11 +189,13 @@ class Harness:
         else:
             M.ensure_session_dirs(sp, self.state)
             ops = await asyncio.to_thread(
-                M.mount_session, sp, lower, self.state, slot_identity_obj.uid, slot_identity_obj.gid, self.toolkit_dir, agent_dir_ro
+                M.mount_session, sp, lower, self.state, slot_identity_obj.uid,
+                slot_identity_obj.gid, self.toolkit_dir, agent_dir_ro,
+                self.plan_for(session_id, preset).lib,
             )
             self.mount_ops_by_session[session_id] = ops
         launch = self.launch_args(
-            session_id=session_id, session_file=respawn_file, strict=strict
+            session_id=session_id, session_file=respawn_file, preset=preset
         )
         if key == "":
             # the credential is UNSET — removed from the env entirely
@@ -242,7 +258,7 @@ class Harness:
             config_lower=lower,
             events=events,
             dialogs=dialogs,
-            strict=strict,
+            preset=preset,
         )
         self.sessions[session_id] = live
         return live
@@ -258,7 +274,8 @@ class Harness:
         await live.driver.shutdown()
         await live.driver.close()
         return await self.start_session(
-            session_id, respawn_file=session_file, expect_startup=expect_startup, strict=live.strict
+            session_id, respawn_file=session_file, expect_startup=expect_startup,
+            preset=live.preset,
         )
 
     async def prompt_and_settle(

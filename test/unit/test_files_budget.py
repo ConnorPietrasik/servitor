@@ -66,6 +66,30 @@ def _settle_delivery(timeout: float = 10.0) -> None:
 
 
 # ---------------------------------------------------------------------- #
+# the shared stub: the sessions routes it feeds must run their shipped
+# derivations, not crash on a missing collaborator                        #
+# ---------------------------------------------------------------------- #
+
+def test_the_shared_stub_answers_the_sessions_routes(tmp_path):
+    """The file tests' shared ``lc``/``registry`` stub must satisfy the
+    sessions routes too: the listing runs the SHIPPED read-only verdict over
+    each row's grant (bound, not stubbed away), so a stub that lacks the
+    method or the row's grant would crash the route — not merely under-test
+    it. This pins the stub to the route surface the delivery tests ride."""
+    c, _state, _root = make_client(tmp_path)
+    r = c.get("/api/v1/sessions")
+    assert r.status_code == 200, r.text
+    rows = r.json()["sessions"]
+    assert {row["id"] for row in rows} == {"s1", "s2"}
+    for row in rows:
+        # the verdict ran: a "*" (inherit) grant is never read-only
+        assert row["read_only"] is False
+        assert row["capabilities"]["preset"] == "normal"
+    one = c.get("/api/v1/sessions/s1")
+    assert one.status_code == 200 and one.json()["read_only"] is False
+
+
+# ---------------------------------------------------------------------- #
 # ETag / 304
 # ---------------------------------------------------------------------- #
 
@@ -161,22 +185,31 @@ def test_a_listing_fetch_mints_no_hub_when_nobody_is_watching(tmp_path):
 # ---------------------------------------------------------------------- #
 
 
-def _sniff_counter(monkeypatch):
+def _sniff_counter(monkeypatch, tmp_path):
     """Count the real sniffs — every binding in the delivery layer (the
     store's, as listings/downloads reach it through ``mime_for``; the
     service's, as uploads reach it at stream-in; the API's, as the
     manifest-less fallback) — and hand them a distinctive MIME so a
     fall-through to the real sniff cannot fake a hit. The module-level
     cache is reset per test, so a neighbouring test's version cannot be
-    what satisfies this one."""
+    what satisfies this one.
+
+    Only THIS test's tree is counted: the store's hash pool is process-wide
+    and its workers are permanent daemons, so a version a NEIGHBOURING test
+    queued can still be processed here — that is another test's file, not
+    this one's version, and counting it would fail this test on the
+    neighbour's timing (the module cache reset cannot help: the leak is a
+    queued worker, not a cache hit)."""
     import app.api.app as api_mod
     import app.delivery.service as service_mod
     import app.delivery.store as store_mod
 
     calls = []
+    prefix = str(Path(tmp_path) / "state") + os.sep
 
     def counting(path, head_bytes=8192):
-        calls.append(path)
+        if str(path).startswith(prefix):
+            calls.append(path)
         return "application/x-counted-sniff"
 
     for mod in (store_mod, service_mod, api_mod):
@@ -186,7 +219,7 @@ def _sniff_counter(monkeypatch):
 
 
 def test_an_outbox_download_reuses_the_listings_sniff(tmp_path, monkeypatch):
-    calls = _sniff_counter(monkeypatch)
+    calls = _sniff_counter(monkeypatch, tmp_path)
     c, root = _client(tmp_path)
     (root / "outbox" / "s1" / "report.md").write_bytes(b"# hi")
     c.get("/api/v1/sessions/s1/files")
@@ -208,7 +241,7 @@ def test_an_upload_download_never_re_sniffs_the_bytes(tmp_path, monkeypatch):
     recorded in the manifest; the inbox file is immutable to the session, so
     that is still its MIME. Listing and downloading must read that record,
     not the bytes: no sniff anywhere in the delivery layer afterwards."""
-    calls = _sniff_counter(monkeypatch)
+    calls = _sniff_counter(monkeypatch, tmp_path)
     c, _ = _client(tmp_path)
     _upload(c, "a.txt", b"hello")
     assert len(calls) == 1, "the one sniff happens while the bytes stream in"
@@ -219,7 +252,7 @@ def test_an_upload_download_never_re_sniffs_the_bytes(tmp_path, monkeypatch):
 
 
 def test_a_kept_download_reuses_the_shelf_listings_sniff(tmp_path, monkeypatch):
-    calls = _sniff_counter(monkeypatch)
+    calls = _sniff_counter(monkeypatch, tmp_path)
     c, root = _client(tmp_path)
     (root / "outbox" / "s1" / "art.md").write_bytes(b"keep me")
     r = c.post("/api/v1/sessions/s1/files/keep", json={"path": "outbox/art.md"})
@@ -238,7 +271,7 @@ def test_a_keep_primes_the_shelfs_mime_cache(tmp_path, monkeypatch):
     the link it made, not of the file it read: the shelf lists the link's
     inode (its own size+mtime), and a key from the source's version would
     cost the listing a re-sniff on every keep."""
-    calls = _sniff_counter(monkeypatch)
+    calls = _sniff_counter(monkeypatch, tmp_path)
     c, root = _client(tmp_path)
     (root / "outbox" / "s1" / "art.md").write_bytes(b"keep me")
     r = c.post("/api/v1/sessions/s1/files/keep", json={"path": "outbox/art.md"})

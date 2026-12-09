@@ -9,5 +9,8 @@ only output.
 
 - `inbox/` — files the user sent you (uploads). READ-ONLY: read and analyze
   them. This is the main material you work on.
+- `lib/` — the human-curated library, when your grant carries it: mounted
+  READ-ONLY. Read and analyze what you need; you cannot write, rename, or
+  delete anything here.
 
 [servitor-config v1]

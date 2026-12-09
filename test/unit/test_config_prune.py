@@ -29,6 +29,7 @@ from app.iso.layout import SessionMountPaths, state_paths
 from app.iso.slots import SlotPool
 from app.iso.sweep import SweepResult
 from app.registry import ALLOCATED, DRAINING, FREE, LIVE, Registry
+from _grants import CAPS
 
 # content-addressed version names (the sync's c<sha12> scheme)
 CA = "c" + "a" * 12
@@ -121,18 +122,18 @@ def test_swap_orphan_is_reclaimed(tmp_path):
 
 def test_registry_pin_is_live_rows_only(tmp_path):
     reg = Registry(str(tmp_path / "registry.db"))
-    reg.upsert_session("s-live", slot="slot1", state=LIVE, config_version="v3")
-    reg.upsert_session("s-alloc", slot="slot2", state=ALLOCATED, config_version="v3")
-    reg.upsert_session("s-drain", slot="slot3", state=DRAINING, config_version="v1")
-    reg.upsert_session("s-free", slot="slot4", state=FREE, config_version="v1")
-    reg.upsert_session("s-null", slot="slot5", state=LIVE)  # NULL: never recorded
+    reg.upsert_session("s-live", slot="slot1", state=LIVE, config_version="v3", capabilities=CAPS)
+    reg.upsert_session("s-alloc", slot="slot2", state=ALLOCATED, config_version="v3", capabilities=CAPS)
+    reg.upsert_session("s-drain", slot="slot3", state=DRAINING, config_version="v1", capabilities=CAPS)
+    reg.upsert_session("s-free", slot="slot4", state=FREE, config_version="v1", capabilities=CAPS)
+    reg.upsert_session("s-null", slot="slot5", state=LIVE, capabilities=CAPS)  # NULL: never recorded
 
     assert reg.pinned_config_versions() == {"v3"}
 
 
 def test_set_config_version_persists_as_the_pin(tmp_path):
     reg = Registry(str(tmp_path / "registry.db"))
-    reg.upsert_session("s1", slot="slot1", state=ALLOCATED)
+    reg.upsert_session("s1", slot="slot1", state=ALLOCATED, capabilities=CAPS)
     assert reg.get("s1").config_version is None
 
     reg.set_config_version("s1", CC)

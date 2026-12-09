@@ -1,5 +1,7 @@
 import type {
   BrowserStatus,
+  CapabilitiesResp,
+  CapabilityGrant,
   DialogsResp,
   FilesChanged,
   FilesResp,
@@ -12,15 +14,15 @@ import type {
   ModelCatalog,
   ModelSel,
   OutboxFile,
+  Preset,
+  SessionCapabilities,
   SessionRow,
   SseHandler,
   UsageResp,
 } from "./types";
 
 async function jget<T>(path: string): Promise<T> {
-  const r = await fetch(path);
-  if (!r.ok) throw new Error(`${path} -> ${r.status}`);
-  return (await r.json()) as T;
+  return unwrap<T>(path, await fetch(path));
 }
 
 async function jpost<T>(path: string, body?: unknown): Promise<T> {
@@ -29,6 +31,14 @@ async function jpost<T>(path: string, body?: unknown): Promise<T> {
     headers: { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  return await unwrap<T>(path, r);
+}
+
+async function jdelete<T>(path: string): Promise<T> {
+  return unwrap<T>(path, await fetch(path, { method: "DELETE" }));
+}
+
+async function unwrap<T>(path: string, r: Response): Promise<T> {
   if (!r.ok) {
     let detail = `${r.status}`;
     try {
@@ -45,11 +55,27 @@ async function jpost<T>(path: string, body?: unknown): Promise<T> {
 export const listSessions = () =>
   jget<{ sessions: SessionRow[] }>("/api/v1/sessions");
 export const getSession = (sid: string) => jget<SessionRow>(`/api/v1/sessions/${sid}`);
-export const createSession = (display_name?: string, strict = false, browser = false) =>
-  jpost<{ session_id: string; slot: string }>("/api/v1/sessions", {
+
+/** Start a session with a capability grant: a `preset`, an explicit
+    `capabilities` set, or neither. */
+export const createSession = (
+  display_name?: string,
+  preset?: string,
+  capabilities?: string[],
+  prompt?: string,
+) =>
+  jpost<{
+    session_id: string;
+    slot: string;
+    session_file: string | null;
+    config_version: string;
+    capabilities: CapabilityGrant;
+    browser: boolean;
+  }>("/api/v1/sessions", {
     display_name,
-    strict,
-    browser,
+    preset,
+    capabilities,
+    prompt,
   });
 
 /** The human's name — final: the server marks the row named and its forked
@@ -66,6 +92,30 @@ export function requestAutoName(sid: string): void {
     keepalive: true,
   }).catch(() => {});
 }
+
+// ---- capabilities ----
+
+/** The picker: the atoms of the ACTIVE config version and every saved set. */
+export const getCapabilities = () => jget<CapabilitiesResp>("/api/v1/capabilities");
+
+/** Save a capability set under a name; refuses a shipped id. */
+export const savePreset = (body: {
+  id: string;
+  title: string;
+  doc?: string;
+  capabilities: string[];
+  // always null — a saved set derives its --tools allowlist; "*" is the
+  // shipped sets' inheritance and the server refuses it on a save
+  tools?: null;
+  prompt?: string | null;
+}) => jpost<Preset>("/api/v1/presets", body);
+
+export const deletePreset = (id: string) =>
+  jdelete<{ deleted: string }>(`/api/v1/presets/${encodeURIComponent(id)}`);
+
+/** What this session was launched with. */
+export const getSessionCapabilities = (sid: string) =>
+  jget<SessionCapabilities>(`/api/v1/sessions/${sid}/capabilities`);
 
 // ---- browser (this session's own chromium) ----
 // Status is a fetch on open and one per browser SSE event; the viewer is a

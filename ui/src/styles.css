@@ -1308,3 +1308,63 @@ a {
   flex: 1;
   min-width: 0;
 }
+
+/* ---- capabilities: what a session actually is (the sheet) ---- */
+.cap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+/* one capability, one row: the name + a hint of what it implies */
+.cap-check {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-rows: auto auto;
+  gap: 0 8px;
+  align-items: baseline;
+  text-align: left;
+}
+
+.cap-check input {
+  grid-row: 1 / span 2;
+}
+
+.cap-check .mini-hint {
+  grid-column: 2;
+}
+
+.mini-btn.danger {
+  color: #fff;
+  background: #8b2b1d;
+  border-color: #8b2b1d;
+}
+
+.cap-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cap-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+
+.cap-label {
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* the argv and tool lists are long tokens: wrap them, never clip them */
+.cap-value {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}

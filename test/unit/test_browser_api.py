@@ -1,14 +1,15 @@
-"""Browser endpoints and their wiring (root-free unit tests).
+"""Browser endpoints and their judgement (root-free unit tests).
 
-Pinned here is the API's *judgement*, not the processes: strict + browser is
-refused at the door (400); ``GET …/browser`` answers 200 with the reason for a
-session with no browser (a 503 would say "the app is broken"); the handoff
-flag is a row write plus one app-wide event, refused for a session with no
-browser; frames are a viewer's ask, not the session's state (asking with no
-browser is 409, and the frame route is a RAM lookup whose 404 is the normal
-answer). The HTTP half runs against build_app with a fake app state (no
-lifespan), per the test_fork_gate pattern; the lifecycle half binds the real
-methods to a fake config, so the derivations are the shipped ones.
+Pinned here is the API's *judgement*, not the processes: a refused capability
+set is a 400; ``GET …/browser``
+answers 200 with the reason for a session with no browser (a 503 would say
+"the app is broken"); the handoff flag is a row write plus one app-wide event,
+refused for a session with no browser; frames are a viewer's ask, not the
+session's state (asking with no browser is 409, and the frame route is a RAM
+lookup whose 404 is the normal answer). The HTTP half runs against build_app
+with a fake app state (no lifespan), per the test_fork_gate pattern; the
+lifecycle half binds the real methods to a fake config, so the derivations are
+the shipped ones.
 """
 from __future__ import annotations
 
@@ -19,16 +20,23 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from app.api.app import build_app
+from app.caps import TOOL_INHERIT, CapabilityError, Grant
 from app.lifecycle import EventFeed, Lifecycle
 from app.registry import ALLOCATED, FREE
 
 SID = "11111111-2222-3333-4444-555555555555"
 
+BROWSER_GRANT = Grant(capabilities=("bash", "browser"), tools=TOOL_INHERIT, browser=True,
+                      lib=False, preset="browser")
+PLAIN_GRANT = Grant(capabilities=("read", "bash"), tools=TOOL_INHERIT, browser=False,
+                    lib=False, preset="normal")
+
 
 def _row(browser: bool = False, handoff: str | None = None):
     return SimpleNamespace(
         id=SID, display_name="s", named=False, slot="slot1", state=ALLOCATED, busy=False,
-        stable=False, strict=False, browser=browser, browser_handoff=handoff,
+        stable=False, capabilities=BROWSER_GRANT if browser else PLAIN_GRANT,
+        browser=browser, browser_handoff=handoff,
         interrupted=False, session_file=None, config_version="v1",
         update_waiting=False, new_extensions=[], last_activity=0.0,
         live_process=False, dialogs_pending=0,
@@ -38,8 +46,8 @@ def _row(browser: bool = False, handoff: str | None = None):
 class _Registry:
     """In-memory rows. A real Registry cannot cross TestClient's threads (sqlite
     pins its connection to the thread that opened it — the app never does this,
-    one event loop owns it), and the shipped registry's browser columns are
-    pinned by name in test_browser_pool.py."""
+    one event loop owns it), and the shipped registry's capability grant is
+    pinned by name in test_capabilities.py."""
 
     def __init__(self, *rows):
         self.rows = {r.id: r for r in rows}
@@ -91,17 +99,19 @@ def _client(lc: Lifecycle, edge_key: str = "") -> TestClient:
     return TestClient(build_app(state, cfg))
 
 
-def test_strict_and_browser_are_mutually_exclusive(tmp_path):
+def test_a_refused_capability_set_is_400_at_the_door(tmp_path):
+    """The surface is decided before anything is allocated: a bad set is
+    a 400."""
     lc = _lc(_Registry(_row()))
 
-    async def never(*a, **k):
-        raise AssertionError("the gate is at the door; no spawn may happen")
+    async def refuse(*a, **k):
+        raise CapabilityError("capability 'browser' requires 'bash'")
 
-    lc.start_session = never
+    lc.start_session = refuse
     client = _client(lc)
-    r = client.post("/api/v1/sessions", json={"strict": True, "browser": True})
+    r = client.post("/api/v1/sessions", json={"capabilities": ["browser"]})
     assert r.status_code == 400
-    assert "no browser" in r.json()["detail"]
+    assert "requires" in r.json()["detail"]
 
 
 def test_browser_status_is_200_with_a_reason(tmp_path):
@@ -204,7 +214,8 @@ def test_row_dict_carries_the_browser_fields(tmp_path):
     reg = _Registry(_row(browser=True))
     lc = _lc(reg)
     reg.set_browser_handoff(SID, "login expired")
-    d = _row_dict(reg.get(SID), lc, 0)
+    row = reg.get(SID)
+    d = _row_dict(row, lc, 0, lc.read_only_grant(row))
     assert d["browser"] is True
     assert d["browser_handoff"] == "login expired"
 

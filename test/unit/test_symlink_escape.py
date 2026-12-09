@@ -25,6 +25,7 @@ from pathlib import Path
 
 import pytest
 
+from _grants import stage_config
 from app.delivery.store import (
     DeliveredFile,
     DeliveryError,
@@ -446,6 +447,7 @@ async def test_start_failure_releases_slot_and_row(tmp_path, monkeypatch):
         pi=PiInstall(node_bin="/usr/bin/node", cli_js="/opt/pi/cli.js", ext_path=None),
         api_key="k",
     )
+    stage_config(cfg.state)  # a row resolves its grant against a version
     lc = Lifecycle(cfg)
 
     kill_calls = []

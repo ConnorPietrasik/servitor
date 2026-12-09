@@ -16,7 +16,7 @@ are used over a tmp state volume, and only the registry/lifecycle are stubs.
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -26,6 +26,8 @@ from app.delivery.service import Delivery
 from app.delivery.usage import UsageMeter
 from app.delivery.watch import FileWatch
 from app.iso.layout import state_paths
+from app.lifecycle import Lifecycle
+from _grants import CAPS
 
 SID = "s1"
 SIDS = ("s1", "s2")  # two sessions: cross-session attach is a main use case
@@ -68,7 +70,20 @@ def make_client(
             state.scratch_for(s),
         ):
             Path(d).mkdir(parents=True, exist_ok=True)
-    rows = {s: SimpleNamespace(id=s, display_name=s, slot=slot, state="live") for s in wanted}
+    rows = {
+        s: SimpleNamespace(
+            id=s, display_name=s, named=False, slot=slot, state="live",
+            # a real grant (the repo's "normal" resolution): the listing's
+            # read-only verdict is the SHIPPED derivation over it, bound
+            # below — never a stub the route meets as an AttributeError
+            capabilities=CAPS, config_version=None,
+            browser=CAPS.browser,
+            stable=False, interrupted=False, session_file=None,
+            browser_handoff=None, update_waiting=False, new_extensions=[],
+            last_activity=0.0, created_at=0.0,
+        )
+        for s in wanted
+    }
     hubs = {s: SseHub(s) for s in wanted if mint_hubs}  # real rings
 
     def hub(s):
@@ -84,10 +99,16 @@ def make_client(
         registry=SimpleNamespace(
             get=lambda s: rows.get(s),
             rows=lambda: list(rows.values()),
+            list_sessions=lambda include_released=False: [
+                r for r in rows.values()
+                if include_released or r.state != "free"
+            ],
+            pending_learning_counts=lambda: {},
+            pending_learning_count=lambda _sid: 0,
         ),
         lc=SimpleNamespace(
             live={},
-            cfg=SimpleNamespace(gc_idle_days=14.0),
+            cfg=SimpleNamespace(gc_idle_days=14.0, state=state),
             events=SimpleNamespace(add=lambda *a, **k: None),
             files=FileWatch(),
             usage=UsageMeter(str(root)),
@@ -99,6 +120,10 @@ def make_client(
         state=state,
         boot_report=0,
     )
+    # the sessions routes ask the lifecycle for the read-only verdict; bind
+    # the shipped methods so the route runs the real derivation
+    app_state.lc.read_only_grant = MethodType(Lifecycle.read_only_grant, app_state.lc)
+    app_state.lc._config_lower = MethodType(Lifecycle._config_lower, app_state.lc)
     if monkeypatch is not None:
         monkeypatch.setattr("app.api.app.slot_identity", lambda _name: slot_ident)
     client = TestClient(

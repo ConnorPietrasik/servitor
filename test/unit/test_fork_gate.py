@@ -36,6 +36,7 @@ from app import lifecycle as lifecycle_mod
 from app.iso.layout import state_paths
 from app.lifecycle import Lifecycle
 from app.registry import ALLOCATED, FREE, LIVE, Registry
+from _grants import CAPS
 
 SID = "s1"
 
@@ -45,7 +46,7 @@ SID = "s1"
 
 def _registry(tmp_path, session_file=None) -> Registry:
     reg = Registry(str(tmp_path / "registry.db"))
-    reg.upsert_session(SID, display_name="t", slot="slot1", state=ALLOCATED)
+    reg.upsert_session(SID, display_name="t", slot="slot1", state=ALLOCATED, capabilities=CAPS)
     if session_file is not None:
         reg.set_session_file(SID, str(session_file))
     return reg

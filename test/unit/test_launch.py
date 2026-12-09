@@ -4,58 +4,108 @@ The golden argv is the contract: any change to the launch line is a
 deliberate, reviewed change (plus the sentinel conformance tests as a
 standing regression, since an argv check alone would not catch a future
 pi default change).
+
+These tests hand the builder plans directly; the catalogue's resolution
+is test_capabilities.py's job.
 """
 from __future__ import annotations
 
 import pytest
 
+from app.caps import CapabilityPlan
 from app.rpc.launch import (
     ENV_ALLOWLIST,
     NAMER_ENV_KEYS,
     NAMER_SYSTEM_PROMPT,
     NAMER_TITLE_RULES,
     SESSION_FORBIDDEN_ARGV,
-    STRICT_ENV_DROPS,
     build_launch,
     build_namer_launch,
 )
 
+CLI = "/opt/servitor/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+EXT = "/opt/pi-ext/pi-web-access"
+WP = "/opt/pi-ext/pi-write-prose"
+PROMPT = "/var/lib/servitor/config/v3/STRICT_SYSTEM.md"
+CACHE = "/var/lib/servitor/scratch/s1/web-cache"
 
-def _launch(**kw):
+#: full reach: default tools, both baseline extensions, web env, MCP off
+FULL = CapabilityPlan(
+    tools=None,
+    exclude_tools=("mcp__*",),
+    extensions=(EXT, WP),
+    builtins=(),
+    skills=(),
+    no_mcp=True,
+    prompt_path=None,
+    env_grants=("EXA_API_KEY", "PI_WEB_ACCESS_CACHE_ROOT"),
+    browser=False,
+    lib=True,
+    names=("read", "bash", "edit", "write", "web", "search", "write_prose"),
+)
+
+#: read-only: an allowlist and the replacement prompt
+READ_ONLY = CapabilityPlan(
+    tools=("find", "grep", "ls", "read"),
+    exclude_tools=("mcp__*",),
+    extensions=(),
+    builtins=(),
+    skills=(),
+    no_mcp=True,
+    prompt_path=PROMPT,
+    env_grants=(),
+    browser=False,
+    lib=True,
+    names=("read", "grep", "find", "ls", "lib"),
+)
+
+
+def _launch(plan: CapabilityPlan = FULL, **kw):
     base = dict(
         node_bin="/usr/bin/node",
-        cli_js="/opt/servitor/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+        cli_js=CLI,
         session_dir="/var/lib/servitor/sessions/s1",
-        extension_paths=("/opt/pi-ext/pi-web-access",),
         home="/home/slot1",
         user="slot1",
         agent_dir="/var/lib/servitor/scratch/s1/agent-dir",
         omnissiah_api_key="key-value",
         exa_api_key="exa-value",
-        web_cache_root="/var/lib/servitor/scratch/s1/web-cache",
+        web_cache_root=CACHE,
     )
     base.update(kw)
-    return build_launch(**base)
+    return build_launch(plan=plan, **base)
 
 
 def test_golden_argv_first_spawn():
     l = _launch(session_id="11111111-2222-3333-4444-555555555555")
     assert list(l.argv) == [
         "/usr/bin/node",
-        "/opt/servitor/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+        CLI,
         "--mode", "rpc",
         "--no-approve",
         "--no-context-files",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
         "--session-dir", "/var/lib/servitor/sessions/s1",
         "--session-id", "11111111-2222-3333-4444-555555555555",
-        "-e", "/opt/pi-ext/pi-web-access",
+        "--exclude-tools", "mcp__*",
+        "--no-mcp",
+        "-e", EXT,
+        "-e", WP,
     ]
 
 
 def test_golden_argv_respawn_uses_recorded_session_path():
     l = _launch(session_file="/var/lib/servitor/sessions/s1/1111.jsonl")
-    tail = list(l.argv)[-4:]
-    assert tail == ["--session", "/var/lib/servitor/sessions/s1/1111.jsonl", "-e", "/opt/pi-ext/pi-web-access"]
+    tail = list(l.argv)[list(l.argv).index("--session"):]
+    assert tail == [
+        "--session", "/var/lib/servitor/sessions/s1/1111.jsonl",
+        "--exclude-tools", "mcp__*",
+        "--no-mcp",
+        "-e", EXT,
+        "-e", WP,
+    ]
     assert "--session-id" not in l.argv
 
 
@@ -64,6 +114,14 @@ def test_exactly_one_session_mechanism():
         _launch(session_id="abc", session_file="/x")
     with pytest.raises(ValueError):
         _launch()
+
+
+def test_discovery_is_always_closed():
+    for plan in (FULL, READ_ONLY):
+        argv = _launch(plan=plan, session_id="abc").argv
+        for flag in ("--no-extensions", "--no-skills", "--no-prompt-templates",
+                     "--no-context-files", "--no-approve"):
+            assert flag in argv, flag
 
 
 def test_forbidden_flags_never_appear():
@@ -78,11 +136,12 @@ def test_forbidden_flags_never_appear():
 
 def test_env_is_the_closed_allowlist():
     l = _launch(session_id="abc")
-    # the allowlist minus the two optional surfaces — the gen URL and this
-    # session's own browser CDP URL (each absent when not given):
-    # exact set AND order
-    optional = {"SERVITOR_GEN_BASE_URL", "SERVITOR_BROWSER_CDP_URL"}
-    assert list(l.env_dict.keys()) == [k for k in ENV_ALLOWLIST if k not in optional]
+    # full reach grants the web keys; the rest are granted by other
+    # capabilities — exact set AND order
+    assert list(l.env_dict.keys()) == [
+        "PATH", "HOME", "USER", "LANG", "PI_CODING_AGENT_DIR",
+        "OMNISSIAH_API_KEY", "EXA_API_KEY", "PI_WEB_ACCESS_CACHE_ROOT",
+    ]
     # the key is in the env — and nowhere in the argv
     assert l.env_dict["OMNISSIAH_API_KEY"] == "key-value"
     assert "key-value" not in " ".join(l.argv)
@@ -94,155 +153,113 @@ def test_env_is_the_closed_allowlist():
     assert l.env_dict["HOME"].startswith("/home/slot")
 
 
-def test_gen_url_rides_env_nonstrict_only():
-    url = "http://127.0.0.1:8010/machine/gen"
-    l = _launch(session_id="abc", gen_base_url=url)
-    assert l.env_dict.get("SERVITOR_GEN_BASE_URL") == url
-    # env-only: never on the argv (and the argv is unchanged by it)
-    assert url not in " ".join(l.argv)
-    assert "SERVITOR_GEN_BASE_URL" not in " ".join(l.argv)
-
-
-def test_gen_url_absent_when_not_given():
-    l = _launch(session_id="abc")
+def test_only_granted_env_keys_ride():
+    gen = "http://127.0.0.1:8010/machine/gen"
+    cdp = "http://127.0.0.1:9301"
+    l = _launch(session_id="abc", gen_base_url=gen, browser_cdp_url=cdp)
     assert "SERVITOR_GEN_BASE_URL" not in l.env_dict
-    assert all(k in ENV_ALLOWLIST for k in l.env_dict)
-
-
-def test_browser_cdp_url_rides_env_nonstrict_only():
-    """A browser session gets the URL of ITS OWN slot's endpoint, in the env
-    and nowhere on the argv; a strict session never gets one (it is in
-    STRICT_ENV_DROPS, so the launch builder refuses to carry it)."""
-    url = "http://127.0.0.1:9301"
-    l = _launch(session_id="abc", browser_cdp_url=url)
-    assert l.env_dict.get("SERVITOR_BROWSER_CDP_URL") == url
-    assert url not in " ".join(l.argv)
-    assert "SERVITOR_BROWSER_CDP_URL" not in " ".join(l.argv)
-
-
-def test_browser_cdp_url_absent_when_no_browser():
-    l = _launch(session_id="abc")
     assert "SERVITOR_BROWSER_CDP_URL" not in l.env_dict
+    for value in (gen, cdp):
+        assert value not in " ".join(l.argv)
 
 
-def test_strict_launch_drops_a_browser_url():
-    """Asking a strict launch for a browser URL changes nothing: the strict
-    branch never adds the optional keys, so the drop cannot be bypassed by a
-    caller that passes them anyway."""
-    l = _launch(
-        session_id="abc",
-        strict=True,
-        strict_system_path="/cfg/v1/STRICT_SYSTEM.md",
-        extension_paths=(),
-        browser_cdp_url="http://127.0.0.1:9301",
-        gen_base_url="http://127.0.0.1:8010/machine/gen",
+def test_granted_env_keys_carry_their_values_and_stay_off_argv():
+    gen = "http://127.0.0.1:8010/machine/gen"
+    cdp = "http://127.0.0.1:9301"
+    plan = CapabilityPlan(
+        tools=None, exclude_tools=(), extensions=(), builtins=(), skills=(),
+        no_mcp=False, prompt_path=None,
+        env_grants=("SERVITOR_GEN_BASE_URL", "SERVITOR_BROWSER_CDP_URL"),
+        browser=True, lib=False, names=("gen", "browser"),
     )
-    assert not set(l.env_dict) & set(STRICT_ENV_DROPS)
-    assert "SERVITOR_BROWSER_CDP_URL" not in l.env_dict
-
-
-def test_strict_drops_the_gen_url():
-    # a strict session has no bash — the gen CLI is unreachable, and the
-    # surface stays closed: the URL never rides its env
-    l = _strict_launch(session_id="abc", gen_base_url="http://127.0.0.1:8010/machine/gen")
-    assert "SERVITOR_GEN_BASE_URL" not in l.env_dict
-    assert "SERVITOR_GEN_BASE_URL" not in " ".join(l.argv)
-
-
-def test_no_exa_key_still_valid_launch():
-    l = _launch(session_id="abc", exa_api_key=None)
+    l = _launch(plan=plan, session_id="abc", gen_base_url=gen, browser_cdp_url=cdp)
+    assert l.env_dict["SERVITOR_GEN_BASE_URL"] == gen
+    assert l.env_dict["SERVITOR_BROWSER_CDP_URL"] == cdp
+    # ungranted keys stay absent even though the caller passed a value
     assert "EXA_API_KEY" not in l.env_dict
+    for value in (gen, cdp):
+        assert value not in " ".join(l.argv)
+    # MCP granted: neither the flag nor the exclusion appears
+    assert "--no-mcp" not in l.argv
+    assert "--exclude-tools" not in l.argv
+
+
+def test_granted_key_with_no_value_is_absent_never_empty():
+    l = _launch(session_id="abc", exa_api_key=None, web_cache_root=None)
+    assert "EXA_API_KEY" not in l.env_dict
+    assert "PI_WEB_ACCESS_CACHE_ROOT" not in l.env_dict
     assert all(k in ENV_ALLOWLIST for k in l.env_dict)
 
 
-# --------------------------------------------------------------------------- #
-# strict: the read-only launch line (one constant surface, golden argv)       #
-# --------------------------------------------------------------------------- #
-
-STRICT_PATH = "/var/lib/servitor/config/v3/STRICT_SYSTEM.md"
-
-
-def _strict_launch(**kw):
-    base = dict(
-        node_bin="/usr/bin/node",
-        cli_js="/opt/servitor/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
-        session_dir="/var/lib/servitor/sessions/s1",
-        extension_paths=(),  # a strict launch loads no extension
-        home="/home/slot1",
-        user="slot1",
-        agent_dir="/var/lib/servitor/scratch/s1/agent-dir",
-        omnissiah_api_key="key-value",
-        exa_api_key="exa-value",  # present at the caller; the builder drops it
-        web_cache_root="/var/lib/servitor/scratch/s1/web-cache",
-        strict=True,
-        strict_system_path=STRICT_PATH,
-    )
-    base.update(kw)
-    return build_launch(**base)
-
-
-def test_strict_golden_argv_first_spawn():
-    l = _strict_launch(session_id="11111111-2222-3333-4444-555555555555")
+def test_read_only_golden_argv():
+    l = _launch(READ_ONLY, session_id="11111111-2222-3333-4444-555555555555")
     assert list(l.argv) == [
         "/usr/bin/node",
-        "/opt/servitor/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+        CLI,
         "--mode", "rpc",
         "--no-approve",
         "--no-context-files",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
         "--session-dir", "/var/lib/servitor/sessions/s1",
         "--session-id", "11111111-2222-3333-4444-555555555555",
-        "--tools", "read,grep,find,ls",
+        "--tools", "find,grep,ls,read",
         "--exclude-tools", "mcp__*",
-        "--system-prompt", STRICT_PATH,
+        "--no-mcp",
+        "--system-prompt", PROMPT,
     ]
     assert "-e" not in l.argv
-
-
-def test_strict_golden_argv_respawn_uses_recorded_session_path():
-    l = _strict_launch(session_file="/var/lib/servitor/sessions/s1/1111.jsonl")
-    assert list(l.argv)[-8:] == [
-        "--session", "/var/lib/servitor/sessions/s1/1111.jsonl",
-        "--tools", "read,grep,find,ls",
-        "--exclude-tools", "mcp__*",
-        "--system-prompt", STRICT_PATH,
-    ]
-    assert "--session-id" not in l.argv
-    assert "-e" not in l.argv
-
-
-def test_strict_env_drops_web_keys_only():
-    l = _strict_launch(session_id="abc")
+    assert "--skill" not in l.argv
     assert list(l.env_dict.keys()) == [
-        "PATH", "HOME", "USER", "LANG",
-        "PI_CODING_AGENT_DIR", "OMNISSIAH_API_KEY",
+        "PATH", "HOME", "USER", "LANG", "PI_CODING_AGENT_DIR",
+        "OMNISSIAH_API_KEY",
     ]
-    # the model key still rides env-only; the web-extension keys are gone
-    # (nothing loads them without the extension)
-    assert l.env_dict["OMNISSIAH_API_KEY"] == "key-value"
-    assert "EXA_API_KEY" not in l.env_dict
-    assert "PI_WEB_ACCESS_CACHE_ROOT" not in l.env_dict
     assert "exa-value" not in " ".join(l.argv)
 
 
-def test_strict_requires_the_system_prompt_path():
-    with pytest.raises(ValueError):
-        _strict_launch(session_id="abc", strict_system_path=None)
-    with pytest.raises(ValueError):
-        _strict_launch(session_id="abc", strict_system_path="/var/lib/servitor/config/v3/SYSTEM.md")
+def test_skill_and_builtin_paths_are_explicit():
+    plan = CapabilityPlan(
+        tools=("bash",), exclude_tools=(), extensions=(),
+        builtins=("builtin:codemode", "builtin:mcp"),
+        skills=("/var/lib/servitor/config/v3/skills/browser",),
+        no_mcp=False, prompt_path=None, env_grants=(), browser=True, lib=False,
+        names=("bash", "codemode", "mcp", "browser"),
+    )
+    l = _launch(plan, session_id="abc")
+    tail = list(l.argv)[list(l.argv).index("--session-id") + 2:]
+    assert tail == [
+        "--tools", "bash",
+        "-e", "builtin:codemode",
+        "-e", "builtin:mcp",
+        "--skill", "/var/lib/servitor/config/v3/skills/browser",
+    ]
 
 
-def test_non_strict_refuses_the_system_prompt_path():
+def test_empty_tool_allowlist_is_refused():
     with pytest.raises(ValueError):
-        _launch(session_id="abc", strict_system_path=STRICT_PATH)
-
-
-def test_strict_refuses_extensions():
-    # the fail-closed coupling: a strict line that loaded the search
-    # extension would silently reopen web reach
-    with pytest.raises(ValueError):
-        _strict_launch(
-            session_id="abc", extension_paths=("/opt/pi-ext/pi-web-access",)
+        _launch(
+            CapabilityPlan(
+                tools=(), exclude_tools=(), extensions=(), builtins=(), skills=(),
+                no_mcp=True, prompt_path=None, env_grants=(), browser=False,
+                lib=False, names=("lib",),
+            ),
+            session_id="abc",
         )
+
+
+def test_an_env_key_without_a_value_slot_is_refused():
+    """GRANTABLE_ENV_KEYS closes the set at catalogue load; this assert is
+    the belt — a hand-made plan naming a key the builder cannot carry fails
+    loudly instead of dropping the key silently."""
+    plan = CapabilityPlan(
+        tools=None, exclude_tools=(), extensions=(), builtins=(), skills=(),
+        no_mcp=True, prompt_path=None,
+        env_grants=("PATH",),  # in ENV_ALLOWLIST, but never grantable
+        browser=False, lib=False, names=("read",),
+    )
+    with pytest.raises(AssertionError):
+        _launch(plan=plan, session_id="abc")
 
 
 # --- the namer's line: a fork of the agent, never the session itself -------
@@ -251,7 +268,7 @@ def test_strict_refuses_extensions():
 def _namer():
     return build_namer_launch(
         node_bin="/usr/bin/node",
-        cli_js="/opt/servitor/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+        cli_js=CLI,
         home="/home/slot1",
         user="slot1",
         agent_dir="/var/lib/servitor/config/v3",
@@ -263,7 +280,7 @@ def test_namer_golden_argv():
     l = _namer()
     assert list(l.argv) == [
         "/usr/bin/node",
-        "/opt/servitor/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+        CLI,
         # RPC mode: the namer STAYS OPEN across corrective turns — a reply
         # that breaks the title contract goes back with the complaint
         # instead of being mangled into a name

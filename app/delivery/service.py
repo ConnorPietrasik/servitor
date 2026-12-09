@@ -23,7 +23,8 @@ those operations is a hardlink, never a copy:
   ``keep/<session>/``, outside every session area, so ``release()`` cannot
   reach it and the owner sweep cannot find it (it is excluded there).
 - **save to lib** — a session's upload or artifact gains a link under the
-  shared library (``lib/``, mounted RO in every session's workdir), through
+  shared library (``lib/``, mounted RO in the workdir of the sessions
+  granted the library), through
   the same store hop: the link is the app's inode, never the agent's.
 - **publish to lib** — app-composed bytes (an accepted learning ledger)
   replace their library file atomically, through the same store hop: a session
@@ -317,7 +318,8 @@ class Delivery:
 
         The destination is keep's opposite: not a private shelf outside the
         agent's world, but the one directory the agent's world shares —
-        mounted RO in every session's workdir, read by all sessions, written
+        mounted RO in the workdir of every session granted the library, read
+        by those sessions, written
         by humans only. The store hop is keep's, for keep's reason: the link
         must be the app's (root-owned) inode. The suffix scheme is keep's
         too: a save never silently overwrites a name the library already
@@ -358,7 +360,8 @@ class Delivery:
     def publish_to_lib(self, rel: str, data: bytes) -> dict:
         """Write app-composed bytes into the library through the same store
         hop as a save: the entry is the store's root-owned inode, readable by
-        every session's RO bind. Unlike a save this replaces — temp name,
+        the library-granted sessions' RO bind. Unlike a save this replaces —
+        temp name,
         then rename, atomically.
         """
         root = os.path.realpath(self.state.lib)

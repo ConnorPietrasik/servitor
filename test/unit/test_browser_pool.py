@@ -13,13 +13,13 @@ import asyncio
 import contextlib
 import os
 import socket
-import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import app.iso.browser as browser_mod
+from app.caps import TOOL_INHERIT, Grant
 from app.env import ConfigError, deployment_ints
 from app.iso.browser import (CLONE_EXCLUDE, GOLDEN_USER, BrowserError,
                              BrowserPorts, _browser_stack, _x_listening,
@@ -29,6 +29,11 @@ from app.iso.browser import (CLONE_EXCLUDE, GOLDEN_USER, BrowserError,
 from app.iso.layout import state_paths
 from app.iso.spawn import SlotIdentity
 from app.registry import ALLOCATED, Registry
+
+BROWSER_GRANT = Grant(capabilities=("bash", "browser"), tools=TOOL_INHERIT,
+                      browser=True, lib=False, preset="browser")
+PLAIN_GRANT = Grant(capabilities=("read", "bash"), tools=TOOL_INHERIT,
+                    browser=False, lib=False, preset="normal")
 
 PORTS = BrowserPorts(cdp_base=9300, vnc_base=5900)
 
@@ -834,11 +839,12 @@ async def test_two_callers_start_one_browser(state, monkeypatch):
         "the waiter must find the browser, not stack on it")
 
 
-# ---- registry: a browser is create-time, the handoff note is transient ---- #
+# ---- registry: a browser comes from the grant, the handoff note is transient -- #
 
 def test_registry_browser_flag_is_create_time(tmp_path):
-    reg = Registry(tmp_path / "r.db")
-    reg.upsert_session("aaaa1111", slot="slot1", state=ALLOCATED, browser=True)
+    reg = Registry(str(tmp_path / "r.db"))
+    reg.upsert_session("aaaa1111", slot="slot1", state=ALLOCATED,
+                       capabilities=BROWSER_GRANT)
     row = reg.get("aaaa1111")
     assert row.browser is True and row.browser_handoff is None
 
@@ -848,36 +854,13 @@ def test_registry_browser_flag_is_create_time(tmp_path):
     assert reg.get("aaaa1111").browser_handoff is None
 
     # a respawn (the upsert's update branch) cannot add or remove a browser
-    reg.upsert_session("aaaa1111", slot="slot1", state=ALLOCATED)
+    reg.upsert_session("aaaa1111", slot="slot1", state=ALLOCATED,
+                       capabilities=BROWSER_GRANT)
     assert reg.get("aaaa1111").browser is True
-    # and a session created without one never grows it
-    reg.upsert_session("bbbb2222", slot="slot2", state=ALLOCATED)
+    # and a session granted no browser never grows one
+    reg.upsert_session("bbbb2222", slot="slot2", state=ALLOCATED,
+                       capabilities=PLAIN_GRANT)
     assert reg.get("bbbb2222").browser is False
-
-
-def test_registry_grows_the_browser_columns(tmp_path):
-    """A pre-browser state volume: ALTER TABLE adds both columns and the
-    backfill says no session ever had one (the flag is create-time)."""
-    path = tmp_path / "old.db"
-    db = sqlite3.connect(path)
-    db.execute(
-        "CREATE TABLE sessions (id TEXT PRIMARY KEY, display_name TEXT NOT NULL,"
-        " slot TEXT NOT NULL, state TEXT NOT NULL, stable INTEGER NOT NULL DEFAULT 0,"
-        " interrupted INTEGER NOT NULL DEFAULT 0, session_file TEXT,"
-        " config_version TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,"
-        " last_activity REAL NOT NULL, update_waiting INTEGER NOT NULL DEFAULT 0,"
-        " loaded_extensions TEXT NOT NULL DEFAULT '[]', new_extensions TEXT NOT NULL"
-        " DEFAULT '[]', strict INTEGER NOT NULL DEFAULT 0)"
-    )
-    db.execute(
-        "INSERT INTO sessions VALUES ('old1','x','slot1','live',0,0,NULL,'v1',1,1,1,0,'[]','[]',0)"
-    )
-    db.commit()
-    db.close()
-
-    reg = Registry(path)
-    row = reg.get("old1")
-    assert row.browser is False and row.browser_handoff is None
 
 
 def test_absent_status_answers_200_for_a_session_with_no_browser():

@@ -9,13 +9,14 @@ import logging
 import os
 import stat
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from app.iso import mounts as M
 from app.iso import browser as browser_pool
 from app.env import optional_env
+from app.iso.configswap import ConfigSwapError
 from app.iso.configswap import active_dir as config_active_dir
 from app.iso.configswap import prune as prune_config_versions
 from app.iso.configswap import require_active_dir
@@ -36,6 +37,7 @@ from app.api.transcript import (
 from app.delivery.usage import UsageMeter
 from app.delivery.watch import FileWatch
 from app.learn import Learnings
+from app import caps
 from app import naming
 from app.registry import (
     ALLOCATED,
@@ -46,7 +48,7 @@ from app.registry import (
     Registry,
     SessionRow,
 )
-from app.rpc.launch import STRICT_SYSTEM_NAME, build_launch, build_namer_launch
+from app.rpc.launch import build_launch, build_namer_launch
 from app.rpc.session import PiSession, SpawnFailure
 
 if TYPE_CHECKING:  # annotation-only forward reference (no runtime import)
@@ -429,7 +431,8 @@ class Lifecycle:
             # in the doctor; boot itself continues.
             if row.state in (ALLOCATED, LIVE):
                 sp = SessionMountPaths.for_session(row.id, str(self.cfg.state.scratch))
-                if sp.workdir in mounted and not os.path.ismount(f"{sp.workdir}/lib"):
+                if (sp.workdir in mounted and row.capabilities.lib
+                        and not os.path.ismount(f"{sp.workdir}/lib")):
                     try:
                         M.ensure_lib_bind(sp, self.cfg.state)
                     except M.MountError as e:
@@ -437,7 +440,29 @@ class Lifecycle:
         # any surviving staging dir is an interrupted upload
         if self.cfg.delivery is not None:
             self.cfg.delivery.gc_boot()
+        seeded = await self.seed_presets()
+        if seeded["removed"] or seeded.get("skipped"):
+            log.info("capability presets: %s", seeded)
         return out
+
+    async def seed_presets(self) -> dict:
+        """Seed the ACTIVE config version's shipped sets (``origin='repo'``);
+        human sets are untouched — a shipped id a human set owns is skipped,
+        never overwritten. The catalogue read is file I/O — it rides a
+        worker thread; the registry writes stay on the loop thread (the
+        pinned sqlite connection)."""
+        try:
+            shipped = await asyncio.to_thread(self._shipped_presets)
+        except (ConfigSwapError, caps.CapabilityError, OSError) as e:
+            log.warning("capability presets not seeded (picker may be stale): %s", e)
+            return {"seeded": [], "unchanged": [], "removed": [], "skipped": [],
+                    "error": str(e)}
+        return self.cfg.registry.seed_presets(shipped)
+
+    def _shipped_presets(self) -> list[caps.Preset]:
+        """The active version's shipped sets, resolved off the loop thread's
+        caller's path: require_active_dir + the catalogue read."""
+        return caps.shipped_presets(require_active_dir(str(self.cfg.state.config)))
 
     def _rebuild_pool_slot(self, slot, row) -> None:
         if row is None or row.state == FREE:
@@ -468,45 +493,120 @@ class Lifecycle:
     # extension recording (warn, never block)                               #
     # ------------------------------------------------------------------ #
 
-    def _record_extensions(self, session_id: str, sp: SessionMountPaths) -> None:
-        # strict sessions load no extension (it is off the strict launch
-        # line), so the recorded set must not claim it
-        row = self.cfg.registry.get(session_id)
-        strict = row is not None and row.strict
-        loaded = extension_names(
-            sp,
-            None if strict else self.cfg.pi.ext_path,
-            None if strict else self.cfg.pi.write_prose_path,
+    def _record_extensions(
+        self, session_id: str, sp: SessionMountPaths, plan: caps.CapabilityPlan
+    ) -> None:
+        # every session line carries --no-extensions, so what loads is exactly
+        # the plan's explicit -e set. pi's own built-ins ride it too, but they
+        # are the build, not drift: only path extensions can be "new".
+        loaded = plan.extension_names
+        new = tuple(
+            n for n in loaded
+            if n not in set(self.cfg.baseline_extensions) and not n.startswith("builtin:")
         )
-        new = tuple(n for n in loaded if n not in set(self.cfg.baseline_extensions))
         self.cfg.registry.set_extensions(session_id, loaded, new)
         for n in new:
             self.events.add(session_id, "new_extension", n)
             log.warning("session %s: extension %s loaded that is not in the image baseline", session_id, n)
+        for n in plan.missing:
+            # a deploy gap, not a session event: the log carries it and the
+            # session's /capabilities report names it (missing_extensions)
+            log.warning(
+                "session %s: capability grants extension %s the guest does not have",
+                session_id, n,
+            )
+        for name in planted_extensions(sp):
+            # planted, never loaded (every line carries --no-extensions):
+            # an attempt worth a log line, not a feed event
+            log.warning(
+                "session %s: %s sits in the agent dir but is not granted",
+                session_id, name,
+            )
 
     # ------------------------------------------------------------------ #
     # launch / spawn                                                      #
     # ------------------------------------------------------------------ #
+
+    def _extension_paths(self) -> dict[str, str | None]:
+        """Catalogue extension name -> the env-fed install on this host (None:
+        the guest never got it)."""
+        paths = {
+            "web-access": self.cfg.pi.ext_path,
+            "write-prose": self.cfg.pi.write_prose_path,
+        }
+        assert set(paths) == set(caps.EXTENSION_KEYS), set(paths) ^ set(caps.EXTENSION_KEYS)
+        return paths
+
+    def _plan(
+        self, row: SessionRow, live: "Live | None", sp: SessionMountPaths
+    ) -> caps.CapabilityPlan:
+        """The row's grant, materialized under the config version the session
+        RUNS."""
+        return caps.materialize(
+            row.capabilities,
+            lower=self._config_lower(row, live, sp),
+            extension_paths=self._extension_paths(),
+        )
+
+    def read_only_grant(
+        self, row: SessionRow, *, lower_map: dict[str, str] | None = None
+    ) -> bool:
+        """Whether a session's grant tool surface is read-only: its derived
+        --tools allowlist names only the read-only builtins. A "*" (inherit)
+        grant is never read-only. The verdict resolves against the catalogue
+        of the config version the session RUNS — the SAME order
+        :meth:`_config_lower` uses (the mounted lowerdir, else the live
+        record, else the row's version, else active) — so the chip and the
+        session's own capabilities report never disagree. ``lower_map`` is a
+        batched :func:`app.iso.mounts.overlay_lower_map` read for a caller
+        that checks many rows at once: one table read for the whole pass,
+        never one per row. Best-effort and listing-safe: a config gap
+        reports False rather than failing the row — this is the chip's
+        glyph, not a boundary."""
+        if row.capabilities.tools == caps.TOOL_INHERIT:
+            return False
+        try:
+            live = self.live.get(row.id)
+            sp = (live.sp if live is not None
+                  else SessionMountPaths.for_session(row.id, str(self.cfg.state.scratch)))
+            lower = self._config_lower(row, live, sp, lower_map=lower_map)
+            catalogue = caps.load(lower)
+            atoms = catalogue.closure(row.capabilities.capabilities)
+        except (caps.CapabilityError, ConfigSwapError, OSError):
+            return False
+        tools = {t for a in atoms for t in a.tools}
+        return bool(tools) and tools <= caps.READ_ONLY_TOOLS
+
+    def capabilities_of(self, row: SessionRow) -> dict:
+        """What the session was launched with: its grant resolved under the
+        config version it runs, plus the live argv while the process is up."""
+        live = self.live.get(row.id)
+        sp = (live.sp if live is not None
+              else SessionMountPaths.for_session(row.id, str(self.cfg.state.scratch)))
+        lower = self._config_lower(row, live, sp)
+        plan = caps.materialize(
+            row.capabilities, lower=lower, extension_paths=self._extension_paths()
+        )
+        out = caps.explain(row.capabilities, plan, lower)
+        out["session_id"] = row.id
+        out["argv"] = (
+            list(live.driver.launch.argv)
+            if live is not None and live.driver is not None else None
+        )
+        return out
 
     def _launch(self, session_id: str, session_file: str | None, sp: SessionMountPaths):
         live = self.live.get(session_id)
         row = self.cfg.registry.get(session_id)
         if row is None:
             raise ValueError(f"no registry row for {session_id}")
-        strict = row.strict
         return build_launch(
             node_bin=self.cfg.pi.node_bin,
             cli_js=str(self.cfg.pi.cli_js),
             session_dir=f"{self.cfg.state.sessions}/{session_id}",
             session_id=None if session_file else session_id,
             session_file=session_file,
-            extension_paths=()
-            if strict
-            else tuple(
-                p
-                for p in (self.cfg.pi.ext_path, self.cfg.pi.write_prose_path)
-                if p
-            ),
+            plan=self._plan(row, live, sp),
             home=f"/home/{row.slot}",
             user=row.slot,
             agent_dir=sp.agent_dir,
@@ -515,8 +615,6 @@ class Lifecycle:
             web_cache_root=sp.web_cache,
             gen_base_url=self.cfg.gen_base_url,
             browser_cdp_url=self._browser_cdp_url(row),
-            strict=strict,
-            strict_system_path=self._strict_system_path(row, live, sp) if strict else None,
         )
 
     # ------------------------------------------------------------------ #
@@ -575,8 +673,8 @@ class Lifecycle:
         row = self._row_or_raise(session_id)
         if not row.browser:
             raise browser_pool.BrowserError(
-                f"{session_id} was created without a browser (it is create-time, "
-                "like strict — start a new session to get one)"
+                f"{session_id} was created without a browser — its capability "
+                "grant has none (create-time: start a new session)"
             )
         if row.state not in (ALLOCATED, LIVE):
             raise SessionNotResumable(session_id, row.state)
@@ -836,14 +934,20 @@ class Lifecycle:
         return row
 
     def _config_lower(
-        self, row: SessionRow, live: "Live | None", sp: SessionMountPaths
+        self, row: SessionRow, live: "Live | None", sp: SessionMountPaths,
+        *, lower_map: dict[str, str] | None = None,
     ) -> str:
-        """The config version this session RUNS — shared by the strict prompt
-        and the model catalog, which may never resolve different versions:
-        the mounted lowerdir (the mount is the truth and outlives the
-        process and the app), else the recorded lower, else the row's
-        version, else active."""
-        lower = M.overlay_lower_dir(sp.agent_dir)
+        """The config version this session RUNS — shared by the capability plan
+        (prompt and skill paths) and the model catalog, which may never
+        resolve different versions: the mounted lowerdir (the mount is the
+        truth and outlives the process and the app), else the recorded lower,
+        else the row's version, else active. ``lower_map`` is a batched
+        :func:`app.iso.mounts.overlay_lower_map` read — for a caller that
+        checks many rows at once, one table read instead of one per row."""
+        lower = (
+            lower_map.get(sp.agent_dir) if lower_map is not None
+            else M.overlay_lower_dir(sp.agent_dir)
+        )
         if lower is None and live is not None:
             lower = live.config_lower or None
         if lower is None:
@@ -853,19 +957,6 @@ class Lifecycle:
                 or require_active_dir(str(self.cfg.state.config))
             )
         return lower
-
-    def _strict_system_path(
-        self, row: SessionRow, live: "Live | None", sp: SessionMountPaths
-    ) -> str:
-        """The strict prompt, from the session's own config version; a missing
-        file is a spawn failure (doctor certifies the config carries it)."""
-        path = f"{self._config_lower(row, live, sp)}/{STRICT_SYSTEM_NAME}"
-        if not os.path.isfile(path):
-            raise RuntimeError(
-                f"strict session {row.id}: {path} missing — the config carries no "
-                f"STRICT_SYSTEM.md (sync the agent config, then retry)"
-            )
-        return path
 
     def _make_driver(self, session_id: str, session_file: str | None, live: Live) -> PiSession:
         launch = self._launch(session_id, session_file, live.sp)
@@ -949,27 +1040,92 @@ class Lifecycle:
     # start / prompt / respawn                                            #
     # ------------------------------------------------------------------ #
 
+    async def resolve_grant(
+        self,
+        *,
+        preset: str | None = None,
+        capabilities: list[str] | None = None,
+        prompt: str | None = None,
+        lower: str | None = None,
+    ) -> caps.Grant:
+        """Resolve a preset, an explicit set, or nothing (the narrowest
+        read-only set) into a grant. An explicit ``prompt`` is the human's
+        choice and overrides the resolved set's own (the no-choice default
+        included); it must be a prompt the version carries. ``lower`` pins
+        the version the grant resolves against (the ACTIVE one when absent);
+        a caller that will MOUNT a version passes it here, so validation and
+        mount can never resolve different versions. The catalogue and
+        prompt-vocabulary reads are file I/O — they ride a worker thread;
+        the registry lookup stays on the loop thread (the pinned sqlite
+        connection)."""
+        catalogue, prompts = await asyncio.to_thread(self._vocabulary, lower)
+        if preset is None and capabilities is None:
+            grant = self._default_grant(catalogue)
+            if prompt is not None:
+                grant = replace(grant, prompt=prompt)
+        else:
+            chosen: caps.Preset | None = None
+            if preset is not None:
+                chosen = self.cfg.registry.get_preset(preset)
+                if chosen is None:
+                    raise caps.CapabilityError(
+                        f"no capability preset {preset!r} — the saved sets are listed by "
+                        "GET /capabilities"
+                    )
+            grant = caps.Grant.of(catalogue, preset=chosen, capabilities=capabilities,
+                                  prompt=prompt)
+        # the version's own vocabulary closes the set: a name it does not
+        # carry (the base SYSTEM.md included — prompt_names excludes it) is
+        # a refusal here, not a spawn-time 503
+        if grant.prompt is not None and grant.prompt not in prompts:
+            raise caps.CapabilityError(
+                f"prompt {grant.prompt!r} is not a prompt this config version "
+                f"carries (it offers: {prompts or 'none'})"
+            )
+        return grant
+
+    def _vocabulary(self, lower: str | None = None) -> tuple["caps.Catalogue", list[str]]:
+        """One version's catalogue + prompt names, resolved off the event
+        loop (the active version when ``lower`` is absent; require_active_dir
+        + the catalogue read are file I/O)."""
+        lower = lower or require_active_dir(str(self.cfg.state.config))
+        return caps.load(lower), caps.prompt_names(lower)
+
+    def _default_grant(self, catalogue: "caps.Catalogue") -> caps.Grant:
+        """The no-choice default: this config's narrowest read-only set."""
+        found = caps.narrowest_read_only(catalogue)
+        if found is None:
+            raise caps.ConfigUnavailable(
+                "name a preset or a capability set: this config version ships no "
+                "read-only set to fall back on"
+            )
+        return caps.Grant.of(catalogue, preset=found)
+
     async def start_session(
         self,
         display_name: str | None = None,
-        strict: bool = False,
-        browser: bool = False,
+        *,
+        preset: str | None = None,
+        capabilities: list[str] | None = None,
+        prompt: str | None = None,
     ) -> dict:
         """Allocate slot + mounts + first spawn. Under slot pressure,
         release the oldest non-stable session with no run in flight; if
         none is releasable the start is REFUSED (NoFreeSlot → 503).
         There is no queue: a parked row has no end state (nothing could
         wake it, and with no slot it could not be released either).
-        ``strict`` pins the session to the read-only launch line (see
-        app.rpc.launch) — create-time, immutable: the registry row carries
-        it across respawn/probe. ``browser`` gives the session its own
-        chromium on the slot (also create-time, also immutable, and refused
-        together with strict: a read-only session gets no browser and no CDP
-        URL)."""
+
+        The capability grant (``preset``, an explicit ``capabilities`` set,
+        or nothing) is resolved before anything is allocated — against the
+        ONE version the session mounts, pinned here: a swap landing
+        mid-create cannot leave the session booting a version whose
+        catalogue never validated its grant."""
         if self.shutting_down:
             raise RuntimeError("app is shutting down")
-        if strict and browser:
-            raise ValueError("a strict session gets no browser — it is read-only by design")
+        lower = await asyncio.to_thread(require_active_dir, str(self.cfg.state.config))
+        grant = await self.resolve_grant(
+            preset=preset, capabilities=capabilities, prompt=prompt, lower=lower
+        )
         if display_name is not None:
             # the create-time name settles on the rename path's rules — the
             # same shape and the same length gate. An explicitly empty name
@@ -996,8 +1152,7 @@ class Lifecycle:
             display_name=display_name,
             slot=slot.name,
             state=ALLOCATED,
-            strict=strict,
-            browser=browser,
+            capabilities=grant,
         )
 
         # A failure at ANY step from here rolls back through release_session
@@ -1010,18 +1165,21 @@ class Lifecycle:
         )
         self.live[session_id] = live
         try:
-            lower = require_active_dir(str(self.cfg.state.config))
             version = _config_version_of(lower)
             live.config_version = version
             live.config_lower = lower
             # durable pin: a respawn after a reboot (mounts gone) must
             # resolve the SAME lower the session booted from
             self.cfg.registry.set_config_version(session_id, version)
+            plan = caps.materialize(
+                grant, lower=lower, extension_paths=self._extension_paths()
+            )
             await asyncio.to_thread(M.ensure_session_dirs, sp, self.cfg.state)
             await asyncio.to_thread(
-                M.mount_session, sp, lower, self.cfg.state, slot.uid, slot.gid, self.cfg.toolkit_dir
+                M.mount_session, sp, lower, self.cfg.state, slot.uid, slot.gid,
+                self.cfg.toolkit_dir, False, lib=plan.lib,
             )
-            self._record_extensions(session_id, sp)
+            self._record_extensions(session_id, sp, plan)
             driver = self._make_driver(session_id, None, live)
             await driver.start()
             # retain before the handoff: any later failure must reach the
@@ -1033,8 +1191,11 @@ class Lifecycle:
             self.cfg.registry.set_session_file(session_id, session_file)
             self.cfg.registry.set_state(session_id, LIVE, cause="spawn ok")
             self.cfg.registry.touch(session_id)
-            self.events.add(session_id, "started", f"slot={slot.name} config={version}")
-            if browser:
+            self.events.add(
+                session_id, "started",
+                f"slot={slot.name} config={version} caps={grant.preset or 'custom'}",
+            )
+            if grant.browser:
                 # the browser is a session's tool, not a launch requirement: it
                 # comes up in the BACKGROUND after the process is live — a slow
                 # first profile start must never hold the create request, let
@@ -1044,7 +1205,7 @@ class Lifecycle:
                 self._raise_browser(session_id)
             return {"session_id": session_id, "slot": slot.name,
                     "session_file": session_file, "config_version": version,
-                    "strict": strict, "browser": browser}
+                    "capabilities": grant.to_json(), "browser": grant.browser}
         except Exception:
             await self._abort_start(session_id, live, slot)
             raise
@@ -1227,8 +1388,12 @@ class Lifecycle:
             # slot in the window
             await asyncio.to_thread(kill_pids_of_uid, ident.uid, stray)
 
+        sp = live.sp if live is not None else SessionMountPaths.for_session(
+            session_id, str(self.cfg.state.scratch))
+        # one plan for the whole respawn: the mounts, the extension record,
+        # and the driver all resolve the SAME grant against the SAME lower
+        plan = self._plan(row, live, sp)
         if live is None:
-            sp = SessionMountPaths.for_session(session_id, str(self.cfg.state.scratch))
             # mounts survive the process: re-mount only if needed. One
             # table read for the check (in a thread — the repo convention
             # is that proc/table scans never block the loop).
@@ -1239,7 +1404,8 @@ class Lifecycle:
                     or require_active_dir(str(self.cfg.state.config))
                 await asyncio.to_thread(M.ensure_session_dirs, sp, self.cfg.state)
                 await asyncio.to_thread(
-                    M.mount_session, sp, lower, self.cfg.state, ident.uid, ident.gid, self.cfg.toolkit_dir
+                    M.mount_session, sp, lower, self.cfg.state, ident.uid, ident.gid,
+                    self.cfg.toolkit_dir, False, lib=plan.lib,
                 )
             else:
                 # mounts survive the process: their teardown record is the
@@ -1248,10 +1414,11 @@ class Lifecycle:
                 # (idempotent: ensure_lib_bind is a no-op when it is up).
                 # A bind that fails to add is loud in the log and in the
                 # doctor; the pickup proceeds (the workdir stays mounted)
-                try:
-                    await asyncio.to_thread(M.ensure_lib_bind, sp, self.cfg.state)
-                except M.MountError as e:
-                    log.error("respawn %s: lib bind not added: %s", session_id, e)
+                if plan.lib:
+                    try:
+                        await asyncio.to_thread(M.ensure_lib_bind, sp, self.cfg.state)
+                    except M.MountError as e:
+                        log.error("respawn %s: lib bind not added: %s", session_id, e)
             live = Live(session_id=session_id, sp=sp, driver=None,
                         config_version=row.config_version or "", config_lower=lower)
             self.live[session_id] = live
@@ -1261,7 +1428,7 @@ class Lifecycle:
                 await live.driver.close()
             except Exception:
                 pass
-        self._record_extensions(session_id, live.sp)
+        self._record_extensions(session_id, sp, plan)
         driver = self._make_driver(session_id, row.session_file, live)
         try:
             await driver.start()
@@ -2979,15 +3146,11 @@ class Lifecycle:
 # ---------------------------------------------------------------------- #
 
 
-def extension_names(sp: SessionMountPaths, *ext_paths: str | None) -> tuple[str, ...]:
-    """Loaded extension set as the app sees it before spawn: the explicit
-    -e paths plus the agent dir's extensions dir (one level deep, pi's
-    discovery rule). Shared by the registry recorder and the doctor's
-    standalone probe (no registry row)."""
+def planted_extensions(sp: SessionMountPaths) -> tuple[str, ...]:
+    """Extension files sitting in the session's own agent dir (pi's discovery
+    rule, one level deep). No line loads them (every session carries
+    --no-extensions)."""
     names: list[str] = []
-    for ext_path in ext_paths:
-        if ext_path:
-            names.append(Path(ext_path).name)
     ext_dir = Path(sp.agent_dir) / "extensions"
     if ext_dir.is_dir():
         for entry in sorted(ext_dir.iterdir()):

@@ -3,7 +3,7 @@
     staged     ``<state>/outbox/<sid>/learnings/ledger.jsonl`` — the session's
         own bytes; root reads them only through :func:`owned_open`.
     installed  ``<state>/lib/jobs/apply/learnings/<host>.jsonl`` — durable,
-        human-accepted knowledge, mounted RO into every session at ``./lib``.
+        human-accepted knowledge, mounted RO at ``./lib`` where granted.
 
 The review queue between them is a registry table (see :mod:`app.registry`).
 The line format is shared with the writer

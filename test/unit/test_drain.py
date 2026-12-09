@@ -29,6 +29,7 @@ from app.delivery.usage import UsageMeter
 from app.delivery.watch import FileWatch
 from app.lifecycle import Lifecycle
 from app.registry import LIVE, Registry
+from _grants import CAPS
 
 
 # ---------------------------------------------------------------------- #
@@ -312,7 +313,7 @@ def test_abort_precedes_stdin_close_and_marks_interrupted(tmp_path):
     d = FakeDriver(run_active=True, get_state={"isStreaming": True})
     lc = _lc(tmp_path, grace=1.0)
     _add(lc, "s1", d)
-    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)
     asyncio.run(lc.shutdown(cause="test stop"))
     calls = d.calls
     assert calls.index("abort") < calls.index("close_stdin"), \
@@ -327,7 +328,7 @@ def test_idle_session_is_not_aborted_or_marked(tmp_path):
     d = FakeDriver(run_active=False, get_state={})
     lc = _lc(tmp_path, grace=1.0)
     _add(lc, "s1", d)
-    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)
     asyncio.run(lc.shutdown(cause="test stop"))
     assert "abort" not in d.calls, "an idle child has nothing to abort"
     assert d.exited and d.exit_code == 0
@@ -342,7 +343,7 @@ def test_probe_failure_falls_back_to_the_local_flag(tmp_path):
                    get_state=RuntimeError("rpc timed out"))
     lc = _lc(tmp_path, grace=1.0)
     _add(lc, "s1", d)
-    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)
     asyncio.run(lc.shutdown(cause="test stop"))
     assert "abort" in d.calls, "the local flag must carry the abort decision"
     assert _row(tmp_path, "s1").interrupted is True
@@ -360,7 +361,7 @@ def test_aborted_settle_cannot_unmark_the_drain(tmp_path):
     _add(lc, "s1", d)
     # the wiring _make_driver does for every real driver
     d.on_settled = lambda _s, aborted: lc._on_settled("s1", aborted)
-    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE)
+    lc.cfg.registry.upsert_session("s1", slot="slot1", state=LIVE, capabilities=CAPS)
     asyncio.run(lc.shutdown(cause="test stop"))
     assert "abort" in d.calls
     assert lc.live["s1"].last_settled is not None, \

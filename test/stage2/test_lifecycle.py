@@ -33,6 +33,7 @@ from app.iso.spawn import slot_identity
 from test.conftest import require_root_or_skip
 from test.conformance.install import resolve_pi
 from test.mock_router.server import MockRouter
+from _grants import CAPS
 
 REPO = Path(__file__).resolve().parents[2]
 AGENT_CONFIG = REPO / "agent-config"
@@ -392,7 +393,7 @@ def test_probe_rules(stage2_env):
 
         reg = Registry(state / "registry.db")
         ghost = str(uuid.uuid4())
-        reg.upsert_session(ghost, slot=SLOT, state=ALLOCATED)
+        reg.upsert_session(ghost, slot=SLOT, state=ALLOCATED, capabilities=CAPS)
         reg.close()
         with pytest.raises(RuntimeError, match="no transcript"):
             app.send("probe", {"session_id": ghost, "which": "messages"}, timeout=30)
@@ -494,7 +495,7 @@ def test_respawn_transcriptless_is_idle_not_error(stage2_env):
 
         reg = Registry(state / "registry.db")
         ghost = str(uuid.uuid4())
-        reg.upsert_session(ghost, display_name="ghost", slot=SLOT, state=ALLOCATED)
+        reg.upsert_session(ghost, display_name="ghost", slot=SLOT, state=ALLOCATED, capabilities=CAPS)
         reg.close()
 
         d = app.send("prompt", {"session_id": ghost, "text": "resume?"})
