@@ -354,6 +354,49 @@ def test_snapshot_projection_of_a_user_row_is_verbatim():
     assert project_message(flat, frozenset()) == flat
 
 
+def test_blocks_manifest_keeps_the_content_parts_order():
+    """`blocks` is the order manifest: one entry per content part, in pi's
+    part order; per-kind chars tile the accumulators exactly, and the
+    projection never reorders or re-sizes it."""
+    flat = entry_to_message(_entry({"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "ponder", "thinkingSignature": "S"},
+        {"type": "toolCall", "id": "t1", "name": "read",
+         "arguments": {"path": "/x"}},
+        {"type": "text", "text": "the answer"},
+        {"type": "thinking", "thinking": "ponder more"},
+    ]}))
+    assert flat["blocks"] == [
+        {"kind": "thinking", "chars": 6},
+        {"kind": "tool"},
+        {"kind": "text", "chars": 10},
+        {"kind": "thinking", "chars": 11},
+    ]
+    # the coverage contract: per-kind chars tile the accumulators exactly
+    assert sum(b["chars"] for b in flat["blocks"] if b["kind"] == "text") \
+        == len(flat["text"])
+    assert sum(b["chars"] for b in flat["blocks"] if b["kind"] == "thinking") \
+        == len(flat["thinking"])
+    assert sum(1 for b in flat["blocks"] if b["kind"] == "tool") \
+        == len(flat["tool_calls"])
+    for want in (frozenset(), frozenset(CATS)):
+        assert project_message(flat, want)["blocks"] == flat["blocks"]
+
+
+def test_only_assistant_rows_carry_the_blocks_manifest():
+    """The manifest is an assistant message's render order — the only
+    role whose parts interleave; other roles pay no ordering bytes."""
+    user = entry_to_message(_entry({"role": "user", "content": "go"}))
+    assert "blocks" not in user
+    tool_res = entry_to_message(_entry({
+        "role": "toolResult", "toolCallId": "t1", "toolName": "read",
+        "content": [{"type": "text", "text": "the file"}],
+    }))
+    assert "blocks" not in tool_res
+    # an assistant row with no content parts carries no manifest either
+    empty = entry_to_message(_entry({"role": "assistant", "content": []}))
+    assert "blocks" not in empty
+
+
 # ---- the compaction summary ------------------------------------------ #
 
 

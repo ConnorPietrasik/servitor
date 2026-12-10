@@ -13,7 +13,8 @@ cp .env.example .env   # if no .env; fill in per deploy/README.md
 make venv              # file-backed venv (stamped; rebuilds only on dep/interpreter change)
 make check             # contract + python lint + UI type-check (loud-skips the UI
                        #  step without ui/node_modules) — run after ANY change; fast, no root
-make test              # unit + conformance vs the mock router
+make test              # unit + conformance vs the mock router + UI unit
+                       # tests (loud-skips the UI step without ui/node_modules)
 ```
 
 **Send suite output to a file, not the terminal**: `make test >/tmp/test.log 2>&1`
@@ -22,7 +23,8 @@ a suite fails, grep and page the file for the deep context instead of
 re-running the suite to see what the tail cut off.
 
 UI changes: `make check` type-checks the UI (`tsc --noEmit`, loud-skips without
-`ui/node_modules`); the full build is `cd ui && npm ci && npm run build`
+`ui/node_modules`); `make test-ui` runs the UI unit tests (vitest, same
+loud-skip); the full build is `cd ui && npm ci && npm run build`
 (build is `tsc --noEmit && vite build`).
 `ui/dist/` and `ui/.ui-src-sha` are git-ignored build outputs; `deploy/sync.sh`
 rebuilds the dist host-side when the source hash moves. Do not hand-edit `dist/`.

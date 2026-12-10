@@ -94,22 +94,33 @@ def entry_to_message(entry: dict[str, Any]) -> dict[str, Any] | None:
     thinking_bits: list[str] = []
     signature = ""
     tool_calls: list[dict[str, Any]] = []
+    # `blocks`: the content parts' order manifest (assistant rows only —
+    # the only role whose parts interleave in the render). `chars` is the
+    # part's size, so the UI slices each part out of its kind's accumulator
+    # at the cumulative offset (ui/src/blocks.ts)
+    blocks: list[dict[str, Any]] = []
     for p in parts:
         if not isinstance(p, dict):
             continue
         t = p.get("type")
         if t == "text" and isinstance(p.get("text"), str):
             text_bits.append(p["text"])
+            if role == "assistant":
+                blocks.append({"kind": "text", "chars": len(p["text"])})
         elif t == "thinking" and isinstance(p.get("thinking"), str):
             thinking_bits.append(p["thinking"])
             if p.get("thinkingSignature"):
                 signature = str(p["thinkingSignature"])
+            if role == "assistant":
+                blocks.append({"kind": "thinking", "chars": len(p["thinking"])})
         elif t == "toolCall":
             tool_calls.append({
                 "id": str(p.get("id") or ""),
                 "name": str(p.get("name") or ""),
                 "arguments": p.get("arguments") or {},
             })
+            if role == "assistant":
+                blocks.append({"kind": "tool"})
     out: dict[str, Any] = {
         "id": entry["id"],
         "parent_id": entry.get("parentId"),
@@ -120,6 +131,8 @@ def entry_to_message(entry: dict[str, Any]) -> dict[str, Any] | None:
         "thinking_signature": signature,
         "tool_calls": tool_calls,
     }
+    if role == "assistant" and blocks:
+        out["blocks"] = blocks
     if role == "toolResult":
         res_content = msg.get("content")
         result_text = ""

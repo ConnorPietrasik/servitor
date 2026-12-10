@@ -4,8 +4,9 @@
 #   check          contract + python lint + UI type-check (fast once the
 #                  venv exists; needs venv; the UI check loud-skips without
 #                  ui/node_modules)
-#   test           unit + conformance vs mock router (conformance
-#                  loud-skips without root)
+#   test           unit + conformance vs mock router + UI unit tests
+#                  (conformance loud-skips without root; the UI step
+#                  loud-skips without ui/node_modules)
 #   test-stage2    lifecycle drills over the stdio app (root, server)
 #   sandbox-smoke  root (server): overlays, EROFS, sweep walk,
 #                  config/credential/context-file gates, protocol suite
@@ -32,7 +33,7 @@ VENV_STAMP := .venv/.stamp_$(PYVER)
 # the keys out of the tracked tree and out from under concurrent runs.
 ENV_LOAD := if [ -f .env ]; then set -a; tmp=$$(mktemp); grep -E '^[A-Za-z_][A-Za-z0-9_]*=' ./.env > "$$tmp"; . "$$tmp"; rm -f "$$tmp"; set +a; fi
 
-.PHONY: venv check check-ui test test-stage2 sandbox-smoke guest sync pull update doctor deploy
+.PHONY: venv check check-ui test test-ui test-stage2 sandbox-smoke guest sync pull update doctor deploy
 
 $(VENV_STAMP): pyproject.toml
 	$(PY_BOOT) -m venv .venv
@@ -64,8 +65,22 @@ check-ui:
 
 ## unit + conformance vs mock router (needs pi install into a
 ## scratch prefix — the runner handles it; version-parameterized per .env)
+## plus the UI unit tests — both always run, so a failure in one does not
+## hide the other's result
 test: venv
-	$(ENV_LOAD); $(PY) -m pytest test/unit test/conformance -v
+	$(ENV_LOAD); rc=0; \
+	  $(PY) -m pytest test/unit test/conformance -v || rc=1; \
+	  $(MAKE) --no-print-directory test-ui || rc=1; \
+	  exit $$rc
+
+## UI unit tests (the blocks manifest logic — ui/src/blocks.ts). Same
+## loud-skip rule as check-ui: offline-capable, never silently green.
+test-ui:
+	@if [ -x ui/node_modules/.bin/vitest ]; then \
+	  ( cd ui && ./node_modules/.bin/vitest run ) ; \
+	else \
+	  echo "test-ui: LOUD-SKIP — no usable ui/node_modules/.bin/vitest; run (cd ui && npm ci) for a real UI gate" >&2; \
+	fi
 
 ## lifecycle (spawn/settle/respawn/idle-kill/crash drills) over the
 ## JSON-over-stdio app (root, server).

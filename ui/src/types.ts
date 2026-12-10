@@ -176,6 +176,16 @@ export interface ToolCall {
   arguments_omitted?: boolean;
 }
 
+/** One content part's slot in an assistant message's real order: `chars`
+ * is the part's size (blocks.ts), tool blocks carry no id — the k-th
+ * tool block IS the k-th tool call. `index` is pi's contentIndex on the
+ * blocks the stream builds — the attribution key; the wire never
+ * carries it. */
+export type MsgBlock =
+  | { kind: "text"; chars: number; index?: number }
+  | { kind: "thinking"; chars: number; index?: number }
+  | { kind: "tool"; index?: number };
+
 /** One picture a tool output carried — what the agent looked at when it
  * read an image. `data` is the base64 body, and it rides only for a
  * subscriber that asked for tool bodies: a collapsed panel gets the meter
@@ -199,6 +209,9 @@ export interface Msg {
   thinking_chars?: number;
   thinking_omitted?: boolean;
   tool_calls: ToolCall[];
+  // the assistant message's content parts in pi's order — assistant
+  // rows only (blocks.ts)
+  blocks?: MsgBlock[];
   tool_call_id?: string;
   tool_name?: string;
   is_error?: boolean;

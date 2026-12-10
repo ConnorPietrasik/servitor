@@ -497,6 +497,14 @@ a {
   width: 100%;
 }
 
+/* the content parts in pi's order (blocks.ts manifest) */
+.blocks {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+}
+
 .tool-line {
   border-left: 2px solid var(--line);
   padding-left: 8px;

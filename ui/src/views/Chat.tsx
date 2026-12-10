@@ -8,11 +8,13 @@ import type {
   ModelCatalog,
   ModelEntry,
   ModelSel,
+  MsgBlock,
   SessionRow,
   ToolCall,
   ToolImage,
 } from "../types";
 import { modelKey } from "../types";
+import { feedBlock, openBlock, settleText, settleThinking, thinkingPanels, thinkingTotal } from "../blocks";
 import Message, { CompactionRow } from "../components/Message";
 import Files, { type FileEvent } from "../components/Files";
 import { BrowserPanel } from "../components/Browser";
@@ -204,6 +206,11 @@ function panelKey(m: Msg, ordinal: number, tail: boolean): string {
   const ids = m.tool_calls.map((t) => t.id).join(",");
   return `${ordinal}.${m.role}.${m.text.length}.${fnv1a(`${m.text}|${ids}`)}`;
 }
+
+// the tail's thinking-panel states ride TAIL_PREFIX + a per-block
+// suffix (the render's `${key}:th${b}`) while its text is still
+// growing; the carry effect moves them to the message's content keys
+const TAIL_PREFIX = "__tail__:";
 
 // how close to the latest still counts as "at the latest" (px)
 const NEAR_BOTTOM = 120;
@@ -587,30 +594,55 @@ export default function Chat() {
           const i = next.length - 1;
           const last = { ...next[i] };
           const t = ev.type;
-          if (t === "text_delta") last.text += ev.delta ?? "";
-          else if (t === "thinking_start") {
+          // the blocks manifest: attribution keys on pi's contentIndex
+          // (blocks.ts) — a delta never opens a block
+          const blocks = last.blocks ? [...last.blocks] : [];
+          if (t === "text_delta") {
+            const delta = ev.delta ?? "";
+            last.text += delta;
+            feedBlock(blocks, "text", delta.length, ev.contentIndex);
+          } else if (t === "text_start") openBlock(blocks, "text", ev.contentIndex);
+          else if (t === "text_end") {
+            const body = ev.content;
+            if (typeof body === "string")
+              last.text = settleText(last.text, blocks, ev.contentIndex, body);
+          } else if (t === "thinking_start") {
             // reasoning is starting, with no body in the frame; the size
             // arrives with thinking_end
+            openBlock(blocks, "thinking", ev.contentIndex);
             if (!wantRef.current.includes("thinking"))
               last.thinking_omitted = true;
-          } else if (t === "thinking_delta") last.thinking += ev.delta ?? "";
-          else if (t === "thinking_end") {
+          } else if (t === "thinking_delta") {
+            const delta = ev.delta ?? "";
+            last.thinking += delta;
+            feedBlock(blocks, "thinking", delta.length, ev.contentIndex);
+          } else if (t === "thinking_end") {
             // authoritative content when it streamed; a size when the
-            // projection dropped it. An empty body never wipes what is here.
+            // projection dropped it. An empty body never wipes what is
+            // here
             const body = ev.content ?? "";
+            last.thinking = settleThinking(
+              last.thinking,
+              blocks,
+              ev.contentIndex,
+              body,
+              ev.content_chars,
+            );
             if (body) {
-              last.thinking = body;
               last.thinking_omitted = false;
             } else if (ev.content_omitted || ev.content_chars) {
               last.thinking_omitted = true;
             }
-            if (ev.content_chars) last.thinking_chars = ev.content_chars;
-          } else if (t === "toolcall_start")
+            // the snapshot reports the same total for the joined body,
+            // so a lean row fingerprints and labels identically
+            last.thinking_chars = thinkingTotal(blocks);
+          } else if (t === "toolcall_start") {
+            openBlock(blocks, "tool", ev.contentIndex);
             last.tool_calls = [
               ...last.tool_calls,
               { id: ev.id ?? "", name: ev.toolName ?? "", arguments: {} },
             ];
-          else if (t === "toolcall_delta" && last.tool_calls.length) {
+          } else if (t === "toolcall_delta" && last.tool_calls.length) {
             const tc = [...last.tool_calls];
             const j = tc.length - 1;
             tc[j] = {
@@ -635,6 +667,7 @@ export default function Chat() {
             };
             last.tool_calls = tc;
           }
+          if (blocks.length) last.blocks = blocks;
           if (usage) last.usage = usage;
           next[i] = last;
           return next;
@@ -1141,20 +1174,30 @@ export default function Chat() {
     if (streamWant.some((c) => !want.includes(c))) retune();
   }, [want, attach, retune]);
 
-  // The tail's thinking-panel state lives under "__tail__" while its text
-  // is still growing (a content key would change on every delta). When the
-  // tail changes, carry the human's choice to the message's content key —
-  // else the panel they opened collapses the moment the next message
-  // lands, and an orphaned "__tail__" entry keeps the category on the wire
-  // for panels that no longer exist
+  // The tail's thinking-panel states live under "__tail__"-prefixed keys
+  // (one per thinking block) while its text is still growing (a content
+  // key would change on every delta). When the tail changes, carry the
+  // human's choices to the message's content keys — else the panels they
+  // opened collapse the moment the next message lands, and an orphaned
+  // "__tail__" entry keeps the category on the wire for panels that no
+  // longer exist
   const prevTailRef = useRef<{ id: string; ord: number } | null>(null);
   useEffect(() => {
     const last = msgs[msgs.length - 1];
     const tailId = last && last.role === "assistant" ? last.id : null;
     const prev = prevTailRef.current;
     if (prev && prev.id !== tailId) {
-      const open = openThinking.get("__tail__");
-      if (open !== undefined) {
+      const tailEntries = [...openThinking.entries()].filter(([k]) =>
+        k.startsWith(TAIL_PREFIX),
+      );
+      const withoutTail = (cur: Map<string, boolean>) => {
+        const next = new Map(cur);
+        for (const k of next.keys())
+          if (k.startsWith(TAIL_PREFIX)) next.delete(k);
+        return next;
+      };
+      const dropTail = () => setOpenThinking(withoutTail);
+      if (tailEntries.length) {
         // A new tail at the OLD tail's own ordinal is the same message
         // re-identified (a re-attach hands it the transcript's id): its
         // state already rides "__tail__" — nothing to carry. Otherwise the
@@ -1178,13 +1221,7 @@ export default function Chat() {
           // means it never came back (its end was lost in the fetch
           // window): drop the state, or it would land on the NEXT
           // message's panel
-          if (tailOrd > prev.ord) {
-            setOpenThinking((cur) => {
-              const next = new Map(cur);
-              next.delete("__tail__");
-              return next;
-            });
-          }
+          if (tailOrd > prev.ord) dropTail();
         } else if (tailOrd !== prev.ord) {
           let target = msgs.findIndex((x) => x.id === prev.id);
           if (target < 0)
@@ -1195,21 +1232,26 @@ export default function Chat() {
               }
           if (target >= 0) {
             const key = panelKey(msgs[target], ords[target], false);
+            // a state for a block the settled render no longer offers
+            // (a manifest that fell back) is dropped with the tail's
+            // other keys, or it would keep the category on the wire for
+            // a panel that does not exist
+            const panels = thinkingPanels(msgs[target]);
             setOpenThinking((cur) => {
-              const next = new Map(cur);
-              if (next.get(key) === undefined) next.set(key, open);
-              next.delete("__tail__");
+              const next = withoutTail(cur);
+              for (const [k, open] of tailEntries) {
+                const n = Number(k.slice(TAIL_PREFIX.length + 2));
+                if (!(n >= 0 && n < panels)) continue;
+                const ck = `${key}:${k.slice(TAIL_PREFIX.length)}`;
+                if (next.get(ck) === undefined) next.set(ck, open);
+              }
               return next;
             });
           } else {
             // the old tail is not in the list (a compaction removed it):
             // drop the state, or it keeps the category on the wire for a
             // panel that no longer exists
-            setOpenThinking((cur) => {
-              const next = new Map(cur);
-              next.delete("__tail__");
-              return next;
-            });
+            dropTail();
           }
         }
         // else the new tail is the old tail re-identified (a re-attach
@@ -2018,8 +2060,10 @@ export default function Chat() {
                   <Message
                     key={m.id}
                     m={m}
-                    thinkingOpen={thinkingShown(key)}
-                    onToggleThinking={(o) => setThinkingShown(key, o)}
+                    thinkingOpen={(b) => thinkingShown(`${key}:th${b}`)}
+                    onToggleThinking={(b, o) =>
+                      setThinkingShown(`${key}:th${b}`, o)
+                    }
                     toolOpen={toolShown}
                     onToggleTool={setToolShown}
                     tools={tool}
@@ -2408,16 +2452,34 @@ function mapMessage(entry: { id: string; message: any }): Msg | null {
   let thinking_chars = 0;
   let thinking_omitted = false;
   const tool_calls: ToolCall[] = [];
-  if (typeof content === "string") text = content;
-  else if (Array.isArray(content)) {
+  // the order manifest (blocks.ts); assistant rows only
+  const blocks: MsgBlock[] = [];
+  const isAssistant = role === "assistant";
+  if (typeof content === "string") {
+    text = content;
+    if (isAssistant) blocks.push({ kind: "text", chars: content.length });
+  } else if (Array.isArray(content)) {
     for (const p of content) {
       if (!p) continue;
-      if (p.type === "text") text += p.text ?? "";
-      else if (p.type === "thinking") {
-        thinking += p.thinking ?? "";
+      if (p.type === "text") {
+        // a part whose body is not a string is skipped whole — the same
+        // filter entry_to_message applies, so both projections build the
+        // same manifest for the same row
+        if (typeof p.text !== "string") continue;
+        text += p.text;
+        if (isAssistant) blocks.push({ kind: "text", chars: p.text.length });
+      } else if (p.type === "thinking") {
+        if (typeof p.thinking !== "string") continue;
+        const body = p.thinking;
+        thinking += body;
         thinking_chars += p.thinking_chars ?? 0;
         if (p.thinking_omitted) thinking_omitted = true;
-      } else if (p.type === "toolCall")
+        if (isAssistant)
+          blocks.push({
+            kind: "thinking",
+            chars: body.length || (p.thinking_chars ?? 0),
+          });
+      } else if (p.type === "toolCall") {
         tool_calls.push({
           id: p.id ?? "",
           name: p.name ?? "",
@@ -2425,6 +2487,8 @@ function mapMessage(entry: { id: string; message: any }): Msg | null {
           arguments_chars: p.arguments_chars,
           arguments_omitted: p.arguments_omitted,
         });
+        if (isAssistant) blocks.push({ kind: "tool" });
+      }
     }
   }
   return {
@@ -2438,5 +2502,6 @@ function mapMessage(entry: { id: string; message: any }): Msg | null {
     thinking_chars: thinking_chars || undefined,
     thinking_omitted: thinking_omitted || undefined,
     tool_calls,
+    blocks: isAssistant && blocks.length ? blocks : undefined,
   };
 }

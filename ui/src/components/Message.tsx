@@ -2,13 +2,16 @@ import { useEffect, useState } from "react";
 import type { MouseEvent as RMouseEvent } from "react";
 import type { Msg, ToolCall, ToolImage } from "../types";
 import { charCount, fmtBytes } from "../format";
+import { manifestFor } from "../blocks";
 
 interface Props {
   m: Msg;
   // the parent owns every panel's open state: whether a panel is open
-  // decides what the server sends for it, so the truth cannot live here
-  thinkingOpen: boolean;
-  onToggleThinking: (open: boolean) => void;
+  // decides what the server sends for it, so the truth cannot live here.
+  // Thinking is keyed per block — a message can interleave several
+  // thinking parts, each with its own toggle
+  thinkingOpen: (block: number) => boolean;
+  onToggleThinking: (block: number, open: boolean) => void;
   toolOpen: (key: string) => boolean;
   onToggleTool: (key: string, open: boolean) => void;
   tools: { toolCallId: string; name: string; args: Record<string, unknown>; status: string; result?: string; durationMs?: number; result_chars?: number; result_omitted?: boolean; args_chars?: number; args_omitted?: boolean; images?: ToolImage[] }[];
@@ -61,27 +64,99 @@ export default function Message({
   }
 
   const isUser = m.role === "user";
-  // body withheld by the server: the marker says one existed
-  const thinkingAbsent = !m.thinking && !!m.thinking_omitted;
+
+  // pi's part order, when the manifest covers the bodies; otherwise the
+  // fixed order below (blocks.ts)
+  const manifest = manifestFor(m);
+
+  const renderTool = (tc: ToolCall, key: string) => (
+    <ToolLine
+      key={key}
+      tc={tc}
+      live={tools.find((t) => t.toolCallId === tc.id)}
+      streaming={streaming}
+      // namespaced keys ("t:" / "r:"): the args panel and the
+      // result panel are separate panels on different rows —
+      // sharing the bare tool id would open both at once
+      open={toolOpen(`t:${tc.id || tc.name}`)}
+      onOpen={(o) => onToggleTool(`t:${tc.id || tc.name}`, o)}
+    />
+  );
+  // one thinking panel: its own toggle (keyed by the thinking-block
+  // ordinal), its slice of the accumulator when it streamed, `size` (its
+  // own manifest chars, or the message total on the fallback path)
+  // when the projection withheld it
+  const renderThinking = (key: string, block: number, body: string, size: number) => {
+    const omitted = !!m.thinking_omitted;
+    if (!body && !omitted) return null; // an empty part carries nothing
+    const chars = size;
+    return (
+      <div key={key} className="thinking">
+        <button
+          className="mini-btn"
+          onClick={() => onToggleThinking(block, !thinkingOpen(block))}
+        >
+          {thinkingOpen(block) ? "▾" : "▸"} thinking
+          {!body && chars ? ` · ${chars} chars` : ""}
+        </button>
+        {thinkingOpen(block) &&
+          (body ? (
+            <pre className="thinking-body">{body}</pre>
+          ) : (
+            <div className="muted sm thinking-body">
+              {chars
+                ? `${chars} chars — ${withheldNote(streaming)}`
+                : streaming
+                  ? "arrives when the message completes"
+                  : "loading thinking…"}
+            </div>
+          ))}
+      </div>
+    );
+  };
+  const renderText = (key: string, body: string, caret: boolean) =>
+    body ? (
+      <div
+        key={key}
+        className={`bubble ${m.role}`}
+        onContextMenu={isUser ? openMenu : undefined}
+      >
+        <pre className="text">{body}</pre>
+        {caret && streaming && <span className="caret" />}
+      </div>
+    ) : null;
+  // the manifest walk: per-kind cumulative offsets slice each part out
+  // of its accumulator; tool blocks take the tool call at their ordinal
+  const renderBlocks = () => {
+    let textAt = 0;
+    let thinkAt = 0;
+    let toolAt = 0;
+    let thinkBlock = 0;
+    // the caret rides the LAST text block while the message streams
+    let caretAt = -1;
+    manifest!.forEach((b, i) => {
+      if (b.kind === "text") caretAt = i;
+    });
+    return manifest!.map((b, i) => {
+      if (b.kind === "text") {
+        const body = m.text.slice(textAt, textAt + b.chars);
+        textAt += b.chars;
+        return renderText(`tx-${i}`, body, i === caretAt);
+      }
+      if (b.kind === "thinking") {
+        const body = m.thinking.slice(thinkAt, thinkAt + b.chars);
+        thinkAt += b.chars;
+        const el = renderThinking(`th-${i}`, thinkBlock, body, b.chars);
+        thinkBlock++;
+        return el;
+      }
+      const tc = m.tool_calls[toolAt];
+      toolAt++;
+      return tc ? renderTool(tc, `tl-${i}`) : null;
+    });
+  };
   return (
     <div className={`msg ${m.role}`}>
-      {m.role === "assistant" && m.tool_calls.length > 0 && (
-        <div className="tool-lines">
-          {m.tool_calls.map((tc) => (
-            <ToolLine
-              key={tc.id || tc.name}
-              tc={tc}
-              live={tools.find((t) => t.toolCallId === tc.id)}
-              streaming={streaming}
-              // namespaced keys ("t:" / "r:"): the args panel and the
-              // result panel are separate panels on different rows —
-              // sharing the bare tool id would open both at once
-              open={toolOpen(`t:${tc.id || tc.name}`)}
-              onOpen={(o) => onToggleTool(`t:${tc.id || tc.name}`, o)}
-            />
-          ))}
-        </div>
-      )}
       {m.role === "tool_result" && (
         <ToolResult
           name={m.tool_name ?? "tool"}
@@ -94,36 +169,22 @@ export default function Message({
           onOpen={(o) => onToggleTool(`r:${m.tool_call_id || m.id}`, o)}
         />
       )}
-      {m.role === "assistant" && (m.thinking || thinkingAbsent) && (
-        <div className="thinking">
-          <button className="mini-btn" onClick={() => onToggleThinking(!thinkingOpen)}>
-            {thinkingOpen ? "▾" : "▸"} thinking
-            {thinkingAbsent && m.thinking_chars
-              ? ` · ${m.thinking_chars} chars`
-              : ""}
-          </button>
-          {thinkingOpen &&
-            (m.thinking ? (
-              <pre className="thinking-body">{m.thinking}</pre>
-            ) : (
-              <div className="muted sm thinking-body">
-                {m.thinking_chars
-                  ? `${m.thinking_chars} chars — ${withheldNote(streaming)}`
-                  : streaming
-                    ? "arrives when the message completes"
-                    : "loading thinking…"}
-              </div>
-            ))}
-        </div>
-      )}
-      {(m.role === "user" || (m.role === "assistant" && m.text)) && (
-        <div
-          className={`bubble ${m.role}`}
-          onContextMenu={isUser ? openMenu : undefined}
-        >
-          <pre className="text">{m.text}</pre>
-          {streaming && <span className="caret" />}
-        </div>
+      {manifest ? (
+        <div className="blocks">{renderBlocks()}</div>
+      ) : (
+        <>
+          {m.role === "assistant" && m.tool_calls.length > 0 && (
+            <div className="tool-lines">
+              {m.tool_calls.map((tc, i) =>
+                renderTool(tc, tc.id || `${tc.name}:${i}`),
+              )}
+            </div>
+          )}
+          {m.role === "assistant" &&
+            renderThinking("th", 0, m.thinking, m.thinking_chars ?? 0)}
+          {(m.role === "user" || m.role === "assistant") &&
+            renderText("bubble", m.text, true)}
+        </>
       )}
       {menu && (
         <>
