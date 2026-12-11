@@ -7212,21 +7212,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/components/schemas/Alive"
-                    },
-                    {
-                      "$ref": "#/components/schemas/Disposition"
-                    },
-                    {
-                      "$ref": "#/components/schemas/Ok"
-                    },
-                    {
-                      "$ref": "#/components/schemas/Released"
-                    }
-                  ],
-                  "title": "Response 200 Panel Action Panel Sessions  Sid  Action Post"
+                  "$ref": "#/components/schemas/PanelActionResult"
                 }
               }
             }
@@ -7317,36 +7303,6 @@
   },
   "components": {
     "schemas": {
-      "Alive": {
-        "properties": {
-          "alive": {
-            "type": "boolean",
-            "title": "Alive"
-          },
-          "respawned": {
-            "type": "boolean",
-            "title": "Respawned"
-          },
-          "idle_no_transcript": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Idle No Transcript"
-          }
-        },
-        "additionalProperties": false,
-        "type": "object",
-        "required": [
-          "alive",
-          "respawned"
-        ],
-        "title": "Alive"
-      },
       "AttachBody": {
         "properties": {
           "source": {
@@ -9647,6 +9603,119 @@
           "action"
         ],
         "title": "PanelActionBody"
+      },
+      "PanelActionResult": {
+        "properties": {
+          "alive": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alive"
+          },
+          "respawned": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Respawned"
+          },
+          "idle_no_transcript": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle No Transcript"
+          },
+          "disposition": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disposition"
+          },
+          "ok": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ok"
+          },
+          "released": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Released"
+          },
+          "quarantined": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quarantined"
+          },
+          "errors": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Errors"
+          },
+          "config_pruned": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config Pruned"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "PanelActionResult",
+        "description": "The panel's whitelist answers whichever of four shapes the action is,\nand the sets are disjoint by the keys they require: ``alive`` and\n``respawned`` (and possibly ``idle_no_transcript``) for a start,\n``disposition`` for a steer or prompt, ``ok`` for an abort, and\n``released``, ``quarantined``, ``errors`` and ``config_pruned`` for a\nrelease.\n\nDocumented as one flattened model rather than a union of the four:\na codegen'd client merges a union into a single class whose required\nfields no member ever satisfies, so the union decodes as nothing on\nevery client. Every field optional keeps the document decodable\nagainst all four shapes; the disjointness is the route's to guarantee\nand the tests that exercise it to check."
       },
       "Preset": {
         "properties": {

@@ -37,7 +37,7 @@ would make this document promise a closed set nobody here controls.
 """
 from __future__ import annotations
 
-from typing import Any, Literal, Union
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -953,6 +953,33 @@ class Dialogs(Payload):
     dialogs: list[ExtensionDialog]
 
 
-#: the panel's whitelist answers whichever of these the action is — the
-#: sets are disjoint by the keys they require
-PanelActionResult = Union[Alive, Disposition, Ok, Released]
+class PanelActionResult(Payload):
+    """The panel's whitelist answers whichever of four shapes the action is,
+    and the sets are disjoint by the keys they require: ``alive`` and
+    ``respawned`` (and possibly ``idle_no_transcript``) for a start,
+    ``disposition`` for a steer or prompt, ``ok`` for an abort, and
+    ``released``, ``quarantined``, ``errors`` and ``config_pruned`` for a
+    release.
+
+    Documented as one flattened model rather than a union of the four:
+    a codegen'd client merges a union into a single class whose required
+    fields no member ever satisfies, so the union decodes as nothing on
+    every client. Every field optional keeps the document decodable
+    against all four shapes; the disjointness is the route's to guarantee
+    and the tests that exercise it to check.
+    """
+
+    alive: bool | None = None
+    respawned: bool | None = None
+    #: no transcript yet, so there is nothing to respawn from (the
+    #: first-touch rule) — a prompt is what starts one
+    idle_no_transcript: bool | None = None
+    disposition: str | None = None
+    ok: bool | None = None
+    released: bool | None = None
+    #: the slot is held, not free: a cleanup step failed and a retry cannot
+    #: win it — a human's problem
+    quarantined: bool | None = None
+    errors: list[str] | None = None
+    #: config versions this release reclaimed
+    config_pruned: list[str] | None = None

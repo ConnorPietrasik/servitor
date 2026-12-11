@@ -506,9 +506,10 @@ def responds(
     reach a real producer — a drift there is a red suite, not a dead
     endpoint.
 
-    ``model`` is one response model, or a union of them — the panel's
-    whitelist route answers whichever of four the action is, and all four are
-    documented.
+    ``model`` is one response model — not a union: a codegen'd client merges
+    a union into one class whose required fields no member satisfies, so the
+    panel's whitelist route, which answers whichever of four shapes the
+    action is, documents one flattened model instead.
 
     ``status`` names the code the route answers, because the document has to
     name it too: six routes answer 201, and a fixed 200 would document a body
