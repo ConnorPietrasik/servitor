@@ -592,7 +592,10 @@ def test_rename_an_artifact_updates_the_listing(tmp_path):
     _artifact(root, "report.md")
     r = client.patch("/api/v1/sessions/s1/files/outbox/report.md", json={"to": "outbox/report-v2.md"})
     assert r.status_code == 200, r.text
-    assert r.json()["to"] == "report-v2.md"
+    # both sides are area-relative, and the source's key is "from": the wire
+    # spelling the response model reaches through an alias
+    assert r.json()["from"] == "report.md"
+    assert isinstance(r.json()["size"], int)
     assert [f["path"] for f in client.get("/api/v1/sessions/s1/files").json()["outbox"]] == [
         "report-v2.md"
     ]

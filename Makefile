@@ -33,7 +33,7 @@ VENV_STAMP := .venv/.stamp_$(PYVER)
 # the keys out of the tracked tree and out from under concurrent runs.
 ENV_LOAD := if [ -f .env ]; then set -a; tmp=$$(mktemp); grep -E '^[A-Za-z_][A-Za-z0-9_]*=' ./.env > "$$tmp"; . "$$tmp"; rm -f "$$tmp"; set +a; fi
 
-.PHONY: venv check check-ui test test-ui test-stage2 sandbox-smoke guest sync pull update doctor deploy
+.PHONY: venv check check-ui test test-ui test-stage2 sandbox-smoke openapi guest sync pull update doctor deploy
 
 $(VENV_STAMP): pyproject.toml
 	$(PY_BOOT) -m venv .venv
@@ -43,12 +43,20 @@ $(VENV_STAMP): pyproject.toml
 
 venv: $(VENV_STAMP)
 
-## contract + python lint + UI type-check (env names, no hardcoded
-## address/port/path, route parse, agent-config sanity, pyflakes over
-## app/ test/ deploy/, tsc --noEmit over ui/)
+## contract + python lint + HTTP-contract freshness + UI type-check (env
+## names, no hardcoded address/port/path, route parse, agent-config sanity,
+## pyflakes over app/ test/ deploy/, openapi.json == what the routes build,
+## tsc --noEmit over ui/)
 check: venv check-ui
 	$(PY) test/check_contract.py
 	$(PY) test/lint_python.py
+	$(PY) test/export_openapi.py --check
+
+## the HTTP contract for client codegen: the app built over an empty stand-in,
+## so the schema comes from the route annotations with no guest and no .env.
+## Committed — the diff of this file is the review surface for an API change.
+openapi: venv
+	$(PY) test/export_openapi.py
 
 ## UI type-check. Loud-skip without a usable ui/node_modules (the tsc
 ## binary, not just the dir — a half-installed tree must not fail cryptic):

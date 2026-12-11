@@ -280,7 +280,7 @@ def _client(fork_out):
     app_state = SimpleNamespace(
         registry=_Registry(),
         lc=SimpleNamespace(live={}, fork=AsyncMock(return_value=fork_out)),
-        boot_report=0,
+        boot_report=[],
     )
     app = build_app(app_state, SimpleNamespace(browser_origin=None, edge_key="unit-test-edge-key"))
     return TestClient(app, headers={EDGE_KEY_HEADER: "unit-test-edge-key"})

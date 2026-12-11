@@ -755,7 +755,7 @@ def _state(hub: SseHub, snapshots: list) -> SimpleNamespace:
             shutting_down=False, hub=lambda sid: hub,
             fetch_messages=fetch_messages,
         ),
-        boot_report=0,
+        boot_report=[],
     )
 
 

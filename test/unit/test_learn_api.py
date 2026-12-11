@@ -14,6 +14,7 @@ from types import MethodType, SimpleNamespace
 import httpx
 from fastapi.testclient import TestClient
 
+from app.api import models
 from app.api.app import EDGE_KEY_HEADER, build_app
 from app.api.sse import SseHub
 from app.delivery.service import Delivery
@@ -88,7 +89,7 @@ def make_state(tmp_path, *, widen=True):
     # the row's read-only glyph is the shipped derivation, bound to this stub
     lc.read_only_grant = MethodType(Lifecycle.read_only_grant, lc)
     app_state = SimpleNamespace(
-        registry=reg, lc=lc, delivery=delivery, state=state, boot_report=0
+        registry=reg, lc=lc, delivery=delivery, state=state, boot_report=[]
     )
     return app_state, state
 
@@ -134,6 +135,9 @@ def test_the_body_holds_the_queue_and_the_installed_store(tmp_path):
     got = client.get("/api/v1/learnings")
     assert got.status_code == 200
     body = got.json()
+    # the body is the contract's shape, checked against the real queue: the
+    # models never run on a response, so this is where their exactness lives
+    models.Learnings.model_validate(body)
     assert body["counts"] == {"pending": 1, "accepted": 0, "rejected": 0}
     row = body["learnings"][0]
     assert row["id"] == entries[0]["id"] and row["sid"] == SID
@@ -164,6 +168,7 @@ def test_accept_installs_and_the_badges_move(tmp_path):
     got = client.post("/api/v1/learnings/accept", json={"ids": ids})
     assert got.status_code == 200
     body = got.json()
+    models.LearningWrite.model_validate(body)
     assert sorted(body["accepted"]) == sorted(ids)
     assert body["counts"]["accepted"] == 2 and body["counts"]["pending"] == 0
     # one write per host, into the library (not the skill tree), however many
@@ -207,13 +212,17 @@ def test_reject_and_restore_are_answers_too(tmp_path):
     entries = stage(state, fact())
     app_state.lc.learnings.record(SID, entries)
     i = entries[0]["id"]
-    assert client.post("/api/v1/learnings/reject", json={"ids": [i]}).json() == {
+    rejected = client.post("/api/v1/learnings/reject", json={"ids": [i]})
+    assert rejected.json() == {
         "rejected": [i],
         "counts": {"pending": 0, "accepted": 0, "rejected": 1},
     }
+    models.LearningWrite.model_validate(rejected.json())
     # refusing installs nothing
     assert not Path(state.lib, "jobs").exists()
-    assert client.post("/api/v1/learnings/restore", json={"ids": [i]}).json()["pending"] == [i]
+    restored = client.post("/api/v1/learnings/restore", json={"ids": [i]})
+    assert restored.json()["pending"] == [i]
+    models.LearningWrite.model_validate(restored.json())
     assert client.get("/api/v1/learnings").json()["counts"]["pending"] == 1
     # a decision on an unknown id is a 404, not a silent no-op
     assert client.post("/api/v1/learnings/reject", json={"ids": ["0" * 12]}).status_code == 404
@@ -229,6 +238,7 @@ def test_a_retarget_moves_where_the_fact_lands(tmp_path):
     got = client.post(
         "/api/v1/learnings/accept", json={"ids": [i], "host": "icims.com"}
     ).json()
+    models.LearningWrite.model_validate(got)
     assert got["files"] == [
         {
             "path": "jobs/apply/learnings/icims.com.jsonl",
@@ -268,6 +278,7 @@ def test_prune_takes_a_fact_back_out_of_the_library(tmp_path):
     victim = installed[0]["id"]
     got = client.delete(f"/api/v1/learnings/installed/{host}/{victim}")
     assert got.status_code == 200 and got.json()["pruned"] == 1
+    models.LearningFile.model_validate(got.json())
     body = client.get("/api/v1/learnings").json()
     # that host held one fact, and an empty ledger is not a file: the host
     # leaves the listing. The other host's file is untouched.

@@ -377,7 +377,7 @@ def test_http_lifespan_starts_the_idle_kill_loop(tmp_path, monkeypatch):
     the handle cleared."""
     lc = _make_lc(tmp_path, monkeypatch, ("slot1",))
     app = build_app(
-        SimpleNamespace(registry=lc.cfg.registry, lc=lc, boot_report=0),
+        SimpleNamespace(registry=lc.cfg.registry, lc=lc, boot_report=[]),
         SimpleNamespace(browser_origin=None, heartbeat_secs=15,
                         edge_key="unit-test-edge-key"),
     )

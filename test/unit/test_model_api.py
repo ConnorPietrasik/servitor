@@ -112,7 +112,7 @@ def _make(tmp_path, models=[("provA", "one"), ("provB", "two")], pin=("provA", "
         str(_config_src(tmp_path / "src1", models, pin)))
     app_state = SimpleNamespace(
         registry=reg, lc=lc, state=state_paths(str(tmp_path / "state")),
-        boot_report=0,
+        boot_report=[],
     )
     client = TestClient(build_app(
         app_state,

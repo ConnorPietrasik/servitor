@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from app.api import models
 from app.api.app import build_app
 from app.caps import TOOL_INHERIT, CapabilityError, Grant
 from app.lifecycle import EventFeed, Lifecycle
@@ -92,7 +93,7 @@ def _lc(reg: _Registry) -> Lifecycle:
 def _client(lc: Lifecycle, edge_key: str = "") -> TestClient:
     """Keyless by default (dev gate off); pass a key to run the gate."""
     state = SimpleNamespace(
-        registry=lc.cfg.registry, lc=lc, boot_report=0,
+        registry=lc.cfg.registry, lc=lc, boot_report=[],
         usage=SimpleNamespace(report=lambda: {}),
     )
     cfg = SimpleNamespace(browser_origin=None, edge_key=edge_key)
@@ -155,6 +156,7 @@ def test_handoff_needs_a_browser_and_is_a_row_flag_plus_an_event(tmp_path):
     lc.browser_stop = fake_stop  # type: ignore[method-assign]
     r = client.post(f"/api/v1/sessions/{SID}/browser/handoff", json={"note": "  captcha at 2FA  "})
     assert r.status_code == 200 and r.json()["handoff"] == "captcha at 2FA"
+    models.BrowserHandoff.model_validate(r.json())
     assert reg.get(SID).browser_handoff == "captcha at 2FA"
     assert seen == [("browser_handoff", "captcha at 2FA")]
 
@@ -180,9 +182,9 @@ def test_watch_off_and_the_frame_route_serves_ram(tmp_path):
 
     lc = _lc(_Registry(_row(browser=True)))
     client = _client(lc)
-    assert client.post(f"/api/v1/sessions/{SID}/browser/watch", json={"on": False}).json() == {
-        "watching": False
-    }
+    watch_off = client.post(f"/api/v1/sessions/{SID}/browser/watch", json={"on": False})
+    assert watch_off.json() == {"watching": False}
+    models.BrowserWatch.model_validate(watch_off.json())
     assert client.get(f"/api/v1/sessions/{SID}/browser/frame/1").status_code == 404
 
     lc._casts[SID] = _StubCastFrames()
@@ -460,6 +462,10 @@ def test_the_planned_and_unplannable_statuses_are_one_shape(tmp_path, monkeypatc
     assert set(planned) == set(absent), (
         f"only the planned payload has {set(planned) - set(absent)}; "
         f"only absent has {set(absent) - set(planned)}")
+    # and the model both halves feed: the pool's status() plus what the
+    # lifecycle adds, checked against the contract's shape
+    models.BrowserStatus.model_validate(planned)
+    models.BrowserStatus.model_validate(absent)
     assert planned["golden"]["entries"] == 0 and absent["golden"]["entries"] == 0
 
 

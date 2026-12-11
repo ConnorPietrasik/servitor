@@ -32,11 +32,17 @@ from _grants import CAPS
 SID = "s1"
 SIDS = ("s1", "s2")  # two sessions: cross-session attach is a main use case
 
+#: The rows' slot NAME — the registry column is a name, and it is what the
+#: sessions listing answers. The ``slot`` PARAMETER of :func:`make_client` is
+#: something else: the uid/identity a test wants the read gate to see, which
+#: the routes reach only through the (usually monkeypatched) ``slot_identity``.
+SLOT_NAME = "slot9"
+
 
 def slot_identity(uid, home="/nonexistent-home"):
     """A SlotIdentity-shaped stub for the gate (real uids are discovered from
     passwd, so tests inject the identity they want to exercise)."""
-    return SimpleNamespace(name="slot9", uid=uid, gid=uid, home=home)
+    return SimpleNamespace(name=SLOT_NAME, uid=uid, gid=uid, home=home)
 
 
 def make_client(
@@ -52,7 +58,9 @@ def make_client(
 ):
     """(client, app_state, state_root). ``slot`` is the row's slot uid — set
     it to exercise the read gate through the routes; None means unmounted
-    (the gate is open, which is what the dev/no-slot case is). Pass
+    (the gate is open, which is what the dev/no-slot case is). It is the
+    identity the gate resolves, never the row's slot NAME (that is
+    :data:`SLOT_NAME`). Pass
     ``slot_ident`` + the ``monkeypatch`` fixture to pin the identity the API
     resolves from passwd (a test tree cannot chown files as an unprivileged
     user, so the identity comes to the test instead). ``mint_hubs=False``
@@ -72,7 +80,7 @@ def make_client(
             Path(d).mkdir(parents=True, exist_ok=True)
     rows = {
         s: SimpleNamespace(
-            id=s, display_name=s, named=False, slot=slot, state="live",
+            id=s, display_name=s, named=False, slot=SLOT_NAME, state="live",
             # a real grant (the repo's "normal" resolution): the listing's
             # read-only verdict is the SHIPPED derivation over it, bound
             # below — never a stub the route meets as an AttributeError
@@ -118,7 +126,11 @@ def make_client(
         ),
         delivery=Delivery(root),
         state=state,
-        boot_report=0,
+        # the production shape (``Lifecycle.boot_reconcile`` answers a list of
+        # rows, and /healthz documents one): a stub that answers an int would
+        # have the route's body disagree with its own contract, and an empty
+        # list would leave the row model unexercised
+        boot_report=[{"slot": "slot9", "uid": 4242, "killed": [], "session": SID}],
     )
     # the sessions routes ask the lifecycle for the read-only verdict; bind
     # the shipped methods so the route runs the real derivation

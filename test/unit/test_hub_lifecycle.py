@@ -303,7 +303,7 @@ def test_quarantined_release_never_recreates_hub(tmp_path, monkeypatch):
     # end-to-end: the events route 404s (a DRAINING row passes _get_row)
     # without minting a hub either
     app = build_app(
-        SimpleNamespace(registry=lc.cfg.registry, lc=lc, boot_report=0),
+        SimpleNamespace(registry=lc.cfg.registry, lc=lc, boot_report=[]),
         SimpleNamespace(browser_origin=None, heartbeat_secs=15, edge_key="unit-test-edge-key"),
     )
     c = TestClient(app, headers={EDGE_KEY_HEADER: "unit-test-edge-key"})
@@ -496,7 +496,7 @@ def test_events_endpoint_404_when_hub_gone():
 
     lc = SimpleNamespace(shutting_down=False, hub=lambda sid: None)
     app = build_app(
-        SimpleNamespace(registry=_Registry(), lc=lc, boot_report=0),
+        SimpleNamespace(registry=_Registry(), lc=lc, boot_report=[]),
         SimpleNamespace(browser_origin=None, heartbeat_secs=15, edge_key="unit-test-edge-key"),
     )
     c = TestClient(app, headers={EDGE_KEY_HEADER: "unit-test-edge-key"})
@@ -554,7 +554,7 @@ def test_prompt_quarantined_row_409_end_to_end(tmp_path, monkeypatch):
     _quarantine(lc, monkeypatch, sid)
 
     app = build_app(
-        SimpleNamespace(registry=lc.cfg.registry, lc=lc, boot_report=0),
+        SimpleNamespace(registry=lc.cfg.registry, lc=lc, boot_report=[]),
         SimpleNamespace(browser_origin=None, heartbeat_secs=15, edge_key="unit-test-edge-key"),
     )
     c = TestClient(app, headers={EDGE_KEY_HEADER: "unit-test-edge-key"})
@@ -578,7 +578,7 @@ def test_fork_quarantined_row_409_not_503(tmp_path, monkeypatch):
     _quarantine(lc, monkeypatch, sid)
 
     app = build_app(
-        SimpleNamespace(registry=lc.cfg.registry, lc=lc, boot_report=0),
+        SimpleNamespace(registry=lc.cfg.registry, lc=lc, boot_report=[]),
         SimpleNamespace(browser_origin=None, heartbeat_secs=15, edge_key="unit-test-edge-key"),
     )
     c = TestClient(app, headers={EDGE_KEY_HEADER: "unit-test-edge-key"})
@@ -619,7 +619,7 @@ def test_prompt_fatal_spawn_released_row_409_not_502(tmp_path, monkeypatch):
 
     lc._make_driver = lambda sid_, sf, live: FatalSpawn()
     app = build_app(
-        SimpleNamespace(registry=lc.cfg.registry, lc=lc, boot_report=0),
+        SimpleNamespace(registry=lc.cfg.registry, lc=lc, boot_report=[]),
         SimpleNamespace(browser_origin=None, heartbeat_secs=15, edge_key="unit-test-edge-key"),
     )
     c = TestClient(app, headers={EDGE_KEY_HEADER: "unit-test-edge-key"})

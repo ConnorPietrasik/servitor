@@ -46,7 +46,7 @@ def _client(tmp_path, monkeypatch):
     app_state = SimpleNamespace(
         registry=SimpleNamespace(get=lambda sid: None),
         lc=SimpleNamespace(live={}),
-        boot_report=0,
+        boot_report=[],
     )
     return TestClient(
         build_app(app_state, SimpleNamespace(browser_origin=None, edge_key="unit-test-edge-key")),

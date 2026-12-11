@@ -538,7 +538,7 @@ def test_global_events_route_is_gated_during_the_stop():
         lc=lc,
         delivery=None,
         state=None,
-        boot_report=0,
+        boot_report=[],
     )
     tc = TestClient(build_app(state, SimpleNamespace(browser_origin=None, edge_key="", heartbeat_secs=15)))
     assert tc.get("/api/v1/events").status_code == 503
@@ -571,7 +571,7 @@ def test_global_events_kinds_view_is_filtered_and_validated():
         lc=lc,
         delivery=None,
         state=None,
-        boot_report=0,
+        boot_report=[],
     )
     tc = TestClient(
         build_app(state, SimpleNamespace(browser_origin=None, edge_key="", heartbeat_secs=15))
@@ -591,7 +591,7 @@ def test_global_events_kinds_view_is_filtered_and_validated():
                 lc=lc,
                 delivery=None,
                 state=None,
-                boot_report=0,
+                boot_report=[],
             ),
             SimpleNamespace(browser_origin=None, edge_key="", heartbeat_secs=1),
         )

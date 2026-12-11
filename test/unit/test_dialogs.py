@@ -156,7 +156,7 @@ def _client(pending, *, dead: bool = False):
         lc=SimpleNamespace(
             live=live, events=SimpleNamespace(add=lambda *a, **k: None)
         ),
-        boot_report=0,
+        boot_report=[],
     )
     app = build_app(app_state, SimpleNamespace(browser_origin=None, edge_key="unit-test-edge-key"))
     return TestClient(app, headers={EDGE_KEY_HEADER: "unit-test-edge-key"}), driver

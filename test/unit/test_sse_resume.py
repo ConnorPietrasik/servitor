@@ -38,7 +38,7 @@ def _state(hub: SseHub) -> SimpleNamespace:
             list_sessions=lambda include_released: [],
         ),
         lc=SimpleNamespace(shutting_down=False, hub=lambda sid: hub),
-        boot_report=0,
+        boot_report=[],
     )
 
 

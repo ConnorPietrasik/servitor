@@ -95,6 +95,15 @@ via the API — never partial data). The run NEVER feeds back on
 delivery: a slow consumer that falls behind the ring simply gets a gap.
 No caps: uploads/downloads stream to/from disk.
 
+Shapes: every JSON body is described by a model in :mod:`app.api.models`,
+so the exported document (``make openapi``) carries the responses and not
+only the inputs. Those models DESCRIBE the payloads the producers build by
+hand and never run on one: ``responds()`` documents with ``responses`` and
+never ``response_model``, so the producer's dict is the wire and a model can
+neither drop a key nor turn a producer slip into a 500 (that module's
+docstring carries the rule). The streams and the byte bodies have a media
+type instead of a schema.
+
 Admission: the edge credential gate is active when ``SERVITOR_EDGE_KEY``
 is set — always in production (baked into the image at build, re-injected
 by the sync's key slice, certified by the doctor's keyed/keyless probes);
@@ -133,8 +142,16 @@ import signal
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
@@ -143,6 +160,55 @@ from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.content import parse_want
+from app.api.models import (
+    Autonamed,
+    BrowserHandoff,
+    BrowserStarted,
+    BrowserStatus,
+    BrowserStopped,
+    BrowserWatch,
+    BrowserWiped,
+    Capabilities,
+    Delivered,
+    Detail,
+    Deleted,
+    Dialogs,
+    Disposition,
+    Forked,
+    Health,
+    Kept,
+    Learnings,
+    LearningFile,
+    LearningWrite,
+    Lib,
+    Messages,
+    ModelCatalog,
+    ModelSwitch,
+    Named,
+    Ok,
+    PanelActionResult,
+    Payload,
+    Preset,
+    ProbeResult,
+    Released,
+    Renamed,
+    Removed,
+    ServerError,
+    SessionCapabilities,
+    SessionCreated,
+    SessionFileList,
+    SessionList,
+    # the registry's own SessionRow is the durable row; this is the API's
+    # view of it, and carries the name the UI's types already use for it
+    SessionRow as SessionView,
+    StagedCancelled,
+    StagedList,
+    StagedOffset,
+    StagedOpened,
+    StoredRow,
+    UploadResumable,
+    Usage,
+)
 from app.api.sse import HEARTBEAT, stream_events
 from app import caps
 from app.delivery.archive import ArchiveError, stream_zip
@@ -197,6 +263,28 @@ EDGE_KEY_HEADER = "X-Servitor-Edge-Key"
 # that is genuinely down fails at the end of it, not at the first refused
 # connect.
 VIEWER_VNC_BUDGET_SEC = 8.0
+
+#: The two streams' 200: SSE frames, not a JSON body, so a generated client
+#: never tries to decode one. The frames are ``event:``/``data:``/``id:`` lines
+#: (``_sse_frame``); their vocabulary is the event names the app publishes,
+#: which is DESIGN.md's and the hub's, not a schema this file can close.
+SSE_200: dict = {
+    "content": {
+        "text/event-stream": {
+            "schema": {"type": "string"},
+            "examples": {
+                "frame": {
+                    "summary": "one frame: an id to resume from, a kind, a body",
+                    "value": "id: 41\nevent: agent_end\ndata: {\"type\":\"agent_end\"}\n\n",
+                },
+                "heartbeat": {
+                    "summary": "a comment line, never an id",
+                    "value": ":hb\n\n",
+                },
+            },
+        }
+    }
+}
 
 
 class EdgeKeyMiddleware:
@@ -390,6 +478,41 @@ class PanelActionBody(BaseModel):
 
 #: a learning id is a 12-char content hash (app.learn.entry_id)
 _LEARNING_ID = re.compile(r"[0-9a-f]{12}")
+
+
+def responds(
+    model: type[Payload] | Any, status: int = 200, *, also: dict[int, dict] | None = None
+) -> dict:
+    """A route's response contract: ``model`` DESCRIBES its body and never
+    runs on it.
+
+    The model rides in ``responses`` and never in ``response_model``, so
+    FastAPI does not validate what leaves: the producer's dict IS the wire,
+    key for key, and a route that answers with a ``Response`` of its own —
+    every ETag'd listing, every download, the streams — is no longer a
+    special case, it is the only case. Under ``response_model`` the same
+    payload gets validated on the way out, and three ordinary producer slips
+    — a declared field left out, one of another type, an explicit null where
+    the model says non-Optional — answer 500 on a session that did nothing
+    wrong. The models hold the producers to account in the tests that can
+    reach a real producer — a drift there is a red suite, not a dead
+    endpoint.
+
+    ``model`` is one response model, or a union of them — the panel's
+    whitelist route answers whichever of four the action is, and all four are
+    documented.
+
+    ``status`` names the code the route answers, because the document has to
+    name it too: six routes answer 201, and a fixed 200 would document a body
+    nobody sends. ``also`` carries the non-2xx codes that are part of a
+    contract rather than a refusal.
+    """
+    return {"responses": {status: {"model": model}, **(also or {})}}
+
+
+#: ETag'd listings answer 304 on revalidation — no body, and a generated
+#: client has to know the code exists.
+_304: dict = {304: {"description": "the ETag revalidated: the payload is unchanged"}}
 
 
 def _read_only_flags(lc: Lifecycle, rows: list[SessionRow]) -> dict[str, bool]:
@@ -606,7 +729,23 @@ def build_app(app_state, cfg) -> FastAPI:
                 await restore
         await app_state.lc.shutdown(cause="app stop")
 
-    app = FastAPI(title="servitor", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title="servitor",
+        version="0.1.0",
+        lifespan=lifespan,
+        # every refusal this API makes is one shape, and the unhandled
+        # handler answers the other; documented once here rather than six
+        # times per route
+        responses={
+            400: {"model": Detail},
+            403: {"model": Detail},
+            404: {"model": Detail},
+            409: {"model": Detail},
+            500: {"model": ServerError},
+            502: {"model": Detail},
+            503: {"model": Detail},
+        },
+    )
 
     @app.exception_handler(Exception)
     async def _unhandled(_request: Request, exc: Exception):
@@ -661,7 +800,7 @@ def build_app(app_state, cfg) -> FastAPI:
     # health / list
     # ------------------------------------------------------------------ #
 
-    @app.get("/healthz")
+    @app.get("/healthz", **responds(Health))
     async def healthz():
         return {
             "ok": True,
@@ -670,7 +809,7 @@ def build_app(app_state, cfg) -> FastAPI:
             "boot_reconciled": app_state.boot_report,
         }
 
-    @app.get(f"/api/{API_VERSION}/usage")
+    @app.get(f"/api/{API_VERSION}/usage", **responds(Usage))
     async def usage():
         """State-volume meters: bytes per area, per session, and the
         filesystem totals. A report, never a limit."""
@@ -678,7 +817,7 @@ def build_app(app_state, cfg) -> FastAPI:
         report["gc_idle_days"] = app_state.lc.cfg.gc_idle_days
         return report
 
-    @app.get(f"/api/{API_VERSION}/sessions")
+    @app.get(f"/api/{API_VERSION}/sessions", **responds(SessionList))
     async def list_sessions():
         # released sessions are GONE (404 everywhere); most recent first:
         # last_activity descending, created_at as the tiebreak (mint order)
@@ -694,7 +833,7 @@ def build_app(app_state, cfg) -> FastAPI:
             ]
         }
 
-    @app.post(f"/api/{API_VERSION}/sessions")
+    @app.post(f"/api/{API_VERSION}/sessions", **responds(SessionCreated))
     async def create_session(body: StartBody):
         try:
             res = await app_state.lc.start_session(
@@ -715,7 +854,7 @@ def build_app(app_state, cfg) -> FastAPI:
     # the capability library (app.caps)                                   #
     # ------------------------------------------------------------------ #
 
-    @app.get(f"/api/{API_VERSION}/capabilities")
+    @app.get(f"/api/{API_VERSION}/capabilities", **responds(Capabilities))
     async def capabilities():
         """The picker: the atoms and saved sets of the ACTIVE config version,
         and the prompt names it carries."""
@@ -741,7 +880,7 @@ def build_app(app_state, cfg) -> FastAPI:
             **caps.picker_payload(cat, prompts, app_state.registry.list_presets()),
         }
 
-    @app.post(f"/api/{API_VERSION}/presets")
+    @app.post(f"/api/{API_VERSION}/presets", **responds(Preset))
     async def save_preset(body: PresetBody):
         """Save a capability set, validated against the ACTIVE catalogue."""
         try:
@@ -795,7 +934,7 @@ def build_app(app_state, cfg) -> FastAPI:
         saved = app_state.registry.upsert_preset(preset)
         return {**saved.to_json(), "sha": saved.sha}
 
-    @app.delete(f"/api/{API_VERSION}/presets/{{preset_id}}")
+    @app.delete(f"/api/{API_VERSION}/presets/{{preset_id}}", **responds(Deleted))
     async def delete_preset(preset_id: str):
         """Drop a human's set; a shipped one is the config's to remove."""
         preset = app_state.registry.get_preset(preset_id)
@@ -810,7 +949,10 @@ def build_app(app_state, cfg) -> FastAPI:
         app_state.registry.delete_preset(preset_id)
         return {"deleted": preset_id}
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/capabilities")
+    @app.get(
+        f"/api/{API_VERSION}/sessions/{{sid}}/capabilities",
+        **responds(SessionCapabilities),
+    )
     async def session_capabilities(sid: str):
         """What this session was launched with."""
         row = _get_row(app_state, sid)
@@ -825,7 +967,7 @@ def build_app(app_state, cfg) -> FastAPI:
     # per-session
     # ------------------------------------------------------------------ #
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}")
+    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}", **responds(SessionView))
     async def get_session(sid: str):
         row = _get_row(app_state, sid)
         read_only = await asyncio.to_thread(app_state.lc.read_only_grant, row)
@@ -836,7 +978,7 @@ def build_app(app_state, cfg) -> FastAPI:
             read_only,
         )
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/prompt")
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/prompt", **responds(Disposition))
     async def prompt(sid: str, body: PromptBody):
         _get_row(app_state, sid)
         try:
@@ -847,7 +989,7 @@ def build_app(app_state, cfg) -> FastAPI:
             _spawn_fault(app_state, sid, e, "spawn")
         return {"disposition": disposition}
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/steer")
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/steer", **responds(Disposition))
     async def steer(sid: str, body: SteerBody):
         _get_row(app_state, sid)
         driver = _live_driver(app_state, sid)
@@ -859,7 +1001,9 @@ def build_app(app_state, cfg) -> FastAPI:
             await app_state.lc.retire_after_write(sid, driver)
         return {"disposition": disposition}
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/follow-up")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/follow-up", **responds(Disposition)
+    )
     async def follow_up(sid: str, body: SteerBody):
         _get_row(app_state, sid)
         driver = _live_driver(app_state, sid)
@@ -871,7 +1015,7 @@ def build_app(app_state, cfg) -> FastAPI:
             await app_state.lc.retire_after_write(sid, driver)
         return {"disposition": disposition}
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/abort")
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/abort", **responds(Ok))
     async def abort(sid: str):
         _get_row(app_state, sid)
         driver = _live_driver(app_state, sid)
@@ -881,7 +1025,7 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=502, detail=e.reason)
         return {"ok": True}
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/probe")
+    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/probe", **responds(ProbeResult))
     async def probe(sid: str, which: str = "messages"):
         _get_row(app_state, sid)
         if which not in PROBES:
@@ -907,7 +1051,7 @@ def build_app(app_state, cfg) -> FastAPI:
     # transcript fetch + fork/branch
     # ------------------------------------------------------------------ #
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/messages")
+    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/messages", **responds(Messages))
     async def messages(sid: str, want: str | None = Query(default=None)):
         """Authoritative active-branch rows (messages plus the compaction
         markers between them): the UI's reattach base.
@@ -926,7 +1070,7 @@ def build_app(app_state, cfg) -> FastAPI:
         except KeyError:
             raise HTTPException(status_code=404, detail="no such session")
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/fork")
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/fork", **responds(Forked))
     async def fork(sid: str, body: ForkBody):
         """Fork from a previous user message ('edit that message').
         Dead process ⇒ respawn first. An extension can cancel the fork:
@@ -950,7 +1094,7 @@ def build_app(app_state, cfg) -> FastAPI:
     # model (a catalog per config version; the mid-session switch)
     # ------------------------------------------------------------------ #
 
-    @app.get(f"/api/{API_VERSION}/models")
+    @app.get(f"/api/{API_VERSION}/models", **responds(ModelCatalog, also=_304))
     async def models_active(request: Request):
         """The active config version's catalog — what new sessions boot
         among."""
@@ -962,7 +1106,10 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=503, detail=str(e))
         return _json_etag_response(catalog.as_dict(), request)
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/models")
+    @app.get(
+        f"/api/{API_VERSION}/sessions/{{sid}}/models",
+        **responds(ModelCatalog, also=_304),
+    )
     async def models_for(sid: str, request: Request):
         """The catalog this session may be switched to — the config version
         it runs, never ``active`` (config reaches a session only at spawn).
@@ -979,7 +1126,7 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=503, detail=str(e))
         return _json_etag_response(catalog.as_dict(), request)
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/model")
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/model", **responds(ModelSwitch))
     async def set_model(sid: str, body: ModelBody):
         """Switch this session's model: the pair is checked against the
         session's own catalog before the process is touched; a run in flight
@@ -1020,13 +1167,13 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=503, detail=str(e))
         return {"model": model}
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/stable")
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/stable", **responds(Ok))
     async def set_stable(sid: str, body: StableBody):
         _get_row(app_state, sid)
         app_state.registry.set_stable(sid, body.stable)
         return {"ok": True}
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/name")
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/name", **responds(Named))
     async def set_name(sid: str, body: NameBody):
         """The human's name — final: it marks the row named, and the
         auto-namer never overrides it."""
@@ -1037,7 +1184,7 @@ def build_app(app_state, cfg) -> FastAPI:
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/autoname")
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/autoname", **responds(Autonamed))
     async def autoname(sid: str):
         """The user left a session they never named: schedule the forked
         namer. Fire-and-forget by design — the answer says only whether a
@@ -1052,7 +1199,7 @@ def build_app(app_state, cfg) -> FastAPI:
             # "scheduled" for a pump that would drop it
             raise HTTPException(status_code=503, detail=str(e))
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/release")
+    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/release", **responds(Released))
     async def release(sid: str, body: ReleaseBody):
         _get_row(app_state, sid)
         out = await app_state.lc.release(sid, reason=body.reason)
@@ -1067,7 +1214,7 @@ def build_app(app_state, cfg) -> FastAPI:
     # browser (this session's own chromium: status, handoff, viewer pipe)
     # ------------------------------------------------------------------ #
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/browser")
+    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/browser", **responds(BrowserStatus))
     async def browser_status(sid: str):
         row = _get_row(app_state, sid)
         try:
@@ -1075,7 +1222,9 @@ def build_app(app_state, cfg) -> FastAPI:
         except browser.BrowserError as e:
             raise HTTPException(status_code=503, detail=str(e))
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/browser")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/browser", **responds(BrowserStarted)
+    )
     async def browser_ensure(sid: str):
         """Bring the session's browser up (idempotent: a browser already
         answering on the slot's port is the browser, never re-spawned)."""
@@ -1085,7 +1234,9 @@ def build_app(app_state, cfg) -> FastAPI:
         except browser.BrowserError as e:
             raise HTTPException(status_code=503, detail=str(e))
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/browser/stop")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/browser/stop", **responds(BrowserStopped)
+    )
     async def browser_stop(sid: str):
         row = _get_row(app_state, sid)
         try:
@@ -1093,7 +1244,9 @@ def build_app(app_state, cfg) -> FastAPI:
         except browser.BrowserError as e:
             raise HTTPException(status_code=503, detail=str(e))
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/browser/wipe")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/browser/wipe", **responds(BrowserWiped)
+    )
     async def browser_wipe(sid: str):
         """Stop the browser and delete this slot's durable profile — its saved
         logins and credentials. The only path that removes a profile; a human
@@ -1104,7 +1257,10 @@ def build_app(app_state, cfg) -> FastAPI:
         except browser.BrowserError as e:
             raise HTTPException(status_code=409, detail=str(e))
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/browser/handoff")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/browser/handoff",
+        **responds(BrowserHandoff),
+    )
     async def browser_handoff(sid: str, body: BrowserHandoffBody):
         """The agent (or the UI) marks the browser as needing a human. It is a
         row flag plus one app-wide event: a badge, not a queue — nothing here
@@ -1115,7 +1271,9 @@ def build_app(app_state, cfg) -> FastAPI:
         except browser.BrowserError as e:
             raise HTTPException(status_code=409, detail=str(e))
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/browser/watch")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/browser/watch", **responds(BrowserWatch)
+    )
     async def browser_watch(sid: str, body: BrowserWatchBody):
         """Start or stop the frames of the agent's tab. The ask is a viewer's
         preference; the stream is the session's — and there is no viewer
@@ -1130,7 +1288,17 @@ def build_app(app_state, cfg) -> FastAPI:
         except browser.BrowserError as e:
             raise HTTPException(status_code=409, detail=str(e))
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/browser/frame/{{seq}}")
+    @app.get(
+        f"/api/{API_VERSION}/sessions/{{sid}}/browser/frame/{{seq}}",
+        response_class=Response,
+        responses={
+            200: {
+                "content": {
+                    "image/jpeg": {"schema": {"type": "string", "format": "binary"}}
+                }
+            }
+        },
+    )
     async def browser_frame(sid: str, seq: int):
         """One frame, by the sequence a ``browser_frame`` event named. Two
         frames in RAM, never disk — a rolled-over seq is a 404 and the next
@@ -1306,7 +1474,20 @@ def build_app(app_state, cfg) -> FastAPI:
         }
         return StreamingResponse(gen(), media_type="text/event-stream", headers=headers)
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/events")
+    @app.get(
+        f"/api/{API_VERSION}/sessions/{{sid}}/events",
+        response_class=StreamingResponse,
+        responses={
+            200: {
+                **SSE_200,
+                "description": (
+                    "One session's stream — its run and lifecycle events, the "
+                    "``gap`` resync frame and the heartbeat. Resume with "
+                    "?after= or Last-Event-ID."
+                ),
+            }
+        },
+    )
     async def events(
         sid: str,
         request: Request,
@@ -1328,7 +1509,22 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e))
         return _stream(app_state.lc.hub(sid), request, after, want=cats)
 
-    @app.get(f"/api/{API_VERSION}/events")
+    @app.get(
+        f"/api/{API_VERSION}/events",
+        response_class=StreamingResponse,
+        responses={
+            200: {
+                **SSE_200,
+                "description": (
+                    "App-wide lifecycle and run state for every session — a "
+                    "'something changed, refetch' notifier. One SSE frame per "
+                    "event: the kinds are "
+                    + ", ".join(GLOBAL_EVENTS)
+                    + ", plus the stream's own ``gap`` resync frame."
+                ),
+            }
+        },
+    )
     async def global_events(
         request: Request,
         after: int | None = Query(default=None, ge=0),
@@ -1379,7 +1575,10 @@ def build_app(app_state, cfg) -> FastAPI:
             slot = None
         return row, app_state.delivery.files(app_state.state, sid, slot)
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/files")
+    @app.get(
+        f"/api/{API_VERSION}/sessions/{{sid}}/files",
+        **responds(SessionFileList, also=_304),
+    )
     async def list_files(sid: str, request: Request):
         """The session's files: outbox artifacts + the human's uploads.
 
@@ -1413,7 +1612,12 @@ def build_app(app_state, cfg) -> FastAPI:
             headers={"ETag": etag, "Cache-Control": "no-cache"},
         )
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/files/upload")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/files/upload",
+        status_code=201,
+        # the 499 is not a refusal: it carries the resume handle
+        **responds(Delivered, 201, also={499: {"model": UploadResumable}}),
+    )
     async def upload(sid: str, request: Request, name: str = Query(...)):
         """The one-shot: one stream, one part. Driven here, in the route,
         so the upload_id is at hand when it matters: a mid-body drop is not
@@ -1473,7 +1677,10 @@ def build_app(app_state, cfg) -> FastAPI:
             content={"name": f.name, "sha256": f.sha256, "size": f.size, "mime": f.mime},
         )
 
-    @app.delete(f"/api/{API_VERSION}/sessions/{{sid}}/files/uploads/{{name:path}}")
+    @app.delete(
+        f"/api/{API_VERSION}/sessions/{{sid}}/files/uploads/{{name:path}}",
+        **responds(Removed),
+    )
     async def delete_upload(sid: str, name: str):
         """Delete one upload (the human's own file, their call).
 
@@ -1490,7 +1697,10 @@ def build_app(app_state, cfg) -> FastAPI:
         app_state.lc.usage.invalidate()
         return {"deleted": f"uploads/{gone['name']}", "size": gone["size"]}
 
-    @app.delete(f"/api/{API_VERSION}/sessions/{{sid}}/files/outbox/{{path:path}}")
+    @app.delete(
+        f"/api/{API_VERSION}/sessions/{{sid}}/files/outbox/{{path:path}}",
+        **responds(Removed),
+    )
     async def delete_outbox(sid: str, path: str):
         """Delete one artifact. Same resolution rules as its download."""
         _row, sfiles = _session_files(sid)
@@ -1502,7 +1712,10 @@ def build_app(app_state, cfg) -> FastAPI:
         app_state.lc.usage.invalidate()
         return {"deleted": f"outbox/{gone['path']}", "size": gone["size"]}
 
-    @app.patch(f"/api/{API_VERSION}/sessions/{{sid}}/files/uploads/{{name:path}}")
+    @app.patch(
+        f"/api/{API_VERSION}/sessions/{{sid}}/files/uploads/{{name:path}}",
+        **responds(Renamed),
+    )
     async def rename_upload_route(sid: str, name: str, body: RenameBody):
         """Rename or move an upload, within the inbox (contained both ways,
         no symlink on either path, destination must not exist). ``to`` is a
@@ -1520,7 +1733,10 @@ def build_app(app_state, cfg) -> FastAPI:
         app_state.lc.events.add(sid, "file_renamed", f"uploads/{name} -> {moved['to']}")
         return moved
 
-    @app.patch(f"/api/{API_VERSION}/sessions/{{sid}}/files/outbox/{{path:path}}")
+    @app.patch(
+        f"/api/{API_VERSION}/sessions/{{sid}}/files/outbox/{{path:path}}",
+        **responds(Renamed),
+    )
     async def rename_outbox_route(sid: str, path: str, body: RenameBody):
         """Rename or move an artifact inside the outbox (contained both
         ways, no symlink on either path, destination must not exist).
@@ -1538,7 +1754,19 @@ def build_app(app_state, cfg) -> FastAPI:
         # is still exactly right
         return moved
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/files/archive")
+    @app.get(
+        f"/api/{API_VERSION}/sessions/{{sid}}/files/archive",
+        response_class=StreamingResponse,
+        responses={
+            200: {
+                "content": {
+                    "application/zip": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                }
+            }
+        },
+    )
     async def archive_files(sid: str, path: list[str] = Query(...)):
         """One file, a folder, a whole area, or an explicit list of any of
         those (repeated ``path=`` — a multi-select download) as a ZIP,
@@ -1578,7 +1806,11 @@ def build_app(app_state, cfg) -> FastAPI:
 
     # ---- staged (resumable) uploads: a phone on a bad link finishes -------- #
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/staged", status_code=201)
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/staged",
+        status_code=201,
+        **responds(StagedOpened, 201),
+    )
     async def staged_create(sid: str, name: str = Query(...)):
         """Open a staged upload. The bytes may arrive over several requests —
         or none of them, in which case the TTL sweep is the only thing that
@@ -1593,7 +1825,7 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(e))
         return {"upload_id": upload_id, "offset": offset}
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/staged")
+    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/staged", **responds(StagedList))
     async def staged_list(sid: str):
         """What is staged right now — the resume list after a reload or a
         restart, so a half-finished upload is finished, not repeated."""
@@ -1601,7 +1833,17 @@ def build_app(app_state, cfg) -> FastAPI:
         staged = app_state.delivery.staged(sid)
         return {"staged": await asyncio.to_thread(staged.list)}
 
-    @app.put(f"/api/{API_VERSION}/sessions/{{sid}}/staged/{{upload_id}}/chunk")
+    @app.put(
+        f"/api/{API_VERSION}/sessions/{{sid}}/staged/{{upload_id}}/chunk",
+        response_class=JSONResponse,
+        # the 409 here is the resume handle, not a refusal: it carries the
+        # server's size and nothing else
+        **responds(
+            StagedOffset,
+            200,
+            also={409: {"model": StagedOffset}, 499: {"model": UploadResumable}},
+        ),
+    )
     async def staged_chunk(sid: str, upload_id: str, request: Request, offset: int = Query(..., ge=0)):
         """Append the body AT ``offset``.
 
@@ -1642,7 +1884,10 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=404, detail="no such staged upload")
         return {"offset": size}
 
-    @app.delete(f"/api/{API_VERSION}/sessions/{{sid}}/staged/{{upload_id}}")
+    @app.delete(
+        f"/api/{API_VERSION}/sessions/{{sid}}/staged/{{upload_id}}",
+        **responds(StagedCancelled),
+    )
     async def staged_cancel(sid: str, upload_id: str):
         """Cancel — explicit, the only way a staged upload dies before its TTL."""
         _session_files(sid)
@@ -1654,7 +1899,11 @@ def build_app(app_state, cfg) -> FastAPI:
         app_state.lc.usage.invalidate()
         return {"cancelled": upload_id}
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/staged/{{upload_id}}/complete")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/staged/{{upload_id}}/complete",
+        status_code=201,
+        **responds(Delivered, 201),
+    )
     async def staged_complete(sid: str, upload_id: str):
         """Finish: hash what actually landed (over the whole file, never per
         chunk — see :mod:`app.delivery.upload`), then deliver it like any
@@ -1679,7 +1928,19 @@ def build_app(app_state, cfg) -> FastAPI:
             content={"name": f.name, "sha256": f.sha256, "size": f.size, "mime": f.mime},
         )
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/files/{{path:path}}")
+    @app.get(
+        f"/api/{API_VERSION}/sessions/{{sid}}/files/{{path:path}}",
+        response_class=FileResponse,
+        responses={
+            200: {
+                "content": {
+                    "*/*": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                }
+            }
+        },
+    )
     async def download(sid: str, path: str):
         row, sfiles = _session_files(sid)
         try:
@@ -1713,7 +1974,11 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=404, detail="no such file")
         return FileResponse(str(p), media_type=mime, filename=filename)
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/files/keep")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/files/keep",
+        status_code=201,
+        **responds(StoredRow, 201),
+    )
     async def keep_file(sid: str, body: KeepBody):
         """Keep a file beyond the session (the store-hop rationale is in
         :meth:`app.delivery.service.Delivery.keep`). ``body.path`` is addressed
@@ -1761,7 +2026,11 @@ def build_app(app_state, cfg) -> FastAPI:
         app_state.lc.usage.invalidate()
         return JSONResponse(status_code=201, content=row)
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/files/lib")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/files/lib",
+        status_code=201,
+        **responds(StoredRow, 201),
+    )
     async def save_to_lib_file(sid: str, body: KeepBody):
         """Save a file into the shared library (the store-hop rationale is in
         :meth:`app.delivery.service.Delivery.save_to_lib`). ``body.path`` is
@@ -1810,7 +2079,11 @@ def build_app(app_state, cfg) -> FastAPI:
         app_state.lc.usage.invalidate()
         return JSONResponse(status_code=201, content=row)
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/files/attach")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/files/attach",
+        status_code=201,
+        **responds(Delivered, 201),
+    )
     async def attach_file(sid: str, body: AttachBody):
         """Give this session a file another session already has, or one the
         human kept (``from: "keep"``).
@@ -1884,7 +2157,7 @@ def build_app(app_state, cfg) -> FastAPI:
             content={"name": f.name, "sha256": f.sha256, "size": f.size, "mime": f.mime},
         )
 
-    @app.get(f"/api/{API_VERSION}/files")
+    @app.get(f"/api/{API_VERSION}/files", **responds(Kept, also=_304))
     async def list_kept(request: Request):
         """Everything the human has kept, newest first — the durable shelf,
         across sessions (this is what ``make pull`` mirrors host-side).
@@ -1904,7 +2177,19 @@ def build_app(app_state, cfg) -> FastAPI:
             headers={"ETag": etag, "Cache-Control": "no-cache"},
         )
 
-    @app.get(f"/api/{API_VERSION}/files/keep/{{path:path}}")
+    @app.get(
+        f"/api/{API_VERSION}/files/keep/{{path:path}}",
+        response_class=FileResponse,
+        responses={
+            200: {
+                "content": {
+                    "*/*": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                }
+            }
+        },
+    )
     async def download_kept(path: str):
         try:
             p = app_state.delivery.keep_path(path)
@@ -1920,7 +2205,9 @@ def build_app(app_state, cfg) -> FastAPI:
         )
         return FileResponse(p, media_type=mime, filename=os.path.basename(p))
 
-    @app.delete(f"/api/{API_VERSION}/files/keep/{{path:path}}")
+    @app.delete(
+        f"/api/{API_VERSION}/files/keep/{{path:path}}", **responds(Removed)
+    )
     async def delete_kept(path: str):
         """Un-keep. The only way kept bytes are ever removed (nothing here
         expires on its own)."""
@@ -1932,7 +2219,7 @@ def build_app(app_state, cfg) -> FastAPI:
         app_state.lc.usage.invalidate()
         return {"deleted": f"keep/{path}", "size": size}
 
-    @app.get(f"/api/{API_VERSION}/files/lib")
+    @app.get(f"/api/{API_VERSION}/files/lib", **responds(Lib, also=_304))
     async def list_lib(request: Request):
         """The shared library (``lib/``), newest first. ETag/304 like the
         kept shelf."""
@@ -1949,7 +2236,19 @@ def build_app(app_state, cfg) -> FastAPI:
             headers={"ETag": etag, "Cache-Control": "no-cache"},
         )
 
-    @app.get(f"/api/{API_VERSION}/files/lib/{{path:path}}")
+    @app.get(
+        f"/api/{API_VERSION}/files/lib/{{path:path}}",
+        response_class=FileResponse,
+        responses={
+            200: {
+                "content": {
+                    "*/*": {
+                        "schema": {"type": "string", "format": "binary"}
+                    }
+                }
+            }
+        },
+    )
     async def download_lib_file(path: str):
         try:
             p = app_state.delivery.lib_path(path)
@@ -1965,7 +2264,9 @@ def build_app(app_state, cfg) -> FastAPI:
         )
         return FileResponse(p, media_type=mime, filename=os.path.basename(p))
 
-    @app.delete(f"/api/{API_VERSION}/files/lib/{{path:path}}")
+    @app.delete(
+        f"/api/{API_VERSION}/files/lib/{{path:path}}", **responds(Removed)
+    )
     async def delete_lib_file(path: str):
         """Delete from the library. Repo-pushed files re-land on the next
         sync (the push is additive over UI saves); a file saved from the UI
@@ -2023,7 +2324,7 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=400, detail="ids is empty")
         return ids
 
-    @app.get(f"/api/{API_VERSION}/learnings")
+    @app.get(f"/api/{API_VERSION}/learnings", **responds(Learnings, also=_304))
     async def list_learnings(
         request: Request, status: str | None = Query(default=None)
     ):
@@ -2041,20 +2342,19 @@ def build_app(app_state, cfg) -> FastAPI:
         got = await app_state.lc.learnings.listing(status=status)
         return _json_etag_response(got, request)
 
-    @app.post(f"/api/{API_VERSION}/learnings/accept")
+    @app.post(f"/api/{API_VERSION}/learnings/accept", **responds(LearningWrite))
     async def accept_learnings(body: LearningsAcceptBody):
         """Install proposals into the library."""
         ids = _learning_ids(body)
-        try:
-            got = await app_state.lc.learnings.accept(ids, host=_learning_host(body))
-        except DeliveryError as e:
-            raise HTTPException(status_code=500, detail=f"cannot publish the ledger: {e}")
+        got = await app_state.lc.learnings.accept(ids, host=_learning_host(body))
         if not got["accepted"]:
             raise HTTPException(status_code=404, detail="no such learning(s)")
         _learnings_changed("accept")
         return JSONResponse(status_code=200, content=got)
 
-    @app.post(f"/api/{API_VERSION}/learnings/reject")
+    @app.post(
+        f"/api/{API_VERSION}/learnings/reject", **responds(LearningWrite)
+    )
     async def reject_learnings(body: LearningsBody):
         """Refuse proposals; the rows stay decided."""
         ids = _learning_ids(body)
@@ -2064,7 +2364,9 @@ def build_app(app_state, cfg) -> FastAPI:
         _learnings_changed("reject")
         return got
 
-    @app.post(f"/api/{API_VERSION}/learnings/restore")
+    @app.post(
+        f"/api/{API_VERSION}/learnings/restore", **responds(LearningWrite)
+    )
     async def restore_learnings(body: LearningsBody):
         """A decision back to pending; undoing a published accept is prune."""
         ids = _learning_ids(body)
@@ -2074,7 +2376,11 @@ def build_app(app_state, cfg) -> FastAPI:
         _learnings_changed("restore")
         return got
 
-    @app.delete(f"/api/{API_VERSION}/learnings/installed/{{host}}/{{learning_id}}")
+    @app.delete(
+        f"/api/{API_VERSION}/learnings/installed/{{host}}/{{learning_id}}",
+        # the answer is the ledger file's own row, not a decision summary
+        **responds(LearningFile),
+    )
     async def prune_installed_learning(host: str, learning_id: str):
         """Drop one installed fact."""
         if not _LEARNING_ID.fullmatch(learning_id or ""):
@@ -2083,8 +2389,6 @@ def build_app(app_state, cfg) -> FastAPI:
             got = await app_state.lc.learnings.prune_installed(host, learning_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="no such installed learning")
-        except DeliveryError as e:
-            raise HTTPException(status_code=500, detail=f"cannot publish the ledger: {e}")
         _learnings_changed("prune")
         return got
 
@@ -2093,7 +2397,7 @@ def build_app(app_state, cfg) -> FastAPI:
     # the process)
     # ------------------------------------------------------------------ #
 
-    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/dialogs")
+    @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/dialogs", **responds(Dialogs))
     async def list_dialogs(sid: str):
         """Pending extension dialogs (select/confirm/input/editor). The full
         record (title/options/prefill) is here; the SSE event is only the
@@ -2103,7 +2407,10 @@ def build_app(app_state, cfg) -> FastAPI:
         driver = _live_driver(app_state, sid)
         return {"dialogs": list(driver.pending_dialogs.values())}
 
-    @app.post(f"/api/{API_VERSION}/sessions/{{sid}}/dialogs/{{dialog_id}}/answer")
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/dialogs/{{dialog_id}}/answer",
+        **responds(Ok),
+    )
     async def answer_dialog(sid: str, dialog_id: str, body: DialogAnswerBody):
         """Answer a parked dialog: value (select/input/editor) or confirmed
         (confirm) or cancelled — the child unblocks and the run resumes.
@@ -2125,7 +2432,9 @@ def build_app(app_state, cfg) -> FastAPI:
     # panel (Portcullis) — the exact whitelist, nothing else
     # ------------------------------------------------------------------ #
 
-    @app.post("/panel/sessions/{sid}/action")
+    @app.post(
+        "/panel/sessions/{sid}/action", **responds(PanelActionResult)
+    )
     async def panel_action(sid: str, body: PanelActionBody):
         _get_row(app_state, sid)
         if body.action not in PANEL_ACTIONS:

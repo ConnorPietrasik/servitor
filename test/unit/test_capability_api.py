@@ -82,11 +82,15 @@ def make_app(tmp_path):
                                        prompt=prompt)
         lc.starts.append({"preset": preset, "capabilities": capabilities,
                           "prompt": prompt, "grant": grant})
-        return {"session_id": "new-1", "slot": "slot2"}
+        # the whole create payload the shipped start_session answers, so the
+        # route's response contract is exercised here too
+        return {"session_id": "new-1", "slot": "slot2", "session_file": None,
+                "config_version": version, "capabilities": grant.to_json(),
+                "browser": grant.browser}
 
     lc.start_session = start_session
     app_state = SimpleNamespace(
-        registry=reg, lc=lc, delivery=SimpleNamespace(), state=state, boot_report=0
+        registry=reg, lc=lc, delivery=SimpleNamespace(), state=state, boot_report=[]
     )
     client = TestClient(
         build_app(app_state, SimpleNamespace(browser_origin=None, edge_key=KEY,

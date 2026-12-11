@@ -11,11 +11,15 @@ per session, setuid to a slot uid from a static pool of 16.
 ```bash
 cp .env.example .env   # if no .env; fill in per deploy/README.md
 make venv              # file-backed venv (stamped; rebuilds only on dep/interpreter change)
-make check             # contract + python lint + UI type-check (loud-skips the UI
-                       #  step without ui/node_modules) — run after ANY change; fast, no root
+make check             # contract + python lint + openapi freshness + UI type-check
+                       #  (loud-skips the UI step without ui/node_modules) — run
+                       #  after ANY change; fast, no root
 make test              # unit + conformance vs the mock router + UI unit
                        # tests (loud-skips the UI step without ui/node_modules)
 ```
+
+`make openapi` writes `openapi.json` at the repo root — the HTTP contract, for
+client codegen in another repo; `make check` fails if it is stale.
 
 **Send suite output to a file, not the terminal**: `make test >/tmp/test.log 2>&1`
 (same for `make check` and the root suites). Command tails are truncated — when

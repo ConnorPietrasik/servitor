@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
+from app.api import models
 from app.api.app import build_app
 from app.iso.layout import state_paths
 from app.lifecycle import ALLOCATED, FREE, LIVE, Lifecycle, LifecycleConfig, PiInstall
@@ -56,7 +57,7 @@ def _make(tmp_path, monkeypatch):
         return None
 
     monkeypatch.setattr(Lifecycle, "_autoname_pump", _no_pump)
-    app_state = SimpleNamespace(registry=reg, lc=lc, boot_report=0)
+    app_state = SimpleNamespace(registry=reg, lc=lc, boot_report=[])
     client = TestClient(build_app(
         app_state,
         SimpleNamespace(browser_origin=None, edge_key="", heartbeat_secs=15),
@@ -82,6 +83,7 @@ def test_rename_settles_the_row_and_marks_it_named(tmp_path, monkeypatch):
     body = r.json()
     # the answer carries the SETTLED name (whitespace collapsed), not the raw
     assert body == {"display_name": "Flaky test fix", "named": True}
+    models.Named.model_validate(body)
     row = lc.cfg.registry.get(SID)
     assert row.display_name == "Flaky test fix"
     assert row.named is True
@@ -128,6 +130,7 @@ def test_autoname_schedules_for_an_unnamed_session(tmp_path, monkeypatch):
     r = client.post(f"/api/v1/sessions/{SID}/autoname")
     assert r.status_code == 200
     assert r.json() == {"scheduled": True, "named": False}
+    models.Autonamed.model_validate(r.json())
 
 
 def test_autoname_is_a_noop_once_named(tmp_path, monkeypatch):

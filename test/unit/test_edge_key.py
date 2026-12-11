@@ -42,7 +42,7 @@ def _client(tmp_path, monkeypatch, *, edge_key: str | None = KEY):
             pending_learning_count=lambda sid: 0,
         ),
         lc=SimpleNamespace(live={}),
-        boot_report=0,
+        boot_report=[],
     )
     return TestClient(
         build_app(app_state, SimpleNamespace(browser_origin=None, edge_key=edge_key))
