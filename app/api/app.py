@@ -104,6 +104,13 @@ neither drop a key nor turn a producer slip into a 500 (that module's
 docstring carries the rule). The streams and the byte bodies have a media
 type instead of a schema.
 
+Grouping: the document carries one OpenAPI tag per surface — a feature a
+client works on, not a URL prefix (:data:`SURFACES`), derived at route
+construction and never spelled at a decorator. A session's sub-tree answers
+to its own feature (its files are ``files``, its browser ``browser``, its
+stream ``events``), so no group is a whole product. ``/panel`` is its own
+surface: the whitelist the web panel drives, not the phone's API.
+
 Admission: the edge credential gate is active when ``SERVITOR_EDGE_KEY``
 is set — always in production (baked into the image at build, re-injected
 by the sync's key slice, certified by the doctor's keyed/keyless probes);
@@ -154,6 +161,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
@@ -515,6 +523,126 @@ def responds(
 _304: dict = {304: {"description": "the ETag revalidated: the payload is unchanged"}}
 
 
+def _session_subtree(*leaves: str) -> tuple[str, ...]:
+    """The prefixes of a session's sub-trees, spelled the way the routes
+    spell them (``{sid}`` and all): a session's sub-nouns are its features.
+    """
+    return tuple(f"/api/{API_VERSION}/sessions/{{sid}}/{leaf}" for leaf in leaves)
+
+
+#: One OpenAPI tag per surface: ``(tag, the URL prefixes that carry it,
+#: what the surface is)``. A generated client groups by tag, so a tag is a
+#: thing a client developer works on — one screen, one feature — and the
+#: URL's own nouns are where those live. The LONGEST prefix claims a route,
+#: so a session's sub-tree belongs to its feature (``/sessions/{sid}/files``
+#: is files, ``/sessions/{sid}/browser`` is browser).
+#:
+#: The session tree keeps exactly one default — the session itself: the
+#: collection, one session, and the leaves the ``sessions`` row names. A
+#: sub-noun no row claims would join that default silently, and
+#: ``test_api_tags`` fails on it: every sub-tree the app serves is claimed
+#: by name, so a new leaf is a surface decision and not a fall-through.
+#:
+#: Derived here rather than written at every decorator, so a route is tagged
+#: the moment it exists and two routes cannot disagree about which surface
+#: they are on.
+SURFACES: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    (
+        "sessions",
+        (f"/api/{API_VERSION}/sessions",)
+        + _session_subtree("name", "autoname", "stable", "fork", "probe", "release"),
+        "The session itself: list, create, inspect, name, pin, fork, "
+        "probe, release",
+    ),
+    (
+        "chat",
+        _session_subtree(
+            "messages", "prompt", "steer", "follow-up", "abort", "dialogs"
+        ),
+        "The conversation and the run behind it: the transcript, the controls, "
+        "the dialogs a run parks on",
+    ),
+    (
+        "files",
+        (f"/api/{API_VERSION}/files",) + _session_subtree("files", "staged"),
+        "Every byte in and out: a session's files and its resumable uploads, "
+        "the kept shelf, the shared library",
+    ),
+    (
+        "browser",
+        _session_subtree("browser"),
+        "A session's browser: start, stop, wipe, hand off, watch, frames",
+    ),
+    (
+        "events",
+        (f"/api/{API_VERSION}/events",) + _session_subtree("events"),
+        "The two streams — a session's run, and the app-wide session list — "
+        "replayable, never a poll",
+    ),
+    (
+        "models",
+        (f"/api/{API_VERSION}/models",) + _session_subtree("models", "model"),
+        "Which model runs: the catalogue, and a session's choice of it",
+    ),
+    (
+        "capabilities",
+        (f"/api/{API_VERSION}/capabilities", f"/api/{API_VERSION}/presets")
+        + _session_subtree("capabilities"),
+        "What a session may do: the picker's atoms, the saved sets, a "
+        "session's grant",
+    ),
+    (
+        "learnings",
+        (f"/api/{API_VERSION}/learnings",),
+        "Learned facts as proposals: accept, reject, restore, prune",
+    ),
+    (
+        "usage",
+        (f"/api/{API_VERSION}/usage",),
+        "State-volume byte meters — a report, never a limit",
+    ),
+    (
+        "panel",
+        ("/panel",),
+        "The web panel's action whitelist — not the phone's API",
+    ),
+    ("public", ("/healthz",), "Liveness: no session, no state"),
+)
+
+
+def surface_tag(path: str) -> str | None:
+    """The tag a URL belongs to — the longest prefix that claims it, so a
+    session's sub-tree answers to its feature — or None for a route outside
+    every surface (the SPA fallback, the docs): a route this table does not
+    know about yet, which the suite reports rather than groups by guess."""
+    best: tuple[int, str] | None = None
+    for tag, prefixes, _blurb in SURFACES:
+        for prefix in prefixes:
+            if path == prefix or path.startswith(f"{prefix}/"):
+                if best is None or len(prefix) > best[0]:
+                    best = (len(prefix), tag)
+    return best[1] if best else None
+
+
+def surface_tags() -> list[dict[str, str]]:
+    """The document's top-level tags, in the order the docs page groups
+    them — the same table in its plain form, so it cannot name a surface no
+    route carries."""
+    return [{"name": tag, "description": blurb} for tag, _prefixes, blurb in SURFACES]
+
+
+class _TaggedRoute(APIRoute):
+    """A route wears its surface's tag, decided where the route is made:
+    ``route_class`` is the router's own extension point, so a route added
+    later — by anyone — is tagged without anybody remembering to."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        tag = surface_tag(self.path)
+        if tag and not self.tags:
+            self.tags = [tag]
+
+
 def _read_only_flags(lc: Lifecycle, rows: list[SessionRow]) -> dict[str, bool]:
     """The listing's read-only verdicts, computed off the loop thread: a
     verdict reads the mount table and the config catalogue, and a proc/table
@@ -733,6 +861,7 @@ def build_app(app_state, cfg) -> FastAPI:
         title="servitor",
         version="0.1.0",
         lifespan=lifespan,
+        openapi_tags=surface_tags(),
         # every refusal this API makes is one shape, and the unhandled
         # handler answers the other; documented once here rather than six
         # times per route
@@ -746,6 +875,10 @@ def build_app(app_state, cfg) -> FastAPI:
             503: {"model": Detail},
         },
     )
+
+    # set before the first decorator below, so the routes declared under it
+    # are tagged by their URL and no decorator says so twice
+    app.router.route_class = _TaggedRoute
 
     @app.exception_handler(Exception)
     async def _unhandled(_request: Request, exc: Exception):

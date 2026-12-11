@@ -7,9 +7,11 @@ enough to build the app and export the schema — no guest, no state volume,
 no .env.
 
 The exported document describes the JSON exchange: routes, query/path
-params, request bodies, and the response of every 2xx. The response shapes
-are ``app.api.models`` — views of the payloads the producers build by hand,
-so the diff of this file is the review surface for a change to either half.
+params, request bodies, the response of every 2xx, and the surface each
+route belongs to (``app.api.app.SURFACES`` — a generated client groups by
+it). The response shapes are ``app.api.models`` — views of the payloads the
+producers build by hand, so the diff of this file is the review surface for
+a change to either half.
 What the models cannot describe is a stream or a byte body: those carry a
 media type (``text/event-stream``, a zip, a JPEG) and no schema. The
 websocket viewer has no OpenAPI medium at all; ``test_api_models`` pins its

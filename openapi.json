@@ -7,6 +7,9 @@
   "paths": {
     "/healthz": {
       "get": {
+        "tags": [
+          "public"
+        ],
         "summary": "Healthz",
         "operationId": "healthz_healthz_get",
         "responses": {
@@ -95,6 +98,9 @@
     },
     "/api/v1/usage": {
       "get": {
+        "tags": [
+          "usage"
+        ],
         "summary": "Usage",
         "description": "State-volume meters: bytes per area, per session, and the\nfilesystem totals. A report, never a limit.",
         "operationId": "usage_api_v1_usage_get",
@@ -184,6 +190,9 @@
     },
     "/api/v1/sessions": {
       "get": {
+        "tags": [
+          "sessions"
+        ],
         "summary": "List Sessions",
         "operationId": "list_sessions_api_v1_sessions_get",
         "responses": {
@@ -270,6 +279,9 @@
         }
       },
       "post": {
+        "tags": [
+          "sessions"
+        ],
         "summary": "Create Session",
         "operationId": "create_session_api_v1_sessions_post",
         "requestBody": {
@@ -378,6 +390,9 @@
     },
     "/api/v1/capabilities": {
       "get": {
+        "tags": [
+          "capabilities"
+        ],
         "summary": "Capabilities",
         "description": "The picker: the atoms and saved sets of the ACTIVE config version,\nand the prompt names it carries.",
         "operationId": "capabilities_api_v1_capabilities_get",
@@ -467,6 +482,9 @@
     },
     "/api/v1/presets": {
       "post": {
+        "tags": [
+          "capabilities"
+        ],
         "summary": "Save Preset",
         "description": "Save a capability set, validated against the ACTIVE catalogue.",
         "operationId": "save_preset_api_v1_presets_post",
@@ -576,6 +594,9 @@
     },
     "/api/v1/presets/{preset_id}": {
       "delete": {
+        "tags": [
+          "capabilities"
+        ],
         "summary": "Delete Preset",
         "description": "Drop a human's set; a shipped one is the config's to remove.",
         "operationId": "delete_preset_api_v1_presets__preset_id__delete",
@@ -686,6 +707,9 @@
     },
     "/api/v1/sessions/{sid}/capabilities": {
       "get": {
+        "tags": [
+          "capabilities"
+        ],
         "summary": "Session Capabilities",
         "description": "What this session was launched with.",
         "operationId": "session_capabilities_api_v1_sessions__sid__capabilities_get",
@@ -796,6 +820,9 @@
     },
     "/api/v1/sessions/{sid}": {
       "get": {
+        "tags": [
+          "sessions"
+        ],
         "summary": "Get Session",
         "operationId": "get_session_api_v1_sessions__sid__get",
         "parameters": [
@@ -905,6 +932,9 @@
     },
     "/api/v1/sessions/{sid}/prompt": {
       "post": {
+        "tags": [
+          "chat"
+        ],
         "summary": "Prompt",
         "operationId": "prompt_api_v1_sessions__sid__prompt_post",
         "parameters": [
@@ -1024,6 +1054,9 @@
     },
     "/api/v1/sessions/{sid}/steer": {
       "post": {
+        "tags": [
+          "chat"
+        ],
         "summary": "Steer",
         "operationId": "steer_api_v1_sessions__sid__steer_post",
         "parameters": [
@@ -1143,6 +1176,9 @@
     },
     "/api/v1/sessions/{sid}/follow-up": {
       "post": {
+        "tags": [
+          "chat"
+        ],
         "summary": "Follow Up",
         "operationId": "follow_up_api_v1_sessions__sid__follow_up_post",
         "parameters": [
@@ -1262,6 +1298,9 @@
     },
     "/api/v1/sessions/{sid}/abort": {
       "post": {
+        "tags": [
+          "chat"
+        ],
         "summary": "Abort",
         "operationId": "abort_api_v1_sessions__sid__abort_post",
         "parameters": [
@@ -1371,6 +1410,9 @@
     },
     "/api/v1/sessions/{sid}/probe": {
       "get": {
+        "tags": [
+          "sessions"
+        ],
         "summary": "Probe",
         "operationId": "probe_api_v1_sessions__sid__probe_get",
         "parameters": [
@@ -1490,6 +1532,9 @@
     },
     "/api/v1/sessions/{sid}/messages": {
       "get": {
+        "tags": [
+          "chat"
+        ],
         "summary": "Messages",
         "description": "Authoritative active-branch rows (messages plus the compaction\nmarkers between them): the UI's reattach base.\nThe SSE stream is the LIVE TAIL only \u2014 on load the client fetches\nhere and then follows events from the leaf; it never replays.\n\n``?want=`` projects the same bodies the stream projects (an unknown\ncategory is a 400, not a silent omission).",
         "operationId": "messages_api_v1_sessions__sid__messages_get",
@@ -1616,6 +1661,9 @@
     },
     "/api/v1/sessions/{sid}/fork": {
       "post": {
+        "tags": [
+          "sessions"
+        ],
         "summary": "Fork",
         "description": "Fork from a previous user message ('edit that message').\nDead process \u21d2 respawn first. An extension can cancel the fork:\nthen `forked` is false, `cancelled` is true, and nothing changed.",
         "operationId": "fork_api_v1_sessions__sid__fork_post",
@@ -1736,6 +1784,9 @@
     },
     "/api/v1/models": {
       "get": {
+        "tags": [
+          "models"
+        ],
         "summary": "Models Active",
         "description": "The active config version's catalog \u2014 what new sessions boot\namong.",
         "operationId": "models_active_api_v1_models_get",
@@ -1828,6 +1879,9 @@
     },
     "/api/v1/sessions/{sid}/models": {
       "get": {
+        "tags": [
+          "models"
+        ],
         "summary": "Models For",
         "description": "The catalog this session may be switched to \u2014 the config version\nit runs, never ``active`` (config reaches a session only at spawn).\nThe lower resolves on the loop thread (the registry is loop-bound);\nonly the file read is offloaded.",
         "operationId": "models_for_api_v1_sessions__sid__models_get",
@@ -1941,6 +1995,9 @@
     },
     "/api/v1/sessions/{sid}/model": {
       "post": {
+        "tags": [
+          "models"
+        ],
         "summary": "Set Model",
         "description": "Switch this session's model: the pair is checked against the\nsession's own catalog before the process is touched; a run in flight\nis not interrupted \u2014 pi applies the switch from the next request.",
         "operationId": "set_model_api_v1_sessions__sid__model_post",
@@ -2061,6 +2118,9 @@
     },
     "/api/v1/sessions/{sid}/stable": {
       "post": {
+        "tags": [
+          "sessions"
+        ],
         "summary": "Set Stable",
         "operationId": "set_stable_api_v1_sessions__sid__stable_post",
         "parameters": [
@@ -2180,6 +2240,9 @@
     },
     "/api/v1/sessions/{sid}/name": {
       "post": {
+        "tags": [
+          "sessions"
+        ],
         "summary": "Set Name",
         "description": "The human's name \u2014 final: it marks the row named, and the\nauto-namer never overrides it.",
         "operationId": "set_name_api_v1_sessions__sid__name_post",
@@ -2300,6 +2363,9 @@
     },
     "/api/v1/sessions/{sid}/autoname": {
       "post": {
+        "tags": [
+          "sessions"
+        ],
         "summary": "Autoname",
         "description": "The user left a session they never named: schedule the forked\nnamer. Fire-and-forget by design \u2014 the answer says only whether a\nrun was scheduled, and a naming failure is a log line, never an\nerror here.",
         "operationId": "autoname_api_v1_sessions__sid__autoname_post",
@@ -2410,6 +2476,9 @@
     },
     "/api/v1/sessions/{sid}/release": {
       "post": {
+        "tags": [
+          "sessions"
+        ],
         "summary": "Release",
         "operationId": "release_api_v1_sessions__sid__release_post",
         "parameters": [
@@ -2529,6 +2598,9 @@
     },
     "/api/v1/sessions/{sid}/browser": {
       "get": {
+        "tags": [
+          "browser"
+        ],
         "summary": "Browser Status",
         "operationId": "browser_status_api_v1_sessions__sid__browser_get",
         "parameters": [
@@ -2636,6 +2708,9 @@
         }
       },
       "post": {
+        "tags": [
+          "browser"
+        ],
         "summary": "Browser Ensure",
         "description": "Bring the session's browser up (idempotent: a browser already\nanswering on the slot's port is the browser, never re-spawned).",
         "operationId": "browser_ensure_api_v1_sessions__sid__browser_post",
@@ -2746,6 +2821,9 @@
     },
     "/api/v1/sessions/{sid}/browser/stop": {
       "post": {
+        "tags": [
+          "browser"
+        ],
         "summary": "Browser Stop",
         "operationId": "browser_stop_api_v1_sessions__sid__browser_stop_post",
         "parameters": [
@@ -2855,6 +2933,9 @@
     },
     "/api/v1/sessions/{sid}/browser/wipe": {
       "post": {
+        "tags": [
+          "browser"
+        ],
         "summary": "Browser Wipe",
         "description": "Stop the browser and delete this slot's durable profile \u2014 its saved\nlogins and credentials. The only path that removes a profile; a human\nact, for the day one of them rots.",
         "operationId": "browser_wipe_api_v1_sessions__sid__browser_wipe_post",
@@ -2965,6 +3046,9 @@
     },
     "/api/v1/sessions/{sid}/browser/handoff": {
       "post": {
+        "tags": [
+          "browser"
+        ],
         "summary": "Browser Handoff",
         "description": "The agent (or the UI) marks the browser as needing a human. It is a\nrow flag plus one app-wide event: a badge, not a queue \u2014 nothing here\npauses the run, and only a human clears it.",
         "operationId": "browser_handoff_api_v1_sessions__sid__browser_handoff_post",
@@ -3085,6 +3169,9 @@
     },
     "/api/v1/sessions/{sid}/browser/watch": {
       "post": {
+        "tags": [
+          "browser"
+        ],
         "summary": "Browser Watch",
         "description": "Start or stop the frames of the agent's tab. The ask is a viewer's\npreference; the stream is the session's \u2014 and there is no viewer\nidentity, so an off (which the UI sends only for the viewer's own\ntoggle) stops it for all, and off tears the DevTools connection down.\nMounting, hiding and unmounting send no off: a viewer that leaves is\nnot a viewer that refused, and the stream ends when its last\nsubscriber's stream closes.",
         "operationId": "browser_watch_api_v1_sessions__sid__browser_watch_post",
@@ -3205,6 +3292,9 @@
     },
     "/api/v1/sessions/{sid}/browser/frame/{seq}": {
       "get": {
+        "tags": [
+          "browser"
+        ],
         "summary": "Browser Frame",
         "description": "One frame, by the sequence a ``browser_frame`` event named. Two\nframes in RAM, never disk \u2014 a rolled-over seq is a 404 and the next\npointer is under a second away.",
         "operationId": "browser_frame_api_v1_sessions__sid__browser_frame__seq__get",
@@ -3325,6 +3415,9 @@
     },
     "/api/v1/sessions/{sid}/events": {
       "get": {
+        "tags": [
+          "events"
+        ],
         "summary": "Events",
         "description": "The session's live tail. Default lean: thinking, tool, and\ncompaction-summary bodies arrive only for a subscriber that asked\n(``?want=thinking,tools,compaction``); expanding a panel\nre-subscribes and the ring replays the bodies.",
         "operationId": "events_api_v1_sessions__sid__events_get",
@@ -3478,6 +3571,9 @@
     },
     "/api/v1/events": {
       "get": {
+        "tags": [
+          "events"
+        ],
         "summary": "Global Events",
         "description": "App-wide stream: lifecycle transitions and run state for every\nsession \u2014 what lets the sessions list follow reality on its own\nwithout polling.\n\n``?head=1`` (what the list screen uses) takes no replay: it wants\n\"did anything change?\"; a reconnect with Last-Event-ID resumes\nexactly where it stopped either way.\n\n``?kinds=a,b`` is a per-subscription view: this subscriber is\ndelivered only the named kinds (``gap`` rides whatever the view is\n\u2014 it is the stream's own resync frame, not a kind). The stream\nstill carries exactly GLOBAL_EVENTS \u2014 the view is a subset of the\ncontract, and an unknown kind is a 400 \u2014 ``gap`` excepted.",
         "operationId": "global_events_api_v1_events_get",
@@ -3632,6 +3728,9 @@
     },
     "/api/v1/sessions/{sid}/files": {
       "get": {
+        "tags": [
+          "files"
+        ],
         "summary": "List Files",
         "description": "The session's files: outbox artifacts + the human's uploads.\n\nETag/304 on the whole payload: an unchanged listing must not cost a\nphone the whole body again. The sweep also stamps `stable` and seeds\nthe server-side snapshot the deltas diff against.",
         "operationId": "list_files_api_v1_sessions__sid__files_get",
@@ -3745,6 +3844,9 @@
     },
     "/api/v1/sessions/{sid}/files/upload": {
       "post": {
+        "tags": [
+          "files"
+        ],
         "summary": "Upload",
         "description": "The one-shot: one stream, one part. Driven here, in the route,\nso the upload_id is at hand when it matters: a mid-body drop is not\nan abort \u2014 what landed is staged until its TTL. The 499 and its\nresume handle are best-effort; the resume path that never depends\non this response is the staged list (GET /staged).",
         "operationId": "upload_api_v1_sessions__sid__files_upload_post",
@@ -3874,6 +3976,9 @@
     },
     "/api/v1/sessions/{sid}/files/uploads/{name}": {
       "delete": {
+        "tags": [
+          "files"
+        ],
         "summary": "Delete Upload",
         "description": "Delete one upload (the human's own file, their call).\n\nResolution is the download's \u2014 escape-gated, symlink-gated, and\nbound to inodes the session's uid owns \u2014 so a delete can never reach\na byte a download could not. The manifest entry goes with it.",
         "operationId": "delete_upload_api_v1_sessions__sid__files_uploads__name__delete",
@@ -3991,6 +4096,9 @@
         }
       },
       "patch": {
+        "tags": [
+          "files"
+        ],
         "summary": "Rename Upload Route",
         "description": "Rename or move an upload, within the inbox (contained both ways,\nno symlink on either path, destination must not exist). ``to`` is a\nbare name or path, or ``uploads/<path>``; a leading slash or the\noutbox prefix is refused. The manifest entry moves with the file \u2014\nit is what proves the inode is the app's blob, so the two cannot\ndiverge.",
         "operationId": "rename_upload_route_api_v1_sessions__sid__files_uploads__name__patch",
@@ -4120,6 +4228,9 @@
     },
     "/api/v1/sessions/{sid}/files/outbox/{path}": {
       "delete": {
+        "tags": [
+          "files"
+        ],
         "summary": "Delete Outbox",
         "description": "Delete one artifact. Same resolution rules as its download.",
         "operationId": "delete_outbox_api_v1_sessions__sid__files_outbox__path__delete",
@@ -4237,6 +4348,9 @@
         }
       },
       "patch": {
+        "tags": [
+          "files"
+        ],
         "summary": "Rename Outbox Route",
         "description": "Rename or move an artifact inside the outbox (contained both\nways, no symlink on either path, destination must not exist).\n``to`` is a bare name or path (stays in the outbox) or\n``outbox/<path>``; a leading slash or the uploads prefix is refused.",
         "operationId": "rename_outbox_route_api_v1_sessions__sid__files_outbox__path__patch",
@@ -4366,6 +4480,9 @@
     },
     "/api/v1/sessions/{sid}/files/archive": {
       "get": {
+        "tags": [
+          "files"
+        ],
         "summary": "Archive Files",
         "description": "One file, a folder, a whole area, or an explicit list of any of\nthose (repeated ``path=`` \u2014 a multi-select download) as a ZIP,\nstreamed.\n\nBuilt from the gated listing and re-gated per entry, so it is exactly\nwhat the human can see \u2014 and nothing is written to disk first: an\narchive of a tree on a nearly full volume must not need room for the\narchive.",
         "operationId": "archive_files_api_v1_sessions__sid__files_archive_get",
@@ -4489,6 +4606,9 @@
     },
     "/api/v1/sessions/{sid}/staged": {
       "post": {
+        "tags": [
+          "files"
+        ],
         "summary": "Staged Create",
         "description": "Open a staged upload. The bytes may arrive over several requests \u2014\nor none of them, in which case the TTL sweep is the only thing that\nremoves it (a dropped socket is never an abort).",
         "operationId": "staged_create_api_v1_sessions__sid__staged_post",
@@ -4606,6 +4726,9 @@
         }
       },
       "get": {
+        "tags": [
+          "files"
+        ],
         "summary": "Staged List",
         "description": "What is staged right now \u2014 the resume list after a reload or a\nrestart, so a half-finished upload is finished, not repeated.",
         "operationId": "staged_list_api_v1_sessions__sid__staged_get",
@@ -4716,6 +4839,9 @@
     },
     "/api/v1/sessions/{sid}/staged/{upload_id}/chunk": {
       "put": {
+        "tags": [
+          "files"
+        ],
         "summary": "Staged Chunk",
         "description": "Append the body AT ``offset``.\n\nA 409 carries the server's size: the client resumes from there. It is\nnever a re-upload, and it is never a silent overwrite of bytes that\nalready landed.",
         "operationId": "staged_chunk_api_v1_sessions__sid__staged__upload_id__chunk_put",
@@ -4855,6 +4981,9 @@
     },
     "/api/v1/sessions/{sid}/staged/{upload_id}": {
       "delete": {
+        "tags": [
+          "files"
+        ],
         "summary": "Staged Cancel",
         "description": "Cancel \u2014 explicit, the only way a staged upload dies before its TTL.",
         "operationId": "staged_cancel_api_v1_sessions__sid__staged__upload_id__delete",
@@ -4974,6 +5103,9 @@
     },
     "/api/v1/sessions/{sid}/staged/{upload_id}/complete": {
       "post": {
+        "tags": [
+          "files"
+        ],
         "summary": "Staged Complete",
         "description": "Finish: hash what actually landed (over the whole file, never per\nchunk \u2014 see :mod:`app.delivery.upload`), then deliver it like any\nupload. The whole verify \u2192 deliver \u2192 drop runs under the part's\nappend lock (a chunk landing between the hash and the move would\nbreak the store's content address).",
         "operationId": "staged_complete_api_v1_sessions__sid__staged__upload_id__complete_post",
@@ -5093,6 +5225,9 @@
     },
     "/api/v1/sessions/{sid}/files/{path}": {
       "get": {
+        "tags": [
+          "files"
+        ],
         "summary": "Download",
         "operationId": "download_api_v1_sessions__sid__files__path__get",
         "parameters": [
@@ -5212,6 +5347,9 @@
     },
     "/api/v1/sessions/{sid}/files/keep": {
       "post": {
+        "tags": [
+          "files"
+        ],
         "summary": "Keep File",
         "description": "Keep a file beyond the session (the store-hop rationale is in\n:meth:`app.delivery.service.Delivery.keep`). ``body.path`` is addressed\nexactly like a download \u2014 a keep can only ever name a file the human\ncan already see and download \u2014 and the sha rides the file's own\ninode, looked up, never taken from the body.",
         "operationId": "keep_file_api_v1_sessions__sid__files_keep_post",
@@ -5332,6 +5470,9 @@
     },
     "/api/v1/sessions/{sid}/files/lib": {
       "post": {
+        "tags": [
+          "files"
+        ],
         "summary": "Save To Lib File",
         "description": "Save a file into the shared library (the store-hop rationale is in\n:meth:`app.delivery.service.Delivery.save_to_lib`). ``body.path`` is\naddressed exactly like a download \u2014 a save can only ever name a file\nthe human can already see and download. The bytes land under the\nstore's inode: the library-granted sessions' RO ``lib/`` mounts\nshow them the moment the link exists.",
         "operationId": "save_to_lib_file_api_v1_sessions__sid__files_lib_post",
@@ -5452,6 +5593,9 @@
     },
     "/api/v1/sessions/{sid}/files/attach": {
       "post": {
+        "tags": [
+          "files"
+        ],
         "summary": "Attach File",
         "description": "Give this session a file another session already has, or one the\nhuman kept (``from: \"keep\"``).\n\nThe target's inbox gets a link to the stored bytes and a manifest\nentry, so the agent finds it in ``./inbox`` exactly like an upload\n(see :meth:`app.delivery.service.Delivery.attach` for the store-hop\naccounting). The source is resolved through ITS OWN download gates.",
         "operationId": "attach_file_api_v1_sessions__sid__files_attach_post",
@@ -5572,6 +5716,9 @@
     },
     "/api/v1/files": {
       "get": {
+        "tags": [
+          "files"
+        ],
         "summary": "List Kept",
         "description": "Everything the human has kept, newest first \u2014 the durable shelf,\nacross sessions (this is what ``make pull`` mirrors host-side).\n\nETag/304 like the session's file listing: a revalidation that comes\nback unchanged costs ~200 bytes, not the whole shelf.",
         "operationId": "list_kept_api_v1_files_get",
@@ -5664,6 +5811,9 @@
     },
     "/api/v1/files/keep/{path}": {
       "get": {
+        "tags": [
+          "files"
+        ],
         "summary": "Download Kept",
         "operationId": "download_kept_api_v1_files_keep__path__get",
         "parameters": [
@@ -5772,6 +5922,9 @@
         }
       },
       "delete": {
+        "tags": [
+          "files"
+        ],
         "summary": "Delete Kept",
         "description": "Un-keep. The only way kept bytes are ever removed (nothing here\nexpires on its own).",
         "operationId": "delete_kept_api_v1_files_keep__path__delete",
@@ -5882,6 +6035,9 @@
     },
     "/api/v1/files/lib": {
       "get": {
+        "tags": [
+          "files"
+        ],
         "summary": "List Lib",
         "description": "The shared library (``lib/``), newest first. ETag/304 like the\nkept shelf.",
         "operationId": "list_lib_api_v1_files_lib_get",
@@ -5974,6 +6130,9 @@
     },
     "/api/v1/files/lib/{path}": {
       "get": {
+        "tags": [
+          "files"
+        ],
         "summary": "Download Lib File",
         "operationId": "download_lib_file_api_v1_files_lib__path__get",
         "parameters": [
@@ -6082,6 +6241,9 @@
         }
       },
       "delete": {
+        "tags": [
+          "files"
+        ],
         "summary": "Delete Lib File",
         "description": "Delete from the library. Repo-pushed files re-land on the next\nsync (the push is additive over UI saves); a file saved from the UI\nis gone for good.",
         "operationId": "delete_lib_file_api_v1_files_lib__path__delete",
@@ -6192,6 +6354,9 @@
     },
     "/api/v1/learnings": {
       "get": {
+        "tags": [
+          "learnings"
+        ],
         "summary": "List Learnings",
         "description": "The queue and the installed ledgers, in one ETag'd fetch.",
         "operationId": "list_learnings_api_v1_learnings_get",
@@ -6312,6 +6477,9 @@
     },
     "/api/v1/learnings/accept": {
       "post": {
+        "tags": [
+          "learnings"
+        ],
         "summary": "Accept Learnings",
         "description": "Install proposals into the library.",
         "operationId": "accept_learnings_api_v1_learnings_accept_post",
@@ -6421,6 +6589,9 @@
     },
     "/api/v1/learnings/reject": {
       "post": {
+        "tags": [
+          "learnings"
+        ],
         "summary": "Reject Learnings",
         "description": "Refuse proposals; the rows stay decided.",
         "operationId": "reject_learnings_api_v1_learnings_reject_post",
@@ -6530,6 +6701,9 @@
     },
     "/api/v1/learnings/restore": {
       "post": {
+        "tags": [
+          "learnings"
+        ],
         "summary": "Restore Learnings",
         "description": "A decision back to pending; undoing a published accept is prune.",
         "operationId": "restore_learnings_api_v1_learnings_restore_post",
@@ -6639,6 +6813,9 @@
     },
     "/api/v1/learnings/installed/{host}/{learning_id}": {
       "delete": {
+        "tags": [
+          "learnings"
+        ],
         "summary": "Prune Installed Learning",
         "description": "Drop one installed fact.",
         "operationId": "prune_installed_learning_api_v1_learnings_installed__host___learning_id__delete",
@@ -6758,6 +6935,9 @@
     },
     "/api/v1/sessions/{sid}/dialogs": {
       "get": {
+        "tags": [
+          "chat"
+        ],
         "summary": "List Dialogs",
         "description": "Pending extension dialogs (select/confirm/input/editor). The full\nrecord (title/options/prefill) is here; the SSE event is only the\nnotification. 409 when the process is dead \u2014 a dialog cannot\noutlive its child, so an empty list is the only answer.",
         "operationId": "list_dialogs_api_v1_sessions__sid__dialogs_get",
@@ -6868,6 +7048,9 @@
     },
     "/api/v1/sessions/{sid}/dialogs/{dialog_id}/answer": {
       "post": {
+        "tags": [
+          "chat"
+        ],
         "summary": "Answer Dialog",
         "description": "Answer a parked dialog: value (select/input/editor) or confirmed\n(confirm) or cancelled \u2014 the child unblocks and the run resumes.\nUnknown id \u21d2 404 (already answered, or resolved by the pi-side\ntimeout/abort and swept at the run's settle).",
         "operationId": "answer_dialog_api_v1_sessions__sid__dialogs__dialog_id__answer_post",
@@ -6997,6 +7180,9 @@
     },
     "/panel/sessions/{sid}/action": {
       "post": {
+        "tags": [
+          "panel"
+        ],
         "summary": "Panel Action",
         "operationId": "panel_action_panel_sessions__sid__action_post",
         "parameters": [
@@ -10699,5 +10885,51 @@
         "title": "ValidationError"
       }
     }
-  }
+  },
+  "tags": [
+    {
+      "name": "sessions",
+      "description": "The session itself: list, create, inspect, name, pin, fork, probe, release"
+    },
+    {
+      "name": "chat",
+      "description": "The conversation and the run behind it: the transcript, the controls, the dialogs a run parks on"
+    },
+    {
+      "name": "files",
+      "description": "Every byte in and out: a session's files and its resumable uploads, the kept shelf, the shared library"
+    },
+    {
+      "name": "browser",
+      "description": "A session's browser: start, stop, wipe, hand off, watch, frames"
+    },
+    {
+      "name": "events",
+      "description": "The two streams \u2014 a session's run, and the app-wide session list \u2014 replayable, never a poll"
+    },
+    {
+      "name": "models",
+      "description": "Which model runs: the catalogue, and a session's choice of it"
+    },
+    {
+      "name": "capabilities",
+      "description": "What a session may do: the picker's atoms, the saved sets, a session's grant"
+    },
+    {
+      "name": "learnings",
+      "description": "Learned facts as proposals: accept, reject, restore, prune"
+    },
+    {
+      "name": "usage",
+      "description": "State-volume byte meters \u2014 a report, never a limit"
+    },
+    {
+      "name": "panel",
+      "description": "The web panel's action whitelist \u2014 not the phone's API"
+    },
+    {
+      "name": "public",
+      "description": "Liveness: no session, no state"
+    }
+  ]
 }
