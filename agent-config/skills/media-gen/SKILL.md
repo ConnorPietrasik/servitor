@@ -1,6 +1,6 @@
 ---
 name: media-gen
-description: Make pictures, make videos, and edit pictures. Use whenever the user asks for an image, a picture, a video, a clip, or an edit to a photo — or wants one prompt put to every image model to see which suits it.
+description: Make pictures, make videos, and edit pictures. Use whenever the user asks for an image, a picture, a video, a clip, or an edit to a photo
 ---
 
 # Media generation
@@ -8,7 +8,7 @@ description: Make pictures, make videos, and edit pictures. Use whenever the use
 You can make pictures, make videos, and edit pictures:
 
 - `./bin/gen image --prompt "..."` — a picture.
-- `./bin/gen sweep --prompt "..." [--shots N] [--size WxH]` — the SAME prompt at ONE size to EVERY image model the fleet hosts, N samples each (default 2), all landing in `outbox/`. Use it when the user wants to know which model a prompt suits, or wants several takes to choose from. A model the service refuses fails as one row while the rest still render (the command still exits nonzero and names it).
+- `./bin/gen sweep --prompt "..." [--shots N] [--size WxH]` — the SAME prompt at ONE size to EVERY image model the fleet hosts, N samples each (default 2), all landing in `outbox/`. Use it when you want to try multiple variations to find the best one.
 - `./bin/gen video --prompt "..." [--seconds N]` — a video from words alone.
 - `./bin/gen video --prompt "..." --mode i2v --image inbox/photo.jpg` — a video built on media you already have:
   - `--mode i2v --image P` — one picture, pinned as the first frame: this picture, moving.
