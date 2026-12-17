@@ -89,11 +89,12 @@ The list with rationale is DESIGN.md. The ones that bite code changes:
   "A capability set is a launch-line boundary, set at creation")
 - **A build never predates its own gate.** The image's app venv is installed
   from `pyproject.toml` (never a parallel hand-maintained pip line; the agent
-  toolkit's venv is separate and outside this contract), and its record goes
-  into the manifest: `update.sh` refuses an image whose record fails the
-  current pyproject, `sync.sh` refuses to stage a restart for a tree that does
-  not import under the guest's venv. The deployed world is always one the
-  repo's contract describes (DESIGN.md, "A build never predates its own gate").
+  has no venv — its python is the image's, its libraries are Arch packages in
+  `deploy/guest/pins.json`), and its record goes into the manifest:
+  `update.sh` refuses an image whose record fails the current pyproject,
+  `sync.sh` refuses to stage a restart for a tree that does not import under
+  the guest's venv. The deployed world is always one the repo's contract
+  describes (DESIGN.md, "A build never predates its own gate").
 - **A browser is a slot resource, and its profile is durable.** One headed
   chromium per session, started **as the slot uid** — `release()`'s uid kill
   is the only cleanup path, and stop finds the stack by uid plus argv even

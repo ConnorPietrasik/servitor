@@ -1,5 +1,4 @@
 Add SearXNG integration
 Maybe a more general memory system?
-Add Pillow
 Add thumbnails for images in the outbox
 Add a skill / tool for the agent to show me the image directly (+ easy download from that)

@@ -207,6 +207,9 @@ read -r -a PKGS <<< "$PACKAGES"
 # terminal.
 pacman -Syu --noconfirm --needed "${PKGS[@]}" > /tmp/pacman.log 2>&1 \
   || { tail -30 /tmp/pacman.log; exit 1; }
+# the agent's python is this interpreter: a library that installs but does not
+# import is an ImportError inside a session, found by the party who cannot fix it
+/usr/bin/python3 -c "import PIL, numpy"
 pacman -Qq > /tmp/pkglist.txt
 CHROOT_EOF
 cp "$WORK/chroot-packages.sh" "$WORK/disk/chroot-packages.sh"
@@ -307,18 +310,12 @@ PYEOF
 python -c 'import sys; v = sys.version_info; print(f"{v.major}.{v.minor}.{v.micro}")' \
     > /tmp/python-version.txt
 # toolkit: root-owned 0755, a plain directory (the overlay lower), and NO
-# context files at its root (doctor asserts this). The toolkit is the
-# LOWER of every session's workdir overlay, so the agent sees bin/python
-# (the venv python — the sole toolkit entry that differs from /usr/bin,
-# by Pillow/numpy) as ./bin/python in its working directory: /opt/toolkit
-# is NOT on the agent's PATH, and bare python is /usr/bin/python. Every
-# other tool resolves via /usr/bin, which is already on the agent's PATH.
-# A new packaged tool is a pins.json + SYSTEM.md change; a new Python library
-# goes on the pip line below (uv comes from the Arch package, not here).
+# context files at its root (doctor asserts this). It carries no interpreter:
+# the agent's python is the image's, its libraries are Arch packages, and
+# /opt/toolkit is NOT on the agent's PATH — every tool it runs resolves via
+# /usr/bin. A new packaged tool or Python library is a pins.json + SYSTEM.md
+# change, never a pip line (Arch marks its site-packages EXTERNALLY-MANAGED).
 mkdir -p /opt/toolkit/bin
-python -m venv /opt/toolkit/.venv
-/opt/toolkit/.venv/bin/pip install --no-cache-dir --disable-pip-version-check --quiet pillow numpy
-ln -sf /opt/toolkit/.venv/bin/python /opt/toolkit/bin/python
 chmod 0755 /opt/toolkit
 # slot users, fixed uids, 0700 homes: slot0 (uid 9000) is the DOCTOR PROBE
 # slot — outside the app's pool (SLOT_NAMES = slot1-16), so the app's
@@ -361,8 +358,8 @@ cp "$WORK/chroot-setup.sh" "$WORK/disk/chroot-setup.sh"
 cp "$REPO/deploy/venv_contract.py" "$WORK/disk/tmp/venv_contract.py"
 env LC_ALL=C TZ=UTC chroot "$WORK/disk" /usr/bin/bash /chroot-setup.sh < /dev/null
 # the toolkit's gen CLI (media generation — the agent's only media surface):
-# stdlib-only, so it runs under the guest's system python; baked from the
-# repo, so it is part of the image contract (the artifact gate below
+# stdlib + Arch packages only, so it runs under the guest's system python;
+# baked from the repo, so it is part of the image contract (the artifact gate below
 # certifies it). The toolkit is the RO lower, so the agent can run it,
 # never rewrite it.
 install -m 0755 "$REPO/deploy/guest/toolkit/gen.py" "$WORK/disk/opt/toolkit/bin/gen"

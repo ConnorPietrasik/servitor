@@ -2,9 +2,9 @@
 """Media gen CLI — pictures, video, picture edits, and image-model sweeps via
 the panel's gen service (the panel-api machine gen surface).
 
-Stdlib only: this runs under whatever python the session's PATH gives it
-(the toolkit is not a venv consumer), so nothing here may import a package
-pip installed.
+It runs under the session's own python — the image's, not a venv — whose
+libraries are the stdlib plus Arch packages and nothing pip installed, so
+nothing here may import outside that set.
 
 Config (env, fail closed — both ride the pi subprocess env, never argv):
   SERVITOR_GEN_BASE_URL  the machine surface base (…/machine/gen)
