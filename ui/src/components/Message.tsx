@@ -3,6 +3,7 @@ import type { MouseEvent as RMouseEvent } from "react";
 import type { Msg, ToolCall, ToolImage } from "../types";
 import { charCount, fmtBytes } from "../format";
 import { manifestFor } from "../blocks";
+import Tail from "./Tail";
 
 interface Props {
   m: Msg;
@@ -85,8 +86,15 @@ export default function Message({
   // one thinking panel: its own toggle (keyed by the thinking-block
   // ordinal), its slice of the accumulator when it streamed, `size` (its
   // own manifest chars, or the message total on the fallback path)
-  // when the projection withheld it
-  const renderThinking = (key: string, block: number, body: string, size: number) => {
+  // when the projection withheld it, and whether its body is still
+  // growing (follow the tail: the panel must not make the human scroll)
+  const renderThinking = (
+    key: string,
+    block: number,
+    body: string,
+    size: number,
+    follow: boolean,
+  ) => {
     const omitted = !!m.thinking_omitted;
     if (!body && !omitted) return null; // an empty part carries nothing
     const chars = size;
@@ -101,7 +109,9 @@ export default function Message({
         </button>
         {thinkingOpen(block) &&
           (body ? (
-            <pre className="thinking-body">{body}</pre>
+            <Tail className="thinking-body" follow={follow}>
+              {body}
+            </Tail>
           ) : (
             <div className="muted sm thinking-body">
               {chars
@@ -146,7 +156,15 @@ export default function Message({
       if (b.kind === "thinking") {
         const body = m.thinking.slice(thinkAt, thinkAt + b.chars);
         thinkAt += b.chars;
-        const el = renderThinking(`th-${i}`, thinkBlock, body, b.chars);
+        // only the LAST block can still be filling: a part after it has
+        // started (so thinking closed) or the message ended
+        const el = renderThinking(
+          `th-${i}`,
+          thinkBlock,
+          body,
+          b.chars,
+          streaming && i === manifest!.length - 1,
+        );
         thinkBlock++;
         return el;
       }
@@ -181,7 +199,7 @@ export default function Message({
             </div>
           )}
           {m.role === "assistant" &&
-            renderThinking("th", 0, m.thinking, m.thinking_chars ?? 0)}
+            renderThinking("th", 0, m.thinking, m.thinking_chars ?? 0, streaming)}
           {(m.role === "user" || m.role === "assistant") &&
             renderText("bubble", m.text, true)}
         </>
@@ -259,18 +277,24 @@ function ToolLine({
           {live?.durationMs != null ? ` ${Math.round(live.durationMs)}ms` : ""}
         </span>
       </button>
+      {/* args arrive whole with the call: they open at the top, where the
+          command starts */}
       {open && (
-        <pre className="tool-args">
+        <Tail className="tool-args">
           {shown ||
             (argsOmitted
               ? `args (${argChars} chars) — ${withheldNote(
                   streaming && live?.status !== "running",
                 )}`
               : "(no args)")}
-        </pre>
+        </Tail>
       )}
+      {/* the one body that grows while the row is on screen: the running
+          tool's output, streamed a chunk per tick */}
       {live?.status === "running" && live.result ? (
-        <pre className="tool-partial">{live.result}</pre>
+        <Tail className="tool-partial" follow>
+          {live.result}
+        </Tail>
       ) : null}
       {open && live?.images?.length ? <ToolImages imgs={live.images} /> : null}
     </div>
@@ -318,12 +342,14 @@ function ToolResult({
         <>
           {images && images.length > 0 && <ToolImages imgs={images} />}
           {/* an image-only output has no text body: the panel is the
-              pictures, not an empty box under them */}
+              pictures, not an empty box under them. A settled output
+              opens at the top and follows only if the human scrolled it
+              to the tail */}
           {(text || absent) && (
-            <pre className="tool-body">
+            <Tail className="tool-body">
               {text}
               {absent && `${size} chars — ${withheldNote(streaming)}`}
-            </pre>
+            </Tail>
           )}
         </>
       )}

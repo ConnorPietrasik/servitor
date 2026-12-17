@@ -478,6 +478,7 @@ a {
   color: #b7a8dd;
   max-height: 300px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .mini-btn {
@@ -539,6 +540,7 @@ a {
   padding: 8px;
   max-height: 220px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .tool-result {
