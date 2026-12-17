@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Media gen CLI — pictures, video, and picture edits via the panel's gen
-service (the panel-api machine gen surface).
+"""Media gen CLI — pictures, video, picture edits, and image-model sweeps via
+the panel's gen service (the panel-api machine gen surface).
 
 Stdlib only: this runs under whatever python the session's PATH gives it
 (the toolkit is not a venv consumer), so nothing here may import a package
@@ -25,6 +25,12 @@ doors are mirrored locally to fail fast; the server is the authority):
     own aspect at the default area (a landscape keyframe is not squashed);
   - a job takes at most 10 pictures (16 MiB each) and 3 clips (32 MiB each),
     mirrored;
+  - `sweep` fans ONE text-to-image prompt out to every image model the fleet
+    hosts (`shots` samples each, default 2 — the server's): no media, no
+    video, no edit — a sweep compares models at ONE frame, so it takes no
+    pictures and never names a model. The server's answer is a row per
+    (model, shot): a refused model is that row's error while the rest queue,
+    and a sweep that queued nothing is the server's 400;
   - the default destination is the session workdir's outbox/ (this file's
     grandparent — the toolkit is the workdir's RO lower), never the cwd:
     a scratch-subdir cwd would divert the artifact off the delivery outbox;
@@ -34,9 +40,11 @@ doors are mirrored locally to fail fast; the server is the authority):
     timeout of our own: the session's bash has no default timeout, and a
     job's clock is server-side.
 
-Exit codes: 0 artifact saved · 1 local error (env, files, shape, bad
+Exit codes: 0 every artifact saved · 1 local error (env, files, shape, bad
 args) · 2 server error (create rejected, job failed/canceled, auth,
-unreachable). argparse's own usage errors exit 1, not its default 2: 2 is
+unreachable) — a sweep or a batch `wait` exits nonzero when ANY row
+failed, even where the rest saved: 2 if any failure was server-side,
+else 1. argparse's own usage errors exit 1, not its default 2: 2 is
 the server's code, and a typo is a local failure like any other.
 """
 from __future__ import annotations
@@ -60,7 +68,9 @@ from typing import NoReturn
 DEFAULT_SIDE = 512  # the fast default square (image + video); an edit: no size
 DEFAULT_SIZE = f"{DEFAULT_SIDE}x{DEFAULT_SIDE}"
 DEFAULT_AREA = DEFAULT_SIDE * DEFAULT_SIDE  # the keyframe fit keeps this area
+DEFAULT_SHOTS = 2  # a sweep's samples per model — the server's own default
 POLL_SECS = 5.0  # the engine ticks at ≤5 s; the job's clock is server-side
+BLIP_REANNOUNCE = 12  # a poll stuck on one error re-announces ~a minute, never silently
 REQ_TIMEOUT = 30  # per-request socket timeout — a transport hang guard, never a job timeout
 TERMINAL = ("completed", "failed", "canceled")
 SIZE_RE = re.compile(r"^\d{2,4}x\d{2,4}$")  # the server's shape (WIDTHxHEIGHT)
@@ -96,11 +106,13 @@ MAX_ASPECT = 4.0  # fitted frames are capped at 4:1; beyond, the default stands
 
 
 class GenError(Exception):
-    """A failure with a ready message. code: 1 local, 2 server-side."""
+    """A failure with a ready message. code: 1 local, 2 server-side;
+    status: the HTTP status behind a server error (None = transport)."""
 
-    def __init__(self, message: str, code: int = 2) -> None:
+    def __init__(self, message: str, code: int = 2, status: int | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.status = status
 
 
 class _Parser(argparse.ArgumentParser):
@@ -144,7 +156,7 @@ def _http(method: str, base: str, path: str, payload: dict | None = None):
             raise GenError(
                 "the gen service rejected the key (401) — OMNISSIAH_API_KEY "
                 "does not match the panel's machine door",
-                2,
+                2, status=401,
             ) from None
         detail = ""
         try:
@@ -152,7 +164,7 @@ def _http(method: str, base: str, path: str, payload: dict | None = None):
             detail = body.get("detail", "") if isinstance(body, dict) else str(body)
         except Exception:
             pass
-        raise GenError(f"{e.code} on {method} {path}: {detail or e.reason}", 2) from None
+        raise GenError(f"{e.code} on {method} {path}: {detail or e.reason}", 2, status=e.code) from None
     except urllib.error.URLError as e:
         raise GenError(f"cannot reach the gen service at {base}: {e.reason}", 2) from None
     except (ValueError, TimeoutError, OSError) as e:
@@ -308,6 +320,36 @@ def _submit(base: str, kind: str, prompt: str, size: str | None,
     return job
 
 
+def _sweep_submit(base: str, prompt: str, size: str | None, shots: int) -> dict:
+    """POST /sweep — one job's ask fanned out. No model (the fleet's own
+    image list decides), no media (a sweep is text to image; edits are not
+    swept), and ONE typed frame that rides to every row — a per-model frame
+    would answer "which size" instead of "which model". The answer is a row
+    per (model, shot): a queued job, or a model's refusal as that row's
+    error. A sweep that queued NOTHING is a 400 — _http raises it."""
+    if size is not None and not SIZE_RE.match(size):
+        raise GenError(f"--size: want WxH like 1344x768 (got {size!r})", 1)
+    if shots < 1:
+        raise GenError("--shots: want at least 1 (no samples, no sweep)", 1)
+    body = {
+        "prompt": prompt,
+        "enhance": True,  # always: a loud 400 if unconfigured, never a silent flat prompt
+        "params": {"size": size or DEFAULT_SIZE},  # the fast default, ONE frame for all
+        "models": [],  # empty = every image model the fleet hosts
+        "shots": shots,
+    }
+    _status, blob, _ctype = _http("POST", base, "/sweep", body)
+    try:
+        out = json.loads(blob)
+    except json.JSONDecodeError:
+        raise GenError("the sweep returned a malformed answer", 2) from None
+    if not isinstance(out, dict) or not out.get("sweep") or not isinstance(out.get("results"), list):
+        raise GenError("the sweep returned a malformed answer", 2) from None
+    if not out["results"]:
+        raise GenError("the sweep queued nothing — no rows to compare", 2)
+    return out
+
+
 def _job(base: str, jid: str) -> dict:
     _status, blob, _ctype = _http("GET", base, f"/jobs/{urllib.parse.quote(jid)}")
     try:
@@ -319,30 +361,66 @@ def _job(base: str, jid: str) -> dict:
     return job
 
 
-def _wait(base: str, jid: str, current: dict | None = None) -> dict:
-    """Block until the job is terminal — no clock of our own (the session's
-    bash has no default timeout; the job's clock is server-side). A killed
-    wait re-attaches with `gen wait <id>`; the job keeps running either way.
-    ``current`` seeds the loop with a record already in hand (the create or
-    the re-attach probe), so its first state is seen without an extra GET."""
-    last: tuple | None = None
-    while True:
-        job = current if current is not None else _job(base, jid)
-        current = None
+def _await_all(base: str, jobs: dict[str, dict]) -> dict[str, dict]:
+    """Walk records to terminal — ONE POLL PASS over every job per tick, so a
+    batch never serializes the clock. A handle may carry NO record yet (a
+    blipped seed fetch): its first GET supplies one. There is deliberately no
+    timeout of our own (the job's clock is server-side), and a transport blip
+    is not the job's failure either: the job keeps its handle and the next
+    pass retries, so only a definite answer (401 the key, 404 the record) ends
+    a job here; a poll stuck on one error re-announces every BLIP_REANNOUNCE
+    passes, never silently. A killed wait re-attaches with `gen wait <id>`;
+    the jobs keep running. Returns one record per id — the last seen, terminal
+    or failed."""
+    pending = dict(jobs)
+    finals: dict[str, dict] = {}
+    marks: dict[str, tuple] = {}
+    blips: dict[str, int] = {}  # consecutive poll failures per job
+
+    def report(jid: str, job: dict) -> None:
         state = job.get("state")
-        progress = job.get("progress")
-        mark = (state, progress)
-        if mark != last:
-            line = f"job={jid} state={state}"
-            if progress is not None:
-                line += f" progress={progress}"
-            if state == "queued" and job.get("error"):
-                line += f" — {job['error']}"  # a QUEUED job's error is its wait reason
-            print(line, file=sys.stderr, flush=True)
-            last = mark
-        if state in TERMINAL:
-            return job
-        time.sleep(POLL_SECS)
+        mark = (state, job.get("progress"))
+        if marks.get(jid) == mark:
+            return
+        line = f"job={jid} state={state}"
+        if job.get("progress") is not None:
+            line += f" progress={job['progress']}"
+        if state == "queued" and job.get("error"):
+            line += f" — {job['error']}"  # a QUEUED job's error is its wait reason
+        print(line, file=sys.stderr, flush=True)
+        marks[jid] = mark
+
+    while pending:
+        for jid in list(pending):
+            rec = pending[jid]
+            if "state" in rec:  # a record-less handle has nothing to report — the GET below is its first look
+                report(jid, rec)
+                if rec.get("state") in TERMINAL:
+                    finals[jid] = rec
+                    del pending[jid]
+                    continue
+            try:
+                job = _job(base, jid)
+            except GenError as e:
+                if e.status in (401, 404):
+                    finals[jid] = {"id": jid, "state": "poll failed", "error": str(e)}
+                    del pending[jid]
+                    continue
+                blips[jid] = n = blips.get(jid, 0) + 1
+                if n == 1 or n % BLIP_REANNOUNCE == 0:
+                    note = "" if n == 1 else f" ({n} in a row)"
+                    print(f"job={jid} — poll failed{note}, the job keeps running: {e}",
+                          file=sys.stderr, flush=True)
+                continue
+            blips.pop(jid, None)
+            pending[jid] = job
+            report(jid, job)  # the fresh record is seen THIS pass, not a tick late
+            if job.get("state") in TERMINAL:
+                finals[jid] = job
+                del pending[jid]
+        if pending:
+            time.sleep(POLL_SECS)
+    return finals
 
 
 def _sniff_ext(blob: bytes, ctype: str) -> str:
@@ -378,8 +456,10 @@ def _mode_tag(job: dict) -> str:
     return f" mode={mode}" if mode else ""
 
 
-def _finish(base: str, job: dict, out: str | None) -> None:
-    """Terminal job → the artifact in outbox (or --out) + one JSON line."""
+def _finish(base: str, job: dict, out: str | None, stem: str | None = None) -> None:
+    """Terminal job → the artifact in outbox (or --out) + one JSON line.
+    ``stem`` overrides the default file name's stem (a sweep names the model
+    beside the job id)."""
     jid = job["id"]
     state = job.get("state")
     if state != "completed":
@@ -391,7 +471,7 @@ def _finish(base: str, job: dict, out: str | None) -> None:
     _status, blob, ctype = _http("GET", base, f"/jobs/{jid}/content")
     if out is None:
         # the default anchors to the workdir (never the cwd) — see _workdir
-        dest = str(_workdir() / "outbox" / f"{jid}{_sniff_ext(blob, ctype)}")
+        dest = str(_workdir() / "outbox" / f"{stem or jid}{_sniff_ext(blob, ctype)}")
     else:
         dest = out
     try:
@@ -414,7 +494,90 @@ def _finish(base: str, job: dict, out: str | None) -> None:
         result["mode"] = job["cond"]["mode"]
     if job.get("enhanced_prompt"):
         result["enhanced_prompt"] = job["enhanced_prompt"]
+    if job.get("sweep"):
+        result["sweep"] = job["sweep"]  # the fan-out this record is one row of
     print(json.dumps(result), flush=True)
+
+
+def _model_slug(name: object) -> str:
+    """A model name as a filename fragment ("Flux.2 [schnell]" →
+    Flux-2-schnell): the sweep's answer IS the model, so the artifact's name
+    should carry it (case and all — the panel's display name is the key the
+    human reads) — the comparison reads off the outbox alone."""
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", str(name or "")).strip("-")
+    return slug or "model"
+
+
+def _run_sweep(base: str, prompt: str, size: str | None, shots: int) -> None:
+    """Queue the fan-out, walk every row to its artifact, and print one JSON
+    line per row plus a summary. A row that fails (a refusal at create, a job
+    that ended non-completed) does NOT strand the rest — they are ordinary
+    jobs with their own re-attach handle — but a sweep with a failed row is
+    not a clean 0: 2 if any failure was server-side, else 1 (batch `wait`'s
+    rule)."""
+    out = _sweep_submit(base, prompt, size, shots)
+    sweep_id = out["sweep"]
+    rows = out["results"]
+    models = out.get("models") or []
+    print(f"sweep={sweep_id} rows={len(rows)} shots={out.get('shots', shots)}",
+          file=sys.stderr, flush=True)
+    failed: list[dict] = []
+    local_only = True  # every failure so far is a local one — the exit follows batch `wait`
+    # every handle is saved and printed BEFORE any wait: a killed sweep
+    # still leaves the re-attach handles in the transcript
+    meta: dict[str, tuple[int, object]] = {}  # job id → (row, model), row order
+    jobs: dict[str, dict] = {}                # job id → the sweep's own record
+    for i, row in enumerate(rows, 1):
+        model = row.get("model")
+        job = row.get("job")
+        tag = f"row={i}/{len(rows)} model={model}"
+        if not row.get("ok"):
+            error = row.get("error") or "the sweep queued nothing for this model"
+            failed.append({"model": model, "error": error})
+            local_only = False
+            print(f"{tag} — refused: {error}", file=sys.stderr, flush=True)
+            continue
+        if not isinstance(job, dict) or not job.get("id"):
+            error = row.get("error") or "the row carried no job record"
+            failed.append({"model": model, "error": error})
+            local_only = False
+            print(f"{tag} — no job: {error}", file=sys.stderr, flush=True)
+            continue
+        print(f"job={job['id']} {tag}", file=sys.stderr, flush=True)
+        meta[job["id"]] = (i, model)
+        jobs[job["id"]] = job
+    finals = _await_all(base, jobs)
+    completed = 0
+    for jid, (i, model) in meta.items():  # already in row order
+        job = finals[jid]
+        tag = f"row={i}/{len(rows)} model={model}"
+        if job.get("state") != "completed":
+            error = f"job did not complete: {job.get('state')}"
+            if job.get("error"):
+                error += f" — {job['error']}"
+            failed.append({"model": model, "id": jid, "error": error})
+            local_only = False
+            print(f"{tag} — {error}", file=sys.stderr, flush=True)
+            continue
+        try:
+            _finish(base, job, None, stem=f"{jid}-{_model_slug(model)}")
+        except GenError as e:
+            failed.append({"model": model, "id": jid, "error": str(e)})
+            local_only = local_only and e.code == 1
+            print(f"{tag} — {e}", file=sys.stderr, flush=True)
+            continue
+        completed += 1
+    print(json.dumps({
+        "sweep": sweep_id,
+        "models": models,
+        "shots": out.get("shots", shots),
+        "rows": len(rows),
+        "completed": completed,
+        "failed": failed,
+    }), flush=True)
+    if failed:
+        raise GenError(f"{len(failed)} of {len(rows)} row(s) did not complete",
+                       2 if not local_only else 1)
 
 
 def _status_view(base: str, jid: str | None) -> None:
@@ -450,8 +613,9 @@ def _status_view(base: str, jid: str | None) -> None:
 def main(argv: list[str] | None = None) -> int:
     p = _Parser(
         prog="gen",
-        description="Make pictures and video, or edit pictures, via the panel "
-                    "gen service. Output lands in outbox/ (or --out).",
+        description="Make pictures and video, or edit pictures, or sweep one prompt across "
+                    "every image model, via the panel gen service. Output lands in outbox/ "
+                    "(or --out).",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -460,6 +624,15 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--size", default=None,
                     help=f"WxH like 1344x768 (default {DEFAULT_SIZE} — fast; bigger is slower)")
     sp.add_argument("--out", default=None, help="destination file (default outbox/<job-id><ext>)")
+
+    sp = sub.add_parser("sweep", help="the same prompt to EVERY image model — which model a prompt suits")
+    sp.add_argument("--prompt", required=True, help="what to make, in plain words")
+    sp.add_argument("--size", default=None,
+                    help=f"WxH like 1344x768 (default {DEFAULT_SIZE} — fast; bigger is slower; one "
+                         "frame for every model — a per-model frame would compare sizes, not models)")
+    sp.add_argument("--shots", type=int, default=DEFAULT_SHOTS,
+                    help=f"samples per model (default {DEFAULT_SHOTS} — one render cannot tell a "
+                         "weak model from an unlucky seed)")
 
     sp = sub.add_parser("video", help="make a video, from words alone or from media")
     sp.add_argument("--prompt", required=True, help="what to make, in plain words")
@@ -485,8 +658,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="mask for the FIRST picture (same size as it)")
     sp.add_argument("--out", default=None, help="destination file (default outbox/<job-id><ext>)")
 
-    sp = sub.add_parser("wait", help="wait for a job and save its artifact (re-attach)")
-    sp.add_argument("job", help="the job id (job-000123)")
+    sp = sub.add_parser("wait", help="wait for jobs and save their artifacts (re-attach)")
+    sp.add_argument("job", nargs="+", help="the job id(s) (job-000123) — all at once")
     sp.add_argument("--out", default=None, help="destination file (default outbox/<job-id><ext>)")
 
     sp = sub.add_parser("status", help="show one job, or the recent queue")
@@ -505,10 +678,34 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "status":
             _status_view(base, args.job)
         elif args.cmd == "wait":
-            job = _job(base, args.job)
-            if job.get("state") not in TERMINAL:
-                job = _wait(base, args.job, job)
-            _finish(base, job, args.out)
+            if len(args.job) > 1 and args.out:
+                raise GenError("--out names one file — wait one job at a time", 1)
+            records: dict[str, dict] = {}
+            bad: list[GenError] = []
+            for jid in dict.fromkeys(args.job):  # a repeated id is one job, not two
+                try:
+                    records[jid] = _job(base, jid)
+                except GenError as e:
+                    if e.status in (401, 404):
+                        bad.append(e)  # a definite answer — the key or the record is gone; _await_all would end it too
+                    else:
+                        records[jid] = {"id": jid}  # a blip is not a verdict: _await_all retries the fetch, the job is never dropped
+            finals = _await_all(base, records)
+            for jid in dict.fromkeys(args.job):  # finish in the caller's order, not completion order
+                if jid in finals:
+                    try:
+                        _finish(base, finals[jid], args.out)
+                    except GenError as e:
+                        bad.append(e)
+            if bad:
+                if len(args.job) == 1:
+                    raise bad[0]
+                for e in bad:
+                    print(f"gen: {e}", file=sys.stderr, flush=True)
+                raise GenError(f"{len(bad)} job(s) did not finish",
+                               2 if any(e.code == 2 for e in bad) else 1)
+        elif args.cmd == "sweep":
+            _run_sweep(base, args.prompt, args.size, args.shots)
         else:
             pictures = [_read_media(x, "picture") for x in getattr(args, "image", [])]
             clips = [_read_media(x, "clip") for x in getattr(args, "clip", [])]
@@ -530,7 +727,7 @@ def main(argv: list[str] | None = None) -> int:
             # the id is the re-attach handle: print it BEFORE waiting, so a
             # killed call still leaves it in the transcript
             print(f"job={job['id']}", file=sys.stderr, flush=True)
-            job = _wait(base, job["id"], job)
+            job = _await_all(base, {job["id"]: job})[job["id"]]
             _finish(base, job, args.out)
     except GenError as e:
         print(f"gen: {e}", file=sys.stderr, flush=True)

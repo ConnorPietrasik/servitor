@@ -1,15 +1,16 @@
 """Unit: the toolkit's gen CLI (deploy/guest/toolkit/gen.py) against a mock
 of the panel-api machine gen surface.
 
-The mock implements the four /machine/gen routes (create POST /jobs, list
-GET /jobs, record GET /jobs/<id>, content GET /jobs/<id>/content —
-panel-api/main.py, the machine_gen router) with a tiny per-job state
-machine: a created job walks the state plan on each GET (queued → running
-→ completed by default), a QUEUED job's error carries a wait reason,
-artifacts are magic-byted per kind so the CLI's ext sniff is exercised,
-and every route checks the Bearer key (401 otherwise). The mock's create
-mirrors the server's media door (gen_jobs.py's mode table), so a CLI door
-that drifts from it fails the suite. The CLI runs as a subprocess from a
+The mock implements the five /machine/gen routes (create POST /jobs, sweep
+POST /sweep, list GET /jobs, record GET /jobs/<id>, content
+GET /jobs/<id>/content — panel-api/main.py, the machine_gen router) with a
+tiny per-job state machine: a created job walks the state plan on each GET
+(queued → running → completed by default), a QUEUED job's error carries a
+wait reason, artifacts are magic-byted per kind so the CLI's ext sniff is
+exercised, and every route checks the Bearer key (401 otherwise). The mock's
+create mirrors the server's media door (gen_jobs.py's mode table), and the
+mock's sweep mirrors gen_sweep's fan-out (one create per (model, shot) over
+a tiny model list), so a CLI door that drifts from it fails the suite. The CLI runs as a subprocess from a
 per-test copy at <tmp>/bin/gen — the deployed layout (the toolkit is the
 workdir's RO lower, so the default outbox anchors to the script's
 grandparent), which keeps the test out of the repo tree — with the same
@@ -24,6 +25,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -133,6 +135,22 @@ class World:
         self.creates: list[dict] = []
         self.bork_list = False  # fault hook: the list route answers non-JSON
         self.reject = ""  # the last create's door text ("" = it was taken)
+        # the sweep's world: the fleet's models (name → kind), the sweep
+        # bodies seen, and the two fault hooks (a model whose rows refuse;
+        # the last sweep's 400 text)
+        self.models = {"M": "image", "N": "image", "V": "video"}
+        self.refused: set[str] = set()
+        self.sweeps: list[dict] = []
+        self.sweep_reject = ""
+        self.sweep_seq = 0
+        # the fault hooks: extra running ticks per model (the parallel-wait
+        # test), GET faults (a status per scheduled call, in order) left per
+        # job id, a sweep that answers 201 with no rows — or with ok rows
+        # that carry no job
+        self.ticks: dict[str, int] = {}
+        self.poll_fail: dict[str, list[int]] = {}
+        self.sweep_empty = False
+        self.sweep_jobless = False
 
     def _record(self, jid: str, body: dict) -> dict:
         kind = "video" if body.get("model") == "video" else "image"
@@ -172,10 +190,77 @@ class World:
         jid = f"job-{self.seq:06d}"
         job = self._record(jid, body)
         self.jobs[jid] = job
-        # one queued tick (the wait reason rides it), then straight to done
-        self.plans[jid] = ["queued", "completed"]
+        # one queued tick (the wait reason rides it), then straight to done;
+        # ``ticks`` stretches the running phase for the parallel-wait test
+        self.plans[jid] = (["queued"] + ["running"] * self.ticks.get(body.get("model"), 0)
+                           + ["completed"])
         self.creates.append(body)
         return job
+
+    def sweep(self, body: dict) -> dict | None:
+        """gen_sweep, mirrored: the doors that answer once for the whole list
+        (a video mode, clips, a bad model name, no prompt, shots < 1) are a
+        400 here; the fan-out is one create per (model, shot), MODEL MAJOR,
+        each record stamped with the sweep block; a refused model is a ROW
+        while the rest queue; a sweep that queued nothing is a 400."""
+        self.sweeps.append(body)
+        self.sweep_reject = ""
+        if not (body.get("prompt") or "").strip():
+            self.sweep_reject = "prompt is required"
+            return None
+        shots = body.get("shots", 2)
+        if shots < 1:
+            self.sweep_reject = f"shots: want at least 1 (got {shots} — nothing to sweep)"
+            return None
+        if self.sweep_empty:  # the fault hook: a 201 that queued no rows
+            self.sweep_seq += 1
+            return {"sweep": f"sw-{self.sweep_seq:06d}", "models": [], "shots": shots,
+                    "results": []}
+        if (body.get("mode") or "t2v").strip().lower() != "t2v":
+            self.sweep_reject = "mode: a sweep runs image models — a mode conditions a video"
+            return None
+        if body.get("clips"):
+            self.sweep_reject = "clips: a sweep runs image models — a source clip goes to a video model"
+            return None
+        known = self.models
+        models = [m for m in dict.fromkeys(x.strip() for x in body.get("models") or []) if m] or sorted(
+            n for n, k in known.items() if k == "image"
+        )
+        for m in models:
+            if m not in known:
+                self.sweep_reject = f"models: unknown model {m!r} (known: {', '.join(sorted(known))})"
+                return None
+            if known[m] != "image":
+                self.sweep_reject = f"models: {m!r} is a video model — a sweep is image models only"
+                return None
+        if not models:
+            self.sweep_reject = "no image model to sweep (no gen slot hosts one)"
+            return None
+        self.sweep_seq += 1
+        sweep_id = f"sw-{self.sweep_seq:06d}"
+        results: list[dict] = []
+        idx = 0
+        for m in models:
+            for _ in range(shots):
+                idx += 1
+                if m in self.refused:  # the fault hook: one awkward model
+                    results.append({"model": m, "ok": False, "error": f"{m}: the door refused this prompt"})
+                    continue
+                row = {**body, "model": m}
+                if self.sweep_jobless:  # the fault hook: an ok row with no job record
+                    results.append({"model": m, "ok": True})
+                    continue
+                job = self.create(row)
+                if not job:  # the create door refused the row
+                    results.append({"model": m, "ok": False, "error": self.reject})
+                    continue
+                job["sweep"] = {"id": sweep_id, "models": list(models), "shots": shots,
+                                "idx": idx, "n": len(models) * shots}
+                results.append({"model": m, "ok": True, "job": job})
+        if not any(r["ok"] for r in results):
+            self.sweep_reject = "; ".join(f"{r['model']}: {r['error']}" for r in results if not r["ok"])
+            return None
+        return {"sweep": sweep_id, "models": models, "shots": shots, "results": results}
 
     def seed(self, jid: str, model: str, states: list[str], error: str | None = None,
              mode: str | None = None, pictures: int = 0, clips: int = 0) -> dict:
@@ -230,6 +315,8 @@ def make_handler(world: World):
                     return self._send(200, blob, ctype)
                 if not job:
                     return self._json(404, {"detail": "no such job"})
+                if world.poll_fail.get(jid):  # the fault hook: a GET fault per scheduled call
+                    return self._json(world.poll_fail[jid].pop(0), {"detail": "panel fault"})
                 plan = world.plans.get(jid, [])
                 if plan:  # advance the state machine, one step per GET
                     job["state"] = plan.pop(0)
@@ -258,6 +345,13 @@ def make_handler(world: World):
                 if not job:  # the media door refused it (the machine surface's 400)
                     return self._json(400, {"detail": world.reject})
                 return self._json(201, job)
+            if self.path == "/machine/gen/sweep":
+                n = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(n))
+                out = world.sweep(body)
+                if out is None:  # a door answered once for the whole list
+                    return self._json(400, {"detail": world.sweep_reject})
+                return self._json(201, out)
             return self._json(404, {"detail": "no route"})
 
     return Handler
@@ -350,6 +444,171 @@ def test_video_seconds_and_mp4_sniff(world, tmp_path):
     assert body["params"] == {"size": "512x512", "seconds": 6.0}
     dest = tmp_path / "outbox" / "job-000001.mp4"  # ftyp magic → .mp4
     assert dest.read_bytes() == MP4
+
+
+# --------------------------------------------------------------------------- #
+# the sweep: one prompt, every image model — text to image only                #
+# --------------------------------------------------------------------------- #
+
+
+def test_sweep_fans_out_over_every_image_model(world, tmp_path):
+    r = run_gen(world, "sweep", "--prompt", "a red fox", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    # the ask: no model list (the fleet's own decides), the server's default
+    # shot count, one typed frame — and NEVER media (a sweep is text to image)
+    body = world.sweeps[0]
+    assert body["models"] == []
+    assert "model" not in body  # the ask never names a model — the fleet's list decides
+    assert body["shots"] == 2
+    assert body["enhance"] is True
+    assert body["params"] == {"size": "512x512"}
+    assert not {"images", "mask", "mode", "clips"} & set(body)
+    # model-major rows, artifacts named job-id + model
+    for name in ("job-000001-M", "job-000002-M", "job-000003-N", "job-000004-N"):
+        assert (tmp_path / "outbox" / f"{name}.png").read_bytes() == PNG
+    lines = [json.loads(x) for x in r.stdout.strip().splitlines()]
+    row_lines, summary = lines[:-1], lines[-1]
+    assert [x["model"] for x in row_lines] == ["M", "M", "N", "N"]
+    assert {x["sweep"]["id"] for x in row_lines} == {summary["sweep"]}  # the fan-out rides each row
+    assert summary["rows"] == 4 and summary["completed"] == 4 and summary["failed"] == []
+    # the handles print before any wait: a killed sweep leaves them behind
+    assert "sweep=" in r.stderr and "job=job-000001" in r.stderr
+
+
+def test_sweep_size_and_shots_ride_the_request(world, tmp_path):
+    r = run_gen(world, "sweep", "--prompt", "x", "--size", "1024x1024", "--shots", "1",
+                tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    body = world.sweeps[0]
+    assert body["params"]["size"] == "1024x1024"
+    assert body["shots"] == 1
+    assert len(world.jobs) == 2  # two image models × one sample
+    # every row draws the SAME frame — the comparison is models, not sizes
+    assert {j["params"]["size"] for j in world.jobs.values()} == {"1024x1024"}
+
+
+def test_sweep_names_an_awkward_model_in_the_artifact(world, tmp_path):
+    world.models = {"Flux.2 [schnell]": "image"}
+    r = run_gen(world, "sweep", "--prompt", "x", "--shots", "1", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "outbox" / "job-000001-Flux-2-schnell.png").read_bytes() == PNG
+
+
+def test_sweep_shots_below_one_is_a_local_door(world, tmp_path):
+    r = run_gen(world, "sweep", "--prompt", "x", "--shots", "0", tmp_path=tmp_path)
+    assert r.returncode == 1
+    assert "at least 1" in r.stderr
+    assert world.sweeps == []  # nothing reached the server
+
+
+def test_a_refused_model_is_a_row_while_the_rest_render(world, tmp_path):
+    world.refused = {"N"}
+    r = run_gen(world, "sweep", "--prompt", "x", tmp_path=tmp_path)
+    assert r.returncode == 2  # a failed row is not a clean sweep
+    assert (tmp_path / "outbox" / "job-000001-M.png").read_bytes() == PNG
+    assert (tmp_path / "outbox" / "job-000002-M.png").read_bytes() == PNG
+    assert sorted(p.name for p in (tmp_path / "outbox").iterdir()) == [
+        "job-000001-M.png", "job-000002-M.png",
+    ]
+    summary = json.loads(r.stdout.strip().splitlines()[-1])
+    assert summary["completed"] == 2
+    assert summary["failed"] == [
+        {"model": "N", "error": "N: the door refused this prompt"},
+        {"model": "N", "error": "N: the door refused this prompt"},
+    ]
+    assert "refused" in r.stderr
+    assert len(world.jobs) == 2  # the refused rows never became jobs
+
+
+def test_a_sweep_that_queues_nothing_is_a_server_error(world, tmp_path):
+    world.refused = {"M", "N"}
+    r = run_gen(world, "sweep", "--prompt", "x", tmp_path=tmp_path)
+    assert r.returncode == 2
+    assert "400" in r.stderr  # the server's 400 — a sweep with no rows is not a 201
+    assert "Traceback" not in r.stderr
+
+
+def test_a_sweep_answering_201_with_no_rows_is_a_server_error(world, tmp_path):
+    world.sweep_empty = True
+    r = run_gen(world, "sweep", "--prompt", "x", tmp_path=tmp_path)
+    assert r.returncode == 2
+    assert "queued nothing" in r.stderr
+    assert world.jobs == {}  # no row ever became a job
+
+
+def test_a_sweep_row_that_carries_no_job_is_a_server_error(world, tmp_path):
+    world.sweep_jobless = True  # a 201 whose rows are ok but hold no job record
+    r = run_gen(world, "sweep", "--prompt", "x", "--shots", "1", tmp_path=tmp_path)
+    assert r.returncode == 2  # a malformed row is the server's failure, not a refusal
+    assert r.stderr.count("— no job: ") == 2
+    assert "the row carried no job record" in r.stderr
+    assert world.jobs == {}  # no row ever became a job
+
+
+def test_sweep_prints_every_handle_before_any_wait(world, tmp_path):
+    r = run_gen(world, "sweep", "--prompt", "x", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    first_state = r.stderr.index("state=")
+    for n in range(1, 5):  # a killed sweep leaves EVERY re-attach handle behind
+        assert f"job=job-{n:06d} row=" in r.stderr
+        assert r.stderr.index(f"job=job-{n:06d} row=") < first_state
+
+
+def test_sweep_waits_the_rows_in_parallel(world, tmp_path):
+    world.ticks = {"M": 6}  # row 1 renders long; row 2 must not queue behind it
+    t0 = time.monotonic()
+    r = run_gen(world, "sweep", "--prompt", "x", "--shots", "1", tmp_path=tmp_path)
+    elapsed = time.monotonic() - t0
+    assert r.returncode == 0, r.stderr
+    # the poll loop paces with POLL_SECS (0.05 in the test copy): a tick-less
+    # loop answers in milliseconds; the ~7 passes row 1 needs take ≥0.35 s
+    assert elapsed >= 0.2
+    assert r.stderr.index("job=job-000002 state=completed") < \
+        r.stderr.index("job=job-000001 state=completed")
+    for name in ("job-000001-M", "job-000002-N"):
+        assert (tmp_path / "outbox" / f"{name}.png").read_bytes() == PNG
+    # the result rows still print in ROW order, not completion order
+    lines = [json.loads(x) for x in r.stdout.strip().splitlines()]
+    assert [x["id"] for x in lines[:-1]] == ["job-000001", "job-000002"]
+
+
+def test_a_transient_poll_blip_does_not_fail_the_row(world, tmp_path):
+    world.poll_fail = {"job-000001": [500]}  # one transient GET failure on row 1
+    r = run_gen(world, "sweep", "--prompt", "x", "--shots", "1", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "poll failed, the job keeps running" in r.stderr
+    summary = json.loads(r.stdout.strip().splitlines()[-1])
+    assert summary["completed"] == 2 and summary["failed"] == []
+    assert (tmp_path / "outbox" / "job-000001-M.png").read_bytes() == PNG
+    assert (tmp_path / "outbox" / "job-000002-N.png").read_bytes() == PNG
+
+
+def test_a_stuck_poll_re_announces_instead_of_going_silent(world, tmp_path):
+    world.poll_fail = {"job-000001": [500] * 13}  # the panel keeps faulting on row 1
+    r = run_gen(world, "sweep", "--prompt", "x", "--shots", "1", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "poll failed, the job keeps running" in r.stderr  # the first blip
+    assert "poll failed (12 in a row)" in r.stderr  # re-announced, never silent forever
+
+
+def test_a_row_whose_record_is_gone_fails_without_stranding_the_rest(world, tmp_path):
+    world.poll_fail = {"job-000001": [404]}  # the record vanishes mid-sweep
+    r = run_gen(world, "sweep", "--prompt", "x", "--shots", "1", tmp_path=tmp_path)
+    assert r.returncode == 2
+    summary = json.loads(r.stdout.strip().splitlines()[-1])
+    assert summary["completed"] == 1
+    assert summary["failed"][0]["model"] == "M"
+    assert "404" in summary["failed"][0]["error"]
+    assert (tmp_path / "outbox" / "job-000002-N.png").read_bytes() == PNG
+    assert "Traceback" not in r.stderr
+
+
+def test_a_sweep_whose_only_failures_are_local_exits_one(world, tmp_path):
+    (tmp_path / "outbox").write_text("not a directory")  # every save fails on the disk
+    r = run_gen(world, "sweep", "--prompt", "x", "--shots", "1", tmp_path=tmp_path)
+    assert r.returncode == 1  # the renders ran; only the saving was local
+    assert "could not save the artifact" in r.stderr
+    assert len(world.jobs) == 2  # both jobs rendered fine
 
 
 # --------------------------------------------------------------------------- #
@@ -630,6 +889,72 @@ def test_wait_reattaches_to_a_running_job(world, tmp_path):
     assert "running" in r.stderr and "completed" in r.stderr
 
 
+def test_wait_takes_several_job_ids_at_once(world, tmp_path):
+    world.seed("job-000060", "image", ["completed"])
+    world.seed("job-000061", "image", ["running", "completed"])
+    r = run_gen(world, "wait", "job-000060", "job-000061", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "outbox" / "job-000060.png").read_bytes() == PNG
+    assert (tmp_path / "outbox" / "job-000061.png").read_bytes() == PNG
+    lines = [json.loads(x) for x in r.stdout.strip().splitlines()]
+    assert [x["id"] for x in lines] == ["job-000060", "job-000061"]
+
+
+def test_wait_dedupes_a_repeated_job_id(world, tmp_path):
+    world.seed("job-000066", "image", ["completed"])
+    r = run_gen(world, "wait", "job-000066", "job-000066", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    lines = [json.loads(x) for x in r.stdout.strip().splitlines()]
+    assert [x["id"] for x in lines] == ["job-000066"]  # one job asked twice, one result line
+
+
+def test_wait_many_does_not_strand_a_failure(world, tmp_path):
+    world.seed("job-000062", "image", [], error="radiance: the prompt is too long")
+    world.seed("job-000063", "image", ["completed"])
+    r = run_gen(world, "wait", "job-000062", "job-000063", tmp_path=tmp_path)
+    assert r.returncode == 2
+    assert "did not finish" in r.stderr
+    assert (tmp_path / "outbox" / "job-000063.png").read_bytes() == PNG  # the rest still land
+
+
+def test_wait_many_with_out_is_a_local_door(world, tmp_path):
+    world.seed("job-000060", "image", ["completed"])
+    world.seed("job-000061", "image", ["completed"])
+    r = run_gen(world, "wait", "job-000060", "job-000061", "--out", "x.png", tmp_path=tmp_path)
+    assert r.returncode == 1
+    assert "one job at a time" in r.stderr
+    assert not (tmp_path / "outbox").exists()  # the door answers before any request
+
+
+def test_wait_many_does_not_serialize_the_clock(world, tmp_path):
+    world.seed("job-000064", "image", ["queued"] + ["running"] * 6 + ["completed"])
+    world.seed("job-000065", "image", ["queued", "completed"])
+    r = run_gen(world, "wait", "job-000064", "job-000065", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert r.stderr.index("job=job-000065 state=completed") < \
+        r.stderr.index("job=job-000064 state=completed")
+    for name in ("job-000064", "job-000065"):
+        assert (tmp_path / "outbox" / f"{name}.png").read_bytes() == PNG
+
+
+def test_wait_retries_a_blip_on_the_first_fetch(world, tmp_path):
+    world.seed("job-000067", "image", ["completed"])
+    world.seed("job-000068", "image", ["completed"])
+    world.poll_fail["job-000067"] = [500]  # the panel blips on row 1's first look
+    r = run_gen(world, "wait", "job-000067", "job-000068", tmp_path=tmp_path)
+    assert r.returncode == 0, r.stderr  # a fetch blip is not a verdict: the job is never dropped
+    assert (tmp_path / "outbox" / "job-000067.png").read_bytes() == PNG
+    assert (tmp_path / "outbox" / "job-000068.png").read_bytes() == PNG
+
+
+def test_wait_many_a_gone_id_fails_without_stranding_the_rest(world, tmp_path):
+    world.seed("job-000069", "image", ["completed"])
+    r = run_gen(world, "wait", "job-999999", "job-000069", tmp_path=tmp_path)
+    assert r.returncode == 2  # a 404 is a definite answer, not a blip to retry
+    assert "404" in r.stderr
+    assert (tmp_path / "outbox" / "job-000069.png").read_bytes() == PNG  # the rest still land
+
+
 def test_wait_on_a_failed_job_reports_the_error(world, tmp_path):
     world.seed("job-000043", "image", [], error="radiance: the prompt is too long for this model")
     r = run_gen(world, "wait", "job-000043", tmp_path=tmp_path)
@@ -732,6 +1057,8 @@ def test_usage_errors_exit_one_not_two(world, tmp_path):
         ("image", "--bogus"),  # unrecognized flag
         ("image", "--mode", "i2v"),  # a mode conditions a VIDEO job
         ("image", "--clip", "x.mp4"),  # and a clip is a video job's media
+        ("sweep", "--prompt", "x", "--image", "a.png"),  # a sweep is text to image — no media
+        ("sweep", "--prompt", "x", "--out", "x.png"),  # and a fan-out has no one --out
         ("video", "--mode", "l2va"),  # not a video mode
         ("edit", "--clip", "x.mp4"),  # an edit reads pictures, never a clip
         ("wait",),  # required job id missing
