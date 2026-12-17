@@ -79,6 +79,99 @@ function fmtTime(t: number): string {
   return new Date(t * 1000).toLocaleString();
 }
 
+// The row's MIME says whether a picture is worth asking for: an outbox row's
+// is null until the store's background pass lands, and that row simply has no
+// thumbnail yet (the delta that fills it is what brings one).
+const isImage = (mime: string | null): mime is string =>
+  !!mime && mime.startsWith("image/");
+
+// ONE document listener for every thumbnail, not one per row. A tab coming
+// back gives each failed draw its retry — a dropped request earns one, a 406
+// just fails again — and the epoch counts foregrounds so a Thumb re-arms by
+// seeing it move.
+function useVisibleEpoch(): number {
+  const [epoch, setEpoch] = useState(0);
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === "visible") setEpoch((n) => n + 1);
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+  return epoch;
+}
+
+// An image row's thumbnail — the server's picture of the bytes this row
+// names, at the size the row shows it.
+//
+// The row asks for it lazily (`loading="lazy"`: a listing scrolled past is
+// never fetched) and the server revalidates rather than pins, so a version
+// this browser already holds costs a 304 instead of a picture. `version` is
+// what names the row's bytes right now — the sha once the store has it, the
+// mtime before that — because a rewrite is a new version and a thumb that
+// failed for the old one must not latch the row silent for the new one. The
+// tap is the full-size picture with the row's download button one thumb away:
+// a phone cannot read a screenshot at thumbnail size.
+function Thumb({
+  sid,
+  path,
+  mime,
+  version,
+  epoch,
+}: {
+  sid: string;
+  path: string; // addressed exactly like a download: "outbox/<rel>" | "uploads/<name>"
+  mime: string;
+  version: string | number;
+  epoch: number;
+}) {
+  const [gone, setGone] = useState(false);
+  const [zoom, setZoom] = useState(false);
+  // new bytes, or the tab came back: either way the row gets to ask again
+  useEffect(() => {
+    setGone(false);
+  }, [version, epoch]);
+  useEffect(() => {
+    if (!zoom) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setZoom(false);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [zoom]);
+  if (gone) return null;
+  return (
+    <>
+      <button
+        className="btn file-thumb"
+        title={`${mime} — tap for full size`}
+        onClick={() => setZoom(true)}
+      >
+        <img
+          src={api.thumbUrl(sid, path)}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          onError={() => setGone(true)}
+        />
+      </button>
+      {zoom && (
+        <>
+          <div className="ctx-overlay" onClick={() => setZoom(false)} />
+          <div
+            className="lightbox"
+            role="dialog"
+            aria-label={`${mime} at full size`}
+            onClick={() => setZoom(false)}
+          >
+            <img src={api.downloadUrl(sid, path)} alt="" onError={() => setZoom(false)} />
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
 // Mirrors the server's archive naming for a selection: a single entry is
 // named for itself, a multi-select for the deepest directory ALL selected
 // (outbox-relative) paths share, else "files". Labels the download; the
@@ -184,6 +277,8 @@ export default function Files({
     { title: string; detail: string; confirmLabel: string; run: () => void } | null
   >(null);
   const [busy, setBusy] = useState(false);
+  // one visibility listener for this screen's thumbnails, not one per row
+  const epoch = useVisibleEpoch();
   // source paths already kept ("outbox/<rel>" | "uploads/<name>" → the shelf
   // path the server landed it under). Persisted per session like the
   // staged-upload records: this view remounts on every chat↔files switch,
@@ -842,6 +937,15 @@ export default function Files({
                     </button>
                   </div>
                 </div>
+                {isImage(f.mime) && (
+                  <Thumb
+                    sid={sid}
+                    path={`outbox/${f.path}`}
+                    mime={f.mime}
+                    version={f.sha256 ?? f.mtime}
+                    epoch={epoch}
+                  />
+                )}
               </div>
             ))}
         </div>
@@ -962,6 +1066,15 @@ export default function Files({
                     </button>
                   </div>
                 </div>
+                {isImage(f.mime) && (
+                  <Thumb
+                    sid={sid}
+                    path={`uploads/${f.path}`}
+                    mime={f.mime}
+                    version={f.sha256 ?? f.mtime}
+                    epoch={epoch}
+                  />
+                )}
               </div>
             ))}
         </div>

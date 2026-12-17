@@ -108,7 +108,11 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   content only while it shows it: thinking text, tool bodies, and the
   compaction summary stream only to a subscriber that named the
   category (`?want=`); a collapsed panel gets the size, and expanding
-  is a resubscribe (the ring keeps the full events).
+  is a resubscribe (the ring keeps the full events). A derived view is
+  drawn on the one request that shows it and revalidated by ETag, never
+  pinned: an image's thumbnail is not stored, what the browser holds is a
+  cache and not a store, so there is no view store to GC and no view that
+  outlives the session it came from.
 
 - **A capability set is a launch-line boundary, set at creation.** A
   session's surface is a create-time choice (a saved set, an explicit atom

@@ -5345,6 +5345,142 @@
         }
       }
     },
+    "/api/v1/sessions/{sid}/thumbs/{path}": {
+      "get": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Thumb",
+        "description": "An image's thumbnail: drawn on this request, remembered in this\nprocess, never stored (the contract is :mod:`app.delivery.thumbs`).\n\nA separate leaf and not ``files/...`` because the download's\n``{path:path}`` would swallow any sibling \u2014 this route answers whatever\norder the file block is written in.\n\nThe gate is the download's, unchanged: the same resolve, the same uid\nproof, so a thumbnail can never reach a byte the download refuses.\n\nA 406 and not a 415: 415 is about the REQUEST's payload, and this\nrequest has none. The file exists and downloads whole; the server just\nhas no JPEG rendition of it to send.\n\nNothing is pinned. The ETag names the bytes (the sha when the app has\nit) so a revalidating client learns nothing changed for ~200 bytes,\nbut a view of another session's bytes must not outlive that session on\na disk it cannot be told to drop.",
+        "operationId": "thumb_api_v1_sessions__sid__thumbs__path__get",
+        "parameters": [
+          {
+            "name": "sid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sid"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Path"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Bad Gateway"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          },
+          "406": {
+            "description": "the file is there but has no JPEG view: not a picture, one this build cannot decode, or one past the decode ceiling",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "the ETag revalidated: the payload is unchanged"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/sessions/{sid}/files/keep": {
       "post": {
         "tags": [

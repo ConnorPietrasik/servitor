@@ -17,6 +17,9 @@ dependencies = [
     # watcher must not depend on that accident.
     "websockets>=13",
     "python-magic>=0.4",  # MIME by magic for uploads (needs system libmagic)
+    # Thumbnailing an image the session produced (app/delivery/thumbs.py): a
+    # derived view of bytes the app already gates, never a stored copy.
+    "pillow>=11",
     "PyYAML>=6",
 ]
 

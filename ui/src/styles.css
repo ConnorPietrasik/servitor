@@ -1010,6 +1010,24 @@ a {
   gap: 8px;
 }
 
+/* a file row's thumbnail: the server's picture of the bytes the row names.
+   A fixed box so a tall or panoramic source cannot push the row's text around
+   while it loads, and `cover` so the box is always full. */
+.file-thumb {
+  flex: 0 0 auto;
+  padding: 0;
+  min-height: 0;
+  line-height: 0;
+  overflow: hidden;
+}
+
+.file-thumb img {
+  display: block;
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+}
+
 .sel {
   width: 20px;
   height: 20px;

@@ -637,6 +637,13 @@ export const archiveUrl = (sid: string, path: string | string[]) =>
 export const downloadUrl = (sid: string, path: string) =>
   `/api/v1/sessions/${sid}/files/${encodePath(path)}`;
 
+// A picture's thumbnail: drawn by the server from the bytes on the request
+// that asks, and never stored there. The answer is ETag'd and revalidated,
+// never pinned — a view of another session's bytes must not outlive that
+// session on a disk nobody can tell to drop.
+export const thumbUrl = (sid: string, path: string) =>
+  `/api/v1/sessions/${sid}/thumbs/${encodePath(path)}`;
+
 // ---- the kept shelf ----
 // Kept bytes live outside every session area: they survive release and are
 // never swept, expired, or overwritten. The shelf is one screen and one

@@ -59,6 +59,10 @@ Routes:
     POST   /api/v1/sessions/{id}/files/attach      (another session's file, or "keep")
     GET    /api/v1/sessions/{id}/files/archive     (streamed zip; repeated path=)
     GET    /api/v1/sessions/{id}/files/{path}      (outbox/... | uploads/...)
+    GET    /api/v1/sessions/{id}/thumbs/{path}     (a derived JPEG view;
+                                                     ETag/304, never pinned;
+                                                     406 when there is no
+                                                     picture to draw)
     PATCH  /api/v1/sessions/{id}/files/uploads/{path}    (rename, within the inbox)
     PATCH  /api/v1/sessions/{id}/files/outbox/{path}     (rename/move inside outbox)
     DELETE /api/v1/sessions/{id}/files/uploads/{path}
@@ -223,10 +227,13 @@ from app.delivery.archive import ArchiveError, stream_zip
 from app.delivery.store import (
     DeliveryError,
     FileNotDelivered,
+    mime_cached,
     mime_for,
     safe_relpath,
+    sha_cached,
     sniff_mime,
 )
+from app.delivery.thumbs import ThumbError, TooLarge, thumb_for
 from app.delivery.upload import OffsetMismatch, StagedError
 from app.iso import browser
 from app.iso import mounts as M
@@ -565,7 +572,7 @@ SURFACES: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ),
     (
         "files",
-        (f"/api/{API_VERSION}/files",) + _session_subtree("files", "staged"),
+        (f"/api/{API_VERSION}/files",) + _session_subtree("files", "staged", "thumbs"),
         "Every byte in and out: a session's files and its resumable uploads, "
         "the kept shelf, the shared library",
     ),
@@ -691,6 +698,27 @@ def _row_dict(
     }
 
 
+def _revalidates(request: Request, etag: str) -> bool:
+    """Does this request's ``If-None-Match`` cover ``etag``?
+
+    Not a string compare: a client may lawfully send ``*``, a weak ``W/``-
+    prefixed validator, or a comma-separated list, and any of those naming
+    this entity is a revalidation rather than a fresh fetch. A proxy in front
+    is free to weaken the validator it passes on, so both sides are compared
+    as strong.
+    """
+    asked = request.headers.get("if-none-match")
+    if not asked:
+        return False
+    if asked.strip() == "*":
+        return True
+    want = etag[2:] if etag.startswith("W/") else etag
+    return any(
+        (part.strip()[2:] if part.strip().startswith("W/") else part.strip()) == want
+        for part in asked.split(",")
+    )
+
+
 def _json_etag_response(payload: dict, request: Request) -> Response:
     """Serialize + ETag/304 a payload whose body is immutable for the thing it
     describes, so the etag never needs invalidating."""
@@ -698,7 +726,7 @@ def _json_etag_response(payload: dict, request: Request) -> Response:
         "utf-8"
     )
     etag = '"' + hashlib.blake2b(body, digest_size=16).hexdigest() + '"'
-    if request.headers.get("if-none-match") == etag:
+    if _revalidates(request, etag):
         return Response(status_code=304, headers={"ETag": etag})
     return Response(
         content=body,
@@ -1738,7 +1766,7 @@ def build_app(app_state, cfg) -> FastAPI:
             separators=(",", ":"),
         ).encode("utf-8")
         etag = '"' + hashlib.blake2b(body, digest_size=16).hexdigest() + '"'
-        if request.headers.get("if-none-match") == etag:
+        if _revalidates(request, etag):
             return Response(status_code=304, headers={"ETag": etag})
         return Response(
             content=body,
@@ -2108,6 +2136,122 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=404, detail="no such file")
         return FileResponse(str(p), media_type=mime, filename=filename)
 
+    @app.get(
+        f"/api/{API_VERSION}/sessions/{{sid}}/thumbs/{{path:path}}",
+        response_class=Response,
+        responses={
+            200: {
+                "content": {
+                    "image/jpeg": {"schema": {"type": "string", "format": "binary"}}
+                }
+            },
+            406: {
+                "model": Detail,
+                "description": "the file is there but has no JPEG view: not a "
+                "picture, one this build cannot decode, or one past the decode "
+                "ceiling",
+            },
+            **_304,
+        },
+    )
+    async def thumb(sid: str, path: str, request: Request):
+        """An image's thumbnail: drawn on this request, remembered in this
+        process, never stored (the contract is :mod:`app.delivery.thumbs`).
+
+        A separate leaf and not ``files/...`` because the download's
+        ``{path:path}`` would swallow any sibling — this route answers whatever
+        order the file block is written in.
+
+        The gate is the download's, unchanged: the same resolve, the same uid
+        proof, so a thumbnail can never reach a byte the download refuses.
+
+        A 406 and not a 415: 415 is about the REQUEST's payload, and this
+        request has none. The file exists and downloads whole; the server just
+        has no JPEG rendition of it to send.
+
+        Nothing is pinned. The ETag names the bytes (the sha when the app has
+        it) so a revalidating client learns nothing changed for ~200 bytes,
+        but a view of another session's bytes must not outlive that session on
+        a disk it cannot be told to drop.
+        """
+        _row, sfiles = _session_files(sid)
+
+        def _stat(p: Path) -> os.stat_result:
+            # the file can vanish between the gate's resolve and here (the
+            # agent owns the outbox): the gate's 404 shape, never a 500
+            try:
+                return os.lstat(p)
+            except OSError:
+                raise FileNotDelivered(path) from None
+
+        try:
+            if path.startswith("outbox/"):
+                rel = path[len("outbox/") :]
+                p = sfiles.outbox_path(rel)
+                st = _stat(p)
+                key = (sid, rel, st.st_size, st.st_mtime)
+                # the listing's per-version caches: a listed file is not
+                # hashed or sniffed a second time, and while its sha is still
+                # in flight the version's own size+mtime names it
+                sha = sha_cached(key)
+                mime = mime_cached(key) or await asyncio.to_thread(
+                    mime_for, key, str(p), st.st_size
+                )
+            elif path.startswith("uploads/"):
+                name = path[len("uploads/") :]
+                p = sfiles.upload_path(name)
+                st = _stat(p)
+                # an upload's sha and MIME are the manifest's, computed when it
+                # landed; the inbox file is immutable, so they are forever.
+                # ONE read: the two single-field lookups would each re-read
+                # and re-parse files.json
+                sha, mime = sfiles.manifest_sha_and_mime(name)
+                if not mime:
+                    mime = await asyncio.to_thread(sniff_mime, str(p))
+            else:
+                raise FileNotDelivered(path)
+        except FileNotDelivered:
+            raise HTTPException(status_code=404, detail="no such file")
+        if not mime.startswith("image/"):
+            # not a picture: the row keeps its meters. A refusal, not a 404 —
+            # the file is there and the human can still download it
+            raise HTTPException(status_code=406, detail="not a picture")
+        # what names these bytes: the sha when the app knows it, else the
+        # version's own size+mtime — namespaced by session and path, so two
+        # files can never share one name
+        ver = f"{sid}:{path}:{st.st_size}-{st.st_mtime}"
+        ident = sha or ver
+        etag = '"' + ident + '"'
+        if _revalidates(request, etag):
+            return Response(status_code=304, headers={"ETag": etag})
+        # `ver` rides along as the alias: a version drawn while its sha was
+        # still in flight sits under the size+mtime name, and the sha landing
+        # must not redraw the same bytes (thumb_for re-files the hit)
+        try:
+            hit = await asyncio.to_thread(thumb_for, str(p), ident, ver)
+        except TooLarge as e:
+            # a real picture, past this process's decode ceiling — its own
+            # detail, so the row's absence is not mistaken for a corrupt file
+            log.info("picture past the decode ceiling, %s: %s", path, e)
+            raise HTTPException(
+                status_code=406, detail="picture is too large to draw"
+            ) from None
+        except ThumbError as e:
+            log.info("no thumbnail for %s: %s", path, e)
+            raise HTTPException(status_code=406, detail="no picture to draw") from None
+        return Response(
+            content=hit,
+            media_type="image/jpeg",
+            headers={
+                "ETag": etag,
+                # `private`, not `public`: one session's bytes, and no shared
+                # cache may keep them. `no-cache`, never a max-age: the client
+                # must ask before showing it, or a released session's view
+                # outlives the only thing that could tell it is stale
+                "Cache-Control": "private, no-cache",
+            },
+        )
+
     @app.post(
         f"/api/{API_VERSION}/sessions/{{sid}}/files/keep",
         status_code=201,
@@ -2303,7 +2447,7 @@ def build_app(app_state, cfg) -> FastAPI:
             json.dumps({"keep": rows}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         )
         etag = '"' + hashlib.blake2b(body, digest_size=16).hexdigest() + '"'
-        if request.headers.get("if-none-match") == etag:
+        if _revalidates(request, etag):
             return Response(status_code=304, headers={"ETag": etag})
         return Response(
             content=body,
@@ -2362,7 +2506,7 @@ def build_app(app_state, cfg) -> FastAPI:
             json.dumps({"lib": rows}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         )
         etag = '"' + hashlib.blake2b(body, digest_size=16).hexdigest() + '"'
-        if request.headers.get("if-none-match") == etag:
+        if _revalidates(request, etag):
             return Response(status_code=304, headers={"ETag": etag})
         return Response(
             content=body,

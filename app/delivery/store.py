@@ -472,6 +472,20 @@ class SessionFiles:
                 return str(u.get("sha256", ""))
         return ""
 
+    def manifest_sha_and_mime(self, name: str) -> tuple[str, str]:
+        """(sha256, mime) for a landed path — ONE read of the manifest.
+
+        :meth:`manifest_sha` and :meth:`manifest_mime` each re-read and
+        re-parse ``files.json``, so a caller that wants both (a thumbnail
+        names its bytes with the sha and its type with the mime) would pay for
+        the file twice. Both come back "" when there is no entry.
+        """
+        want = _safe_relpath_safe(name)
+        for u in self.read_manifest().get("uploads", []):
+            if _safe_relpath_safe(u.get("name", "")) == want:
+                return str(u.get("sha256", "")), str(u.get("mime", ""))
+        return "", ""
+
     def manifest_mime(self, name: str) -> str:
         """The MIME recorded at upload time for a landed path ("" when there
         is none). The inbox file is immutable to the session, so a download

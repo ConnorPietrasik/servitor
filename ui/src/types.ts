@@ -273,7 +273,7 @@ export interface OutboxFile {
   size: number;
   mtime: number;
   sha256: string | null; // null while the background hash runs
-  mime: string | null; // null until the same background pass lands (the UI does not render outbox mime; downloads get the blocking value)
+  mime: string | null; // null until the same background pass lands (the UI reads it only to decide whether a row is a picture; downloads get the blocking value)
   // false while the agent is probably still writing it (a METER: an unstable
   // file downloads the same; the badge only tells you what you are about to
   // catch mid-write)
