@@ -4,6 +4,7 @@ import type { Msg, ToolCall, ToolImage } from "../types";
 import { charCount, fmtBytes } from "../format";
 import { manifestFor } from "../blocks";
 import Tail from "./Tail";
+import { argsKey, resultKey } from "../panels";
 
 interface Props {
   m: Msg;
@@ -76,11 +77,9 @@ export default function Message({
       tc={tc}
       live={tools.find((t) => t.toolCallId === tc.id)}
       streaming={streaming}
-      // namespaced keys ("t:" / "r:"): the args panel and the
-      // result panel are separate panels on different rows —
-      // sharing the bare tool id would open both at once
-      open={toolOpen(`t:${tc.id || tc.name}`)}
-      onOpen={(o) => onToggleTool(`t:${tc.id || tc.name}`, o)}
+      open={toolOpen(argsKey(tc.id, tc.name))}
+      onOpen={(o) => onToggleTool(argsKey(tc.id, tc.name), o)}
+      fetchable={!!tc.id}
     />
   );
   // one thinking panel: its own toggle (keyed by the thinking-block
@@ -115,7 +114,9 @@ export default function Message({
           ) : (
             <div className="muted sm thinking-body">
               {chars
-                ? `${chars} chars — ${withheldNote(streaming)}`
+                // a thinking panel is bought by its own category, so it is
+                // always fetchable
+                ? `${chars} chars — ${withheldNote(streaming, true)}`
                 : streaming
                   ? "arrives when the message completes"
                   : "loading thinking…"}
@@ -183,8 +184,9 @@ export default function Message({
           images={m.images}
           is_error={!!m.is_error}
           streaming={streaming}
-          open={toolOpen(`r:${m.tool_call_id || m.id}`)}
-          onOpen={(o) => onToggleTool(`r:${m.tool_call_id || m.id}`, o)}
+          fetchable={!!m.tool_call_id}
+          open={toolOpen(resultKey(m.tool_call_id ?? "", m.id))}
+          onOpen={(o) => onToggleTool(resultKey(m.tool_call_id ?? "", m.id), o)}
         />
       )}
       {manifest ? (
@@ -245,6 +247,7 @@ function ToolLine({
   streaming,
   open,
   onOpen,
+  fetchable,
 }: {
   tc: ToolCall;
   live?: {
@@ -258,6 +261,8 @@ function ToolLine({
   streaming: boolean;
   open: boolean;
   onOpen: (open: boolean) => void;
+  // whether a panel on this body can ever be fetched (see withheldNote)
+  fetchable: boolean;
 }) {
   const argsOmitted = !!(tc.arguments_omitted ?? live?.args_omitted);
   const argChars = tc.arguments_chars ?? live?.args_chars ?? 0;
@@ -278,15 +283,16 @@ function ToolLine({
         </span>
       </button>
       {/* args arrive whole with the call: they open at the top, where the
-          command starts */}
+          command starts. A call with no finished body yet says so rather
+          than claiming the call took no arguments */}
       {open && (
         <Tail className="tool-args">
           {shown ||
-            (argsOmitted
-              ? `args (${argChars} chars) — ${withheldNote(
-                  streaming && live?.status !== "running",
-                )}`
-              : "(no args)")}
+            (live?.status === "running"
+              ? "in progress…"
+              : argsOmitted
+                ? `args (${argChars} chars) — ${withheldNote(streaming, fetchable)}`
+                : "(no args)")}
         </Tail>
       )}
       {/* the one body that grows while the row is on screen: the running
@@ -308,6 +314,7 @@ function ToolResult({
   images,
   is_error,
   streaming,
+  fetchable,
   open,
   onOpen,
 }: {
@@ -321,6 +328,8 @@ function ToolResult({
   streaming: boolean;
   open: boolean;
   onOpen: (open: boolean) => void;
+  // whether a panel on this body can ever be fetched (see withheldNote)
+  fetchable: boolean;
 }) {
   const absent = !text && chars !== undefined;
   const size = chars && chars > 0 ? chars : charCount(text);
@@ -348,7 +357,7 @@ function ToolResult({
           {(text || absent) && (
             <Tail className="tool-body">
               {text}
-              {absent && `${size} chars — ${withheldNote(streaming)}`}
+              {absent && `${size} chars — ${withheldNote(streaming, fetchable)}`}
             </Tail>
           )}
         </>
@@ -432,11 +441,15 @@ function ToolImages({ imgs }: { imgs: ToolImage[] }) {
 // the body was withheld by the server: when does it arrive? A settled
 // message loads on the re-attach the expand triggers; the in-flight tail
 // cannot ride that fetch — pi persists it on completion, so its body
-// arrives when the message does (or live, if its block is still open)
-const withheldNote = (streaming: boolean) =>
+// arrives when the message does (or live, if its block is still open).
+// `fetchable`: a tool body is bought by its call, so a panel with no call
+// to name is never fetched and must not say it is loading.
+const withheldNote = (streaming: boolean, fetchable: boolean) =>
   streaming
     ? "arrives when the message completes"
-    : "not streamed to a collapsed panel; loading them now…";
+    : fetchable
+      ? "not streamed to a collapsed panel; loading them now…"
+      : "not streamed to a collapsed panel";
 
 // a compaction marker row: the branch's position marker in the
 // transcript. The summary is always hidden — no checkbox; the wire

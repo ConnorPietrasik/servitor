@@ -2,10 +2,10 @@
 
 Thinking text, tool content, and the compaction summary are the bulk of a
 run's bytes, and a collapsed panel renders none of them, so delivery
-defaults lean: a frame whose only payload is such a body is dropped; a
-frame that also carries control content (ids, status) arrives with the
-body replaced by its size. ``want`` names the categories asked for in
-full (``CATS``).
+defaults lean: a body rides only for an ask that covers it, and the rest
+arrives as its size. ``want`` is one QUERY PARAMETER PER ENTRY: a
+category (``CATS``), or one ``tool:<toolCallId>`` whose bodies are on
+screen.
 
 Projection is delivery-only: the ring keeps full events, and the
 transcript, ``get_entries``, and the probe path are untouched — nothing
@@ -30,20 +30,48 @@ the bytes.
 from __future__ import annotations
 
 import json
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import Any, NamedTuple
 
 __all__ = [
     "CATS",
+    "CALL_PREFIX",
+    "Heavy",
     "parse_want",
+    "split_want",
+    "keeper",
+    "delivery",
     "CONTENT",
     "project_message",
     "image_meters",
     "image_rows",
 ]
 
+
+class Heavy(NamedTuple):
+    """Every heavy body a published record carries, as delivery reads it:
+    one ``(category, owning call)`` pair per non-empty body present.
+
+    Measured by the whole walk — a frame's own header does not account for
+    what the frame carries.
+    """
+
+    #: the (category, owning call or None) of every non-empty body present
+    bodies: frozenset[tuple[str, str | None]]
+    #: a repeated frame a subscriber wanting none of its bodies is not sent
+    #: at all (see ``_DROP_SUBTYPES`` / ``_DROP_WHOLE``)
+    droppable: bool
+
+
 # the content classes the API negotiates; a dropped body leaves an
 # ``x_chars`` (its length) and an ``x_omitted`` marker behind
 CATS = ("thinking", "tools", "compaction")
+
+# a per-call want entry: ``tool:<toolCallId>`` buys THAT call's bodies and
+# no other; the ``tools`` category buys every one. They coexist because a
+# body can name no call at all — a streamed ``toolcall_delta`` gives pi's
+# ``contentIndex`` and no id — and only the category can buy that.
+CALL_PREFIX = "tool:"
 
 # field names whose value is a thinking or tool body
 _THINKING = ("thinking", "thinkingSignature")
@@ -73,26 +101,58 @@ _HEAVY_TYPES = frozenset(
     }
 )
 
-# frames whose entire payload is a body: dropped when the category is not
-# wanted (the cursor still advances — see app.api.sse.stream_events)
-_DROPPABLE = {
-    "thinking_delta": "thinking",
-    "toolcall_delta": "tools",
-}
-_DROP_WHOLE = {"tool_execution_update": "tools"}
+# frames that are a streaming DELTA of a body, or a repeated partial of one:
+# a subscriber wanting none of their bodies is sent nothing at all rather
+# than a size-only copy of a frame superseded milliseconds later. The
+# TERMINAL event of each block is deliberately absent (``thinking_end``,
+# ``toolcall_end``, ``tool_execution_end``): that frame is where the
+# ``*_chars`` marker rides, and dropping it would leave a lean view with no
+# claim on the body at all.
+#
+# These name the FRAME'S KIND, never its payload. Whether the payload is
+# nothing but the body is not delivery's question: what the subscriber is
+# entitled to is decided per body, off ``Heavy.bodies``.
+_DROP_SUBTYPES = frozenset({"thinking_delta", "toolcall_delta"})
+_DROP_WHOLE = frozenset({"tool_execution_update"})
 
 
-def parse_want(raw: str | None) -> frozenset[str]:
-    """The ``?want=`` parameter: a comma-separated category list, absent for
-    lean. An unknown category is a 400, not a silent drop — a client typo
-    would otherwise read as withheld content."""
-    if not raw:
-        return frozenset()
-    asked = {k.strip() for k in raw.split(",") if k.strip()}
-    unknown = asked - set(CATS)
-    if unknown:
-        raise ValueError(f"unknown content category: {', '.join(sorted(unknown))}")
+def parse_want(entries: Iterable[str]) -> frozenset[str]:
+    """The ``?want=`` parameter — one QUERY PARAMETER PER ENTRY, so an entry
+    is a whole call id and never has to survive a separator: the parameter is
+    URL decoded before anything reads it, so a comma inside an id is an
+    ordinary character and one unrepresentable id cannot fail the request.
+
+    Every entry is therefore byte-exact — never trimmed, never split, and
+    never two asks in one. An entry that is neither a category nor a call is
+    a 400, not a silent drop: a client typo would otherwise read as withheld
+    content. A blank entry asks for nothing.
+
+    A tool body rides when its CATEGORY is wanted or when the CALL it
+    belongs to is named (see CALL_PREFIX): one open panel should not buy
+    every tool output of the run."""
+    asked: set[str] = set()
+    for entry in entries:
+        if not entry:
+            continue
+        if entry.startswith(CALL_PREFIX):
+            if entry == CALL_PREFIX:
+                raise ValueError(f"{CALL_PREFIX}<toolCallId> names no call")
+            asked.add(entry)
+        elif entry in CATS:
+            asked.add(entry)
+        else:
+            raise ValueError(
+                f"unknown content category: {entry} — one ?want= per entry, "
+                f"a call is {CALL_PREFIX}<id>"
+            )
     return frozenset(asked)
+
+
+def split_want(want: frozenset[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """A want as the projection reads it: (categories, call ids)."""
+    cats = {w for w in want if not w.startswith(CALL_PREFIX)}
+    calls = {w[len(CALL_PREFIX):] for w in want if w.startswith(CALL_PREFIX)}
+    return frozenset(cats), frozenset(calls)
 
 
 def _len(value: Any) -> int:
@@ -205,26 +265,64 @@ def _size(key: str, value: Any) -> int:
     return _len(value)
 
 
-def _walk(node: Any, keep: frozenset[str], drop: bool) -> tuple[Any, set[str]]:
-    """Collect the heavy categories under ``node``; with ``drop`` also return
-    the projected copy (an unkept body becomes ``""``/``{}`` plus its
-    ``*_chars`` and ``*_omitted`` markers).
+def _owner(node: dict[str, Any], inherited: str | None) -> str | None:
+    """The call this node's bodies belong to, if the node says which —
+    field names again, not message shapes: a record that carries a
+    ``toolCallId`` (a ``tool_execution_*`` frame, a ``toolResult`` message),
+    or a tool call itself (an assistant message's part, ``toolcall_end``'s
+    ``toolCall``).
+
+    A node that names no call — or names an empty one — inherits the
+    enclosing node's answer, so a body nested inside a call's own record is
+    that call's. A record that names none anywhere answers None, and a body
+    with no call behind it can only be bought by the category."""
+    tid = node.get("toolCallId")
+    if isinstance(tid, str) and tid:
+        return tid
+    if node.get("type") == "toolCall" or (
+        isinstance(node.get("id"), str) and isinstance(node.get("arguments"), dict)
+    ):
+        cid = node.get("id")
+        if isinstance(cid, str) and cid:
+            return cid
+    return inherited
+
+
+def _walk(
+    node: Any,
+    keeps: Callable[[str, str | None], bool] | None,
+    drop: bool,
+    call: str | None = None,
+    pairs: set[tuple[str, str | None]] | None = None,
+) -> tuple[Any, set[tuple[str, str | None]]]:
+    """Collect the heavy bodies under ``node``; with ``drop`` also return the
+    projected copy (a body ``keeps`` does not want becomes ``""``/``{}``
+    plus its ``*_chars`` and ``*_omitted`` markers).
+
+    ``keeps(category, owning call)`` decides per body, so one projection
+    keeps the outputs of the calls a subscriber named and sizes the rest.
+    The collection pass passes ``None`` — there is no want to ask, and a
+    pass that withholds nothing has no decision to make.
+
+    ``pairs``, when given, collects every ``(category, owning call)`` the
+    walk meets — the collection pass is where that is measured, once, at
+    publish. The walk is over the record's NODES, not its bytes.
 
     Input is never mutated: the ring's record is classified with
     ``drop=False`` and a projection is built fresh, so a full subscriber
     still gets the original bytes.
     """
-    cats: set[str] = set()
+    pairs: set[tuple[str, str | None]] = set() if pairs is None else pairs
     if isinstance(node, list):
         out: list[Any] = []
         for item in node:
-            child, sub = _walk(item, keep, drop)
-            cats |= sub
+            child, _sub = _walk(item, keeps, drop, call, pairs)
             out.append(child)
-        return (out, cats) if drop else (node, cats)
+        return (out, pairs) if drop else (node, pairs)
     if not isinstance(node, dict):
-        return (node, cats)
+        return (node, pairs)
 
+    call = _owner(node, call)
     stype = node.get("type")
     role = node.get("role")
     out_d: dict[str, Any] = {} if drop else node
@@ -258,63 +356,107 @@ def _walk(node: Any, keep: frozenset[str], drop: bool) -> tuple[Any, set[str]]:
             # non-empty, the whole value is reduced to its size. Keeping
             # kept bodies whole also keeps redact a pure function of
             # heavy_of's surface classification and want
-            if value and cat not in keep:
-                cats.add(cat)
-                if drop:
-                    if key == "thinkingSignature":
-                        out_d[key] = ""  # opaque, never rendered — no size to report
+            if value:
+                pairs.add((cat, call))
+                if keeps is not None and not keeps(cat, call):
+                    if drop:
+                        if key == "thinkingSignature":
+                            out_d[key] = ""  # opaque, never rendered — no size to report
+                            continue
+                        out_d[key] = "" if isinstance(value, str) else {}
+                        if cat == "tools":
+                            imgs = image_meters(value)
+                            if imgs:
+                                out_d["images"] = imgs
+                                out_d["images_omitted"] = True
+                        if key in _RESULT_KEYS and not _result_text(value):
+                            continue  # no extractable text: not an omission (see _RESULT_KEYS)
+                        out_d[f"{key}_chars"] = _size(key, value)
+                        out_d[f"{key}_omitted"] = True
                         continue
-                    out_d[key] = "" if isinstance(value, str) else {}
-                    if cat == "tools":
-                        imgs = image_meters(value)
-                        if imgs:
-                            out_d["images"] = imgs
-                            out_d["images_omitted"] = True
-                    if key in _RESULT_KEYS and not _result_text(value):
-                        continue  # no extractable text: not an omission (see _RESULT_KEYS)
-                    out_d[f"{key}_chars"] = _size(key, value)
-                    out_d[f"{key}_omitted"] = True
-                    continue
             if drop:
                 out_d[key] = value
             continue
 
-        child, sub = _walk(value, keep, drop)
-        cats |= sub
+        child, _sub = _walk(value, keeps, drop, call, pairs)
         if drop:
             out_d[key] = child
-    return (out_d, cats)
+    return (out_d, pairs)
+
+
+def keeper(want: frozenset[str]) -> Callable[[str, str | None], bool]:
+    """A subscriber's want as a per-body decision, built once per
+    subscription.
+
+    A tool body rides on the CATEGORY or on the CALL it belongs to; every
+    other category rides on its own name. A body with no call behind it can
+    only be bought by the category.
+    """
+    cats, calls = split_want(want)
+    everything = "tools" in cats
+
+    def keeps(cat: str, call: str | None) -> bool:
+        if cat != "tools":
+            return cat in cats
+        return everything or (call is not None and call in calls)
+
+    return keeps
+
+
+def delivery(
+    bodies: frozenset[tuple[str, str | None]],
+    keeps: Callable[[str, str | None], bool],
+) -> frozenset[tuple[str, str | None]]:
+    """The bodies of a record's ``bodies`` that a decision KEEPS — and,
+    since ``redact`` decides per body, the key those bytes are cached
+    under. The key is a function of the RECORD and the ask, never of the
+    ask alone, so an event accumulates one entry per distinct answer
+    about its own content rather than one per ask it has ever seen.
+    """
+    return frozenset(p for p in bodies if keeps(*p))
 
 
 class ContentProjection:
     """The session hub's content policy (see ``app.api.sse.SseHub``)."""
 
-    def heavy_of(self, record: Any) -> tuple[frozenset[str], bool] | None:
-        """``(categories, droppable_whole)`` for a published record, or None
-        when it carries no heavy body (the common case — keeps publish
-        cheap)."""
+    def heavy_of(self, record: Any) -> Heavy | None:
+        """What a published record carries, or None when it carries no heavy
+        body (the common case — keeps publish cheap).
+
+        Always the whole walk, never a header shortcut: the record's account
+        of itself has to be complete or delivery hands a subscriber content
+        from a category it did not name (see Heavy).
+        """
         if not isinstance(record, dict):
             return None
         rtype = record.get("type")
         if rtype not in _HEAVY_TYPES:
             return None
-        if rtype == "message_update":
-            ev = record.get("assistantMessageEvent")
-            sub = ev.get("type") if isinstance(ev, dict) else None
-            if sub in _DROPPABLE and not any(
-                k in record for k in ("message", "messages", "toolResults")
-            ):
-                return frozenset({_DROPPABLE[sub]}), True
-        elif rtype in _DROP_WHOLE and not any(
-            k in record for k in ("message", "messages", "toolResults")
-        ):
-            return frozenset({_DROP_WHOLE[rtype]}), True
-        _, cats = _walk(record, frozenset(), False)
-        return (frozenset(cats), False) if cats else None
+        pairs: set[tuple[str, str | None]] = set()
+        _walk(record, None, False, None, pairs)
+        if not pairs:
+            return None
+        # a frame that ALSO carries a whole message is never droppable: the
+        # chat rides in it and the chat is never projected
+        whole = any(k in record for k in ("message", "messages", "toolResults"))
+        # the sub-event is only ever a message_update's, and only there is it
+        # the frame's own kind
+        sub = (
+            record.get("assistantMessageEvent")
+            if rtype == "message_update"
+            else None
+        )
+        droppable = not whole and (
+            rtype in _DROP_WHOLE
+            or (isinstance(sub, dict) and sub.get("type") in _DROP_SUBTYPES)
+        )
+        return Heavy(frozenset(pairs), droppable)
 
-    def redact(self, record: Any, want: frozenset[str]) -> dict[str, Any]:
-        """The record as a subscriber with this ``want`` should receive it."""
-        projected, _ = _walk(record, want, True)
+    def redact(
+        self, record: Any, keeps: Callable[[str, str | None], bool]
+    ) -> dict[str, Any]:
+        """The record as a subscriber behind this decision should receive it."""
+        projected, _ = _walk(record, keeps, True)
         return projected  # type: ignore[return-value]
 
 
@@ -323,22 +465,27 @@ CONTENT = ContentProjection()
 
 def project_message(msg: dict[str, Any], want: frozenset[str]) -> dict[str, Any]:
     """Project one snapshot message (the flat ``entry_to_message`` shape,
-    not pi's content parts) for a subscriber that wants ``want``."""
+    not pi's content parts) by the same rule the stream projects by: a tool
+    body rides on the category or on the call it belongs to."""
+    cats, calls = split_want(want)
     out = dict(msg)
     if out.get("role") == "compaction":
         # the summary is withheld like a thinking body; the row (its
         # position in the branch) is control content and always arrives
-        if "compaction" not in want and out.get("summary"):
+        if "compaction" not in cats and out.get("summary"):
             out["summary_chars"] = len(out["summary"])
             out["summary"] = ""
             out["summary_omitted"] = True
         return out
-    if "thinking" not in want and out.get("thinking"):
+    if "thinking" not in cats and out.get("thinking"):
         out["thinking_chars"] = len(out["thinking"])
         out["thinking"] = ""
         out["thinking_omitted"] = True
         out["thinking_signature"] = ""
-    if "tools" not in want:
+    # a tool_result row answers exactly one call: its own
+    own = out.get("tool_call_id")
+    keep_result = "tools" in cats or (isinstance(own, str) and own in calls)
+    if not keep_result:
         if out.get("result"):
             out["result_chars"] = len(out["result"])
             out["result"] = ""
@@ -353,11 +500,19 @@ def project_message(msg: dict[str, Any], want: frozenset[str]) -> dict[str, Any]
         if out.get("images"):
             out["images"] = _flat_meters(out["images"])
             out["images_omitted"] = True
-        calls = out.get("tool_calls")
-        if isinstance(calls, list):
+    if "tools" not in cats:
+        listed = out.get("tool_calls")
+        if isinstance(listed, list):
             kept = []
-            for tc in calls:
-                if isinstance(tc, dict) and tc.get("arguments"):
+            for tc in listed:
+                # an assistant row's calls are each their own: the named
+                # ones keep their arguments, the rest keep their size
+                named = (
+                    isinstance(tc, dict)
+                    and isinstance(tc.get("id"), str)
+                    and tc["id"] in calls
+                )
+                if isinstance(tc, dict) and tc.get("arguments") and not named:
                     tc = dict(tc)
                     tc["arguments_chars"] = _len(tc["arguments"])
                     tc["arguments"] = {}

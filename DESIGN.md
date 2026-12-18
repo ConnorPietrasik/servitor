@@ -106,13 +106,23 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   file deltas and lifecycle events ride the existing SSE streams,
   listings are ETag'd, sha/MIME are per-version caches. It pays for
   content only while it shows it: thinking text, tool bodies, and the
-  compaction summary stream only to a subscriber that named the
-  category (`?want=`); a collapsed panel gets the size, and expanding
-  is a resubscribe (the ring keeps the full events). A derived view is
-  drawn on the one request that shows it and revalidated by ETag, never
-  pinned: an image's thumbnail is not stored, what the browser holds is a
-  cache and not a store, so there is no view store to GC and no view that
-  outlives the session it came from.
+  compaction summary arrive only for a subscriber that named them
+  (`?want=`, one parameter per entry — a call id is not a member of a
+  comma-joined list); a collapsed panel gets the size, and the ring
+  keeps the full events, so a projection is delivery and never a cap.
+  For tool bodies the "expanded by default" box is the whole policy:
+  checked, the `tools` category is on the wire and every body streams
+  as it happens; unchecked, an open panel names its call — `tool:<id>`
+  buys that one call's bodies and sizes the rest of the run's. What the
+  fetch earns is the branch's ROWS plus that call: the rows are what a
+  re-attach is made of and travel together, and the named call's
+  unfinished bodies ride the open stream as they land.
+  Control content is never withheld — the call line's status and the row's
+  size are what a lean view is made of. A derived view is drawn on the
+  one request that shows it and revalidated by ETag, never pinned: an
+  image's thumbnail is not stored, what the browser holds is a cache and
+  not a store, so there is no view store to GC and no view that outlives
+  the session it came from.
 
 - **A capability set is a launch-line boundary, set at creation.** A
   session's surface is a create-time choice (a saved set, an explicit atom

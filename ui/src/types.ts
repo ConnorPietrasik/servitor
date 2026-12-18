@@ -221,6 +221,7 @@ export interface Msg {
   // the pictures in that output (a row with no `data` is a withheld one:
   // the meter rode, the bytes are one expand away)
   images?: ToolImage[];
+  images_omitted?: boolean;
   // a compaction row: the branch's position marker, summary withheld
   // unless the subscriber asked (it has no checkbox — click only)
   summary?: string;
@@ -239,6 +240,13 @@ export interface MessagesResp {
   // model_change when it is dead; null = the config default runs
   model: ModelSel | null;
 }
+
+// A row as the CHAT holds it: the wire's ``Msg`` plus the render key the
+// browser mints. ``uid`` is never sent and never received — it belongs to
+// the view, not to the contract: a live row's id is not its identity, and
+// remounting the row would throw away its open panels' DOM, their scroll,
+// and any thumbnail already decoded.
+export type Row = Msg & { uid?: string };
 
 // --- models: a catalog per config version; one selection per session ---
 // Entries mirror models.json (id); a selection mirrors pi (modelId) and is

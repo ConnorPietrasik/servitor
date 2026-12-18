@@ -9,6 +9,12 @@ actually emits:
   arguments, and no tool output — and the chat (prompt + answer) intact;
 - a verbose subscriber (every category wanted) receives every byte that
   was published — the projection withholds, it never rewrites;
+- a subscriber that names ONE call receives that call's OUTPUT — asserted on
+  the frame that carries it, not on a keyword search (the mock's marker is
+  in the call's args too, so a search would pass on the args alone); naming
+  a call the run never made buys nothing, and neither name buys the thinking
+  (one call named and the rest of the run's outputs sized is pinned
+  root-free in test/unit/test_content_projection.py);
 - the ring replays the bodies to a later verbose subscriber: projecting
   at delivery left the full events in place.
 
@@ -80,5 +86,35 @@ async def test_projection_on_real_pi_events(harness):
         # the chat — the prompt and the answer — is never projected
         assert PROMPT in lean
         assert FINAL_TEXT in lean
+
+        # one call, named: the granularity a human clicks. The OUTPUT is
+        # the assertion — a keyword search over the whole blob would be
+        # satisfied by the call's ARGS, which carry the same marker, and so
+        # would pass even if per-call outputs were broken.
+        call_ids = [
+            rec["toolCallId"]
+            for rec in live.events
+            if rec.get("type") == "tool_execution_end" and rec.get("toolCallId")
+        ]
+        assert call_ids, "the run executed no tool call to name"
+        mine = await _drain(hub, frozenset({f"tool:{call_ids[0]}"}))
+        theirs = await _drain(hub, frozenset({"tool:not-a-call"}))
+        named, stranger = _blob(mine), _blob(theirs)
+        assert TOOL_MARKER in named, "the named call's args did not ride"
+        assert TOOL_MARKER not in stranger, "an unnamed run leaked a tool body"
+        assert THINKING_MARKER not in named, "naming a call bought the thinking"
+        assert THINKING_MARKER not in stranger
+        # and the frame that owns the OUTPUT says so field by field — the
+        # args are not the proof
+        ends = [f for f in mine if f[0] == "tool_execution_end"]
+        assert ends, "the named run carried no tool_execution_end"
+        assert TOOL_MARKER in _blob(ends), "the named call's OUTPUT did not ride"
+        their_ends = [f for f in theirs if f[0] == "tool_execution_end"]
+        assert their_ends, "the stranger's run carried no tool_execution_end"
+        for _n, d, _i in their_ends:
+            # withheld, not silently absent: the size is the claim
+            assert d.get("result") == {} and d.get("result_omitted") is True, d
+        # and the prompt/answer are the chat either way
+        assert PROMPT in named and FINAL_TEXT in named
     finally:
         await harness.release(live)

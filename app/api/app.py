@@ -23,7 +23,9 @@ Routes:
     GET    /api/v1/sessions/{id}/probe
     GET    /api/v1/sessions/{id}/messages  (?want=... the same content
                                              projection as the stream —
-                                             lean by default)
+                                             one ?want= per entry, lean by
+                                             default; a category, or
+                                             tool:<id> per open call)
     POST   /api/v1/sessions/{id}/fork
     GET    /api/v1/models                          (catalog of the ACTIVE config version; ETag/304)
     GET    /api/v1/sessions/{id}/models            (catalog of THIS session's own config version; ETag/304)
@@ -45,7 +47,10 @@ Routes:
     GET    /api/v1/sessions/{id}/events            (SSE; Last-Event-ID resume;
                                                      ?want=... per-subscriber
                                                      content projection —
-                                                     lean by default)
+                                                     one ?want= per entry,
+                                                     lean by default; a
+                                                     category, or tool:<id>
+                                                     per call on screen)
     GET    /api/v1/events                          (app-wide SSE: session list, no poll;
                                                      ?kinds=a,b is a per-subscription
                                                      view of it — only those kinds
@@ -1214,21 +1219,26 @@ def build_app(app_state, cfg) -> FastAPI:
     # ------------------------------------------------------------------ #
 
     @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/messages", **responds(Messages))
-    async def messages(sid: str, want: str | None = Query(default=None)):
+    async def messages(sid: str, want: list[str] = Query(default_factory=list)):
         """Authoritative active-branch rows (messages plus the compaction
         markers between them): the UI's reattach base.
         The SSE stream is the LIVE TAIL only — on load the client fetches
         here and then follows events from the leaf; it never replays.
 
-        ``?want=`` projects the same bodies the stream projects (an unknown
-        category is a 400, not a silent omission)."""
+        ``?want=`` projects the same bodies the stream projects, one
+        parameter per entry: the categories ``thinking``, ``tools``,
+        ``compaction``, and one ``tool:<id>`` per call whose bodies the
+        caller is showing (an unknown category or a malformed entry is a
+        400, not a silent omission). A tool body rides when its category is
+        wanted OR its call is named — everything else arrives with its size.
+        """
         _get_row(app_state, sid)  # 404 before 400: the same order as /events
         try:
-            cats = parse_want(want)
+            asked = parse_want(want)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         try:
-            return await app_state.lc.fetch_messages(sid, cats)
+            return await app_state.lc.fetch_messages(sid, asked)
         except KeyError:
             raise HTTPException(status_code=404, detail="no such session")
 
@@ -1654,22 +1664,26 @@ def build_app(app_state, cfg) -> FastAPI:
         sid: str,
         request: Request,
         after: int | None = Query(default=None, ge=0),
-        want: str | None = Query(default=None),
+        want: list[str] = Query(default_factory=list),
     ):
         """The session's live tail. Default lean: thinking, tool, and
         compaction-summary bodies arrive only for a subscriber that asked
-        (``?want=thinking,tools,compaction``); expanding a panel
-        re-subscribes and the ring replays the bodies."""
+        (``?want=`` — one parameter per entry: the categories ``thinking``,
+        ``tools``, ``compaction``, plus one ``tool:<id>`` per call whose
+        bodies are on screen). Naming a call buys that call's bodies alone;
+        a repeated delta carrying none of them is not sent at all (the
+        cursor still advances). Expanding a panel re-subscribes; the ring
+        keeps the full events."""
         _get_row(app_state, sid)
         if app_state.lc.shutting_down:
             # the stop path is draining: gate BEFORE hub() — hub() is lazy,
             # and a hub minted here would never be closed by the stop path
             raise HTTPException(status_code=503, detail="shutting down")
         try:
-            cats = parse_want(want)
+            asked = parse_want(want)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        return _stream(app_state.lc.hub(sid), request, after, want=cats)
+        return _stream(app_state.lc.hub(sid), request, after, want=asked)
 
     @app.get(
         f"/api/{API_VERSION}/events",
@@ -1705,7 +1719,10 @@ def build_app(app_state, cfg) -> FastAPI:
         delivered only the named kinds (``gap`` rides whatever the view is
         — it is the stream's own resync frame, not a kind). The stream
         still carries exactly GLOBAL_EVENTS — the view is a subset of the
-        contract, and an unknown kind is a 400 — ``gap`` excepted.
+        contract, and an unknown kind is a 400 — ``gap`` excepted. A
+        comma-joined list is enough here because the kinds are a closed set
+        this app names; ``?want=`` takes one parameter per entry because
+        its entries are ids a provider minted.
         """
         if app_state.lc.shutting_down:
             raise HTTPException(status_code=503, detail="shutting down")

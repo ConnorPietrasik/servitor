@@ -1,9 +1,10 @@
 """Content projection: what a subscriber did not ask for is not sent.
 
-The per-session stream and the message snapshot default lean; bodies ride
-only for a subscriber that names the category (``?want=``). The tests hold
-three properties: a lean subscriber pays nothing (body-only frames are
-dropped, mixed frames arrive with the body reduced to its size);
+The per-session stream and the message snapshot default lean; a body rides
+only for what ``?want=`` names — a category (``thinking``, ``tools``,
+``compaction``) or one ``tool:<toolCallId>`` whose bodies are on screen.
+The tests hold three properties: a lean subscriber pays nothing (body-only
+frames are dropped, mixed frames arrive with the body reduced to its size);
 projection never touches position (the ring keeps full events, the cursor
 advances over dropped frames, a verbose subscriber still gets the original
 bytes); and the text of the conversation is never projected — that is the
@@ -26,13 +27,17 @@ import app.api.app as app_mod
 from app.api.app import build_app
 from app.api.content import (
     CATS,
+    CALL_PREFIX,
     CONTENT,
+    Heavy,
     image_meters,
     image_rows,
+    keeper,
     parse_want,
     project_message,
+    split_want,
 )
-from app.api.sse import SseHub, stream_events
+from app.api.sse import PROJECTIONS_PER_EVENT, SseHub, stream_events
 from app.api.transcript import entry_to_message
 from app.lifecycle import Lifecycle
 
@@ -77,6 +82,11 @@ MESSAGE_END = {
          "arguments": {"path": "/x", "offset": 0}},
     ]},
 }
+
+
+def red(record, want):
+    """``redact`` as the wire reads it: a want is a decision's input."""
+    return CONTENT.redact(record, keeper(want))
 
 
 def _publish_all(hub: SseHub) -> None:
@@ -252,12 +262,29 @@ def test_project_message_marks_sizes_not_bodies():
 
 
 def test_parse_want():
-    assert parse_want(None) == frozenset()
-    assert parse_want("") == frozenset()
-    assert parse_want("tools,thinking") == frozenset({"thinking", "tools"})
-    assert parse_want("compaction") == frozenset({"compaction"})
+    assert parse_want([]) == frozenset()
+    assert parse_want(["tools", "thinking"]) == frozenset({"thinking", "tools"})
+    assert parse_want(["compaction"]) == frozenset({"compaction"})
     with pytest.raises(ValueError):
-        parse_want("reasoning")
+        parse_want(["reasoning"])
+    # a blank entry asks for nothing — a client that renders `?want=${x}` with
+    # an empty x degrades to lean instead of failing the request
+    assert parse_want([""]) == frozenset()
+    assert parse_want(["", "tools"]) == frozenset({"tools"})
+    # one parameter per entry, so an entry is NEVER split or trimmed: a call
+    # id carrying a comma is one entry, not two, and nothing else in the
+    # request fails
+    assert parse_want(["tool:a,b"]) == frozenset({"tool:a,b"})
+    assert parse_want(["tool:a&b=c#d"]) == frozenset({"tool:a&b=c#d"})
+    assert parse_want(["tool:t1 ", "tool: t2"]) == frozenset(
+        {"tool:t1 ", "tool: t2"}
+    )
+    # a comma-joined list is two asks in one parameter, which no entry can be:
+    # 400 whichever order they arrive in, never one side silently dropped
+    with pytest.raises(ValueError):
+        parse_want(["thinking,tools"])
+    with pytest.raises(ValueError):
+        parse_want(["tools,thinking"])
 
 
 def test_mixed_frames_keep_the_chat_and_project_the_bodies():
@@ -276,7 +303,7 @@ def test_mixed_frames_keep_the_chat_and_project_the_bodies():
                          "toolName": "bash", "isError": False,
                          "content": [{"type": "text", "text": "O" * 500}]}],
     }
-    lean = CONTENT.redact(turn_end, frozenset())
+    lean = red(turn_end, frozenset())
     parts = lean["message"]["content"]
     assert parts[0]["thinking"] == "" and parts[0]["thinking_chars"] == 500
     assert parts[0]["thinking_omitted"] is True
@@ -286,7 +313,7 @@ def test_mixed_frames_keep_the_chat_and_project_the_bodies():
 
     user_end = {"type": "message_end",
                 "message": {"role": "user", "content": "do the thing"}}
-    assert (CONTENT.redact(user_end, frozenset())["message"]["content"]
+    assert (red(user_end, frozenset())["message"]["content"]
             == "do the thing")
 
     run = {"type": "agent_end", "willRetry": False, "messages": [
@@ -298,7 +325,7 @@ def test_mixed_frames_keep_the_chat_and_project_the_bodies():
          "isError": False,
          "content": [{"type": "text", "text": "O" * 100}]}],
     }
-    lean_run = CONTENT.redact(run, frozenset())
+    lean_run = red(run, frozenset())
     assert lean_run["messages"][0]["content"] == "do the thing"
     assert lean_run["messages"][1]["content"][1]["text"] == "the answer"
     assert lean_run["messages"][1]["content"][0]["thinking"] == ""
@@ -497,15 +524,19 @@ def test_nested_body_named_keys_in_a_kept_body_pass_through():
     ]}
     rec = {"type": "message_end", "message": msg}
     # the classification is the surface fields only — the nested `summary`
-    # is not a compaction category
-    assert CONTENT.heavy_of(rec) == (frozenset({"thinking", "tools"}), False)
+    # is not a compaction category. The owning calls ride too: the thinking
+    # names no call; the arguments belong to the one tool call the message
+    # carries
+    assert CONTENT.heavy_of(rec) == Heavy(
+        frozenset({("thinking", None), ("tools", "t1")}), False
+    )
     # wanting tools (not compaction, not thinking) keeps the arguments whole
-    red = CONTENT.redact(rec, frozenset({"tools"}))
-    call = [p for p in red["message"]["content"] if p["type"] == "toolCall"][0]
+    out = red(rec, frozenset({"tools"}))
+    call = [p for p in out["message"]["content"] if p["type"] == "toolCall"][0]
     assert call["arguments"] == {"summary": "user-supplied value", "n": 1}
     assert "arguments_omitted" not in call
     # the un-wanted thinking body is still projected out of the same frame
-    think = [p for p in red["message"]["content"] if p["type"] == "thinking"][0]
+    think = [p for p in out["message"]["content"] if p["type"] == "thinking"][0]
     assert think["thinking"] == "" and think["thinking_omitted"] is True
     # the snapshot keeps the same field whole: both sides agree byte-for-byte
     flat = entry_to_message(_entry(msg))
@@ -727,7 +758,7 @@ def test_result_text_extraction_matches_the_snapshot_on_odd_parts():
         "type": "tool_execution_end", "toolCallId": "t1", "toolName": "x",
         "result": {"content": parts, "details": {}}, "isError": False,
     }
-    lean = CONTENT.redact(rec, frozenset())  # would TypeError pre-fix
+    lean = red(rec, frozenset())  # would TypeError pre-fix
     assert lean["result_chars"] == 2  # only the str part counts
     flat = entry_to_message(_entry({
         "role": "toolResult", "toolCallId": "t1", "toolName": "x",
@@ -775,7 +806,7 @@ def test_messages_default_lean_and_pass_the_projection(tmp_path, monkeypatch):
     c = _client(tmp_path, monkeypatch, hub, seen)
     assert c.get("/api/v1/sessions/s1/messages").status_code == 200
     assert seen == [frozenset()]
-    c.get("/api/v1/sessions/s1/messages?want=thinking,tools")
+    c.get("/api/v1/sessions/s1/messages?want=thinking&want=tools")
     c.get("/api/v1/sessions/s1/messages?want=tools")
     c.get("/api/v1/sessions/s1/messages?want=compaction")
     assert seen[-3:] == [
@@ -827,6 +858,353 @@ def test_events_route_delivers_the_projection_over_http(tmp_path, monkeypatch):
         _name, (data, eid) = first_frame(r.iter_lines())
     assert eid == 1  # same position: projection never moves the cursor
     assert data["assistantMessageEvent"]["content"] == "pondered at length"
+
+
+# ---- per-call wants -------------------------------------------------- #
+# ``tools`` buys every tool body of the session (the "expand tools" default);
+# ``tool:<id>`` buys the bodies of ONE call, so opening a panel is not a
+# purchase of the run's other forty outputs.
+
+
+TOOL_EXEC_UPDATE = {
+    "type": "tool_execution_update", "toolCallId": "t1", "toolName": "read",
+    "args": {"path": "/x"},
+    "partialResult": {"content": [{"type": "text", "text": "P" * 400}]},
+}
+
+TOOL_RESULT_ROW = {
+    "id": "e7", "parent_id": "e6", "timestamp": "2026-01-01T00:00:00Z",
+    "role": "tool_result", "text": "a very large file", "thinking": "",
+    "thinking_signature": "", "tool_calls": [],
+    "tool_call_id": "t1", "tool_name": "read", "is_error": False,
+    "result": "a very large file",
+}
+
+TWO_CALLS_ROW = {
+    "id": "e5", "parent_id": "e4", "timestamp": "2026-01-01T00:00:00Z",
+    "role": "assistant", "text": "", "thinking": "", "thinking_signature": "",
+    "tool_calls": [
+        {"id": "t1", "name": "read", "arguments": {"path": "/x"}},
+        {"id": "t2", "name": "bash", "arguments": {"command": "ls -la"}},
+    ],
+}
+
+
+def test_parse_want_reads_call_entries():
+    assert parse_want(["tools", "tool:t1"]) == frozenset({"tools", "tool:t1"})
+    # a call entry is an id, byte-exact: whitespace around one is not an id
+    # any more — it is a 400
+    with pytest.raises(ValueError):
+        parse_want([" tool:t1"])
+    assert split_want(parse_want(["thinking", "tool:t1"])) == (
+        frozenset({"thinking"}),
+        frozenset({"t1"}),
+    )
+    assert f"{CALL_PREFIX}t1" in parse_want(["tool:t1"])
+    # a typo is a 400, not a silent omission: the same rule as a category
+    with pytest.raises(ValueError):
+        parse_want(["tool:"])
+    with pytest.raises(ValueError):
+        parse_want(["tools", "t3"])
+
+
+def test_a_named_call_gets_its_body_and_the_rest_stays_sized():
+    """One projection, two subscribers: the call being looked at rides, the
+    other's output is a size. Same event, same ring, different want."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("tool_execution_end", TOOL_EXEC_END)
+
+    named = _collect(hub, frozenset({"tool:t1"}))[0][1]
+    assert named["result"] == {"content": [{"type": "text", "text": "a very large file"}]}
+
+    other = _collect(hub, frozenset({"tool:t2"}))[0][1]
+    assert other["result"] == {}
+    assert other["result_chars"] == len("a very large file")
+    assert other["result_omitted"] is True
+
+
+def test_a_body_only_frame_rides_only_for_the_call_it_names():
+    """A running tool's partial is the biggest thing on the wire and its
+    frame is nothing but the body, so the droppable-whole rule applies per
+    call: it is not sent at all to a subscriber that named another call."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("tool_execution_update", TOOL_EXEC_UPDATE)
+
+    assert _collect(hub, frozenset({"tool:t1"}))[0][1]["partialResult"][
+        "content"
+    ][0]["text"] == "P" * 400
+    assert _collect(hub, frozenset({"tool:t2"})) == []  # dropped, not sized
+    assert _collect(hub, frozenset(CATS))[0][1]["toolCallId"] == "t1"
+
+
+def test_a_streamed_args_delta_names_no_call_and_only_the_category_buys_it():
+    """pi's ``toolcall_delta`` carries the part's POSITION, never its id, so
+    no per-call want can attribute it — the reason ``tools`` still exists
+    beside ``tool:<id>``. Naming a call does not quietly buy it."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("message_update", TOOLCALL_DELTA)
+    assert _collect(hub, frozenset({"tool:t1"})) == []
+    assert _collect(hub, frozenset({"tools"})) != []
+
+
+# A synthetic frame — a record whose bodies exceed what its kind names.
+# pi's RPC wire strips the cumulative message from message_update
+# sub-events, but the classification is the whole walk and does not lean
+# on that.
+PI_TOOLCALL_DELTA = {
+    "type": "message_update",
+    "assistantMessageEvent": {
+        "type": "toolcall_delta",
+        "contentIndex": 1,
+        "delta": '{"path": "/x"}',
+        "partial": {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "HIDDEN" * 20,
+                 "thinkingSignature": "SIG"},
+                {"type": "toolCall", "id": "t1", "name": "read",
+                 "arguments": {"path": "/x"}},
+            ],
+        },
+    },
+}
+
+
+def test_a_delta_frame_is_classified_by_everything_it_carries():
+    """A frame answered from its own header reports less than it carries —
+    the classification is the whole walk, so a ``tools`` subscriber is
+    never handed a body from another category riding in the same frame.
+    """
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("message_update", PI_TOOLCALL_DELTA)
+    ev = hub._ring[-1]
+
+    assert ev.heavy is not None
+    assert ("thinking", None) in ev.heavy.bodies
+    assert ("tools", "t1") in ev.heavy.bodies, "the partial's call went unseen"
+
+    # the category that does NOT buy thinking cannot carry it out
+    tools = _collect(hub, frozenset({"tools"}))[0][1]
+    assert "HIDDEN" not in json.dumps(tools)
+    # the call it DOES name keeps its own arguments
+    named = _collect(hub, frozenset({"tool:t1"}))[0][1]
+    call = named["assistantMessageEvent"]["partial"]["content"][1]
+    assert call["arguments"] == {"path": "/x"}
+    assert "HIDDEN" not in json.dumps(named)
+    # a thinking subscriber gets the thinking, and not the tool bodies
+    thought = _collect(hub, frozenset({"thinking"}))[0][1]
+    assert "HIDDEN" in json.dumps(thought)
+    # and the lean subscriber is still sent nothing at all
+    assert _collect(hub, frozenset()) == []
+
+
+def test_a_delta_frame_that_carries_no_body_is_never_dropped():
+    """``droppable`` is a claim about a BODY, so a frame of a droppable kind
+    that carries none has nothing to withhold: what is left in it is control
+    content, and control content is never withheld."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("message_update", {"type": "message_update",
+                                   "assistantMessageEvent": {
+                                       "type": "toolcall_delta",
+                                       "contentIndex": 0, "delta": ""}})
+    assert hub._ring[-1].heavy is None
+    for want in (frozenset(), frozenset(CATS)):
+        got = _collect(hub, want)
+        assert len(got) == 1 and got[0][1]["assistantMessageEvent"]["delta"] == ""
+
+
+def test_the_snapshot_fills_in_the_call_being_shown():
+    """The re-attach base projects by the same rule: the named call's row
+    arrives whole, the branch's other outputs stay sizes."""
+    other = {**TOOL_RESULT_ROW, "id": "e9", "tool_call_id": "t2",
+             "result": "other output", "text": "other output"}
+    for row, want, want_result in (
+        (TOOL_RESULT_ROW, frozenset({"tool:t1"}), "a very large file"),
+        (TOOL_RESULT_ROW, frozenset({"tool:t2"}), ""),
+        (TOOL_RESULT_ROW, frozenset(), ""),
+        (other, frozenset({"tool:t1"}), ""),
+    ):
+        out = project_message(row, want)
+        assert out["result"] == want_result, (row["tool_call_id"], want)
+        if not want_result:
+            assert out["result_chars"] == len(row["result"])
+    assert project_message(TOOL_RESULT_ROW, frozenset(CATS))["result"] == (
+        "a very large file"
+    )
+
+
+def test_the_calls_of_one_message_are_each_their_own():
+    """An assistant row carries several calls: naming one must not unlock
+    the arguments of its siblings."""
+    one = project_message(TWO_CALLS_ROW, frozenset({"tool:t1"}))
+    by_id = {tc["id"]: tc for tc in one["tool_calls"]}
+    assert by_id["t1"]["arguments"] == {"path": "/x"}
+    assert by_id["t2"]["arguments"] == {}
+    assert by_id["t2"]["arguments_chars"] == len(
+        json.dumps({"command": "ls -la"}, separators=(",", ":"))
+    )
+    both = project_message(TWO_CALLS_ROW, frozenset({"tool:t1", "tool:t2"}))
+    assert [tc["arguments"] for tc in both["tool_calls"]] == [
+        {"path": "/x"}, {"command": "ls -la"},
+    ]
+
+
+def test_the_three_shapes_that_carry_a_call_bodies_attribute_it():
+    """pi names its calls three ways and all three must attribute: the
+    finalized call on ``toolcall_end``, an assistant message's ``toolCall``
+    part, and a ``toolResult`` message. Naming the call buys its bodies and
+    its ARGS; the thinking in the same message stays withheld."""
+    toolcall_end = {
+        "type": "message_update",
+        "assistantMessageEvent": {
+            "type": "toolcall_end", "contentIndex": 2,
+            "toolCall": {"id": "t1", "name": "read", "arguments": {"path": "/x"}},
+        },
+    }
+    named = frozenset({"tool:t1"})
+    for rec, marker in (
+        (toolcall_end, "path"),
+        (MESSAGE_END, "path"),
+        (
+            {"type": "message_end", "message": {
+                "role": "toolResult", "toolCallId": "t1", "toolName": "read",
+                "isError": False,
+                "content": [{"type": "text", "text": "OUT" * 30}]}},
+            "OUT",
+        ),
+    ):
+        assert marker in json.dumps(red(rec, named)), rec["type"]
+        assert marker not in json.dumps(
+            red(rec, frozenset({"tool:other"}))
+        ), rec["type"]
+    # the assistant message's thinking is not the call's, and naming the
+    # call does not unlock it
+    thought = red(MESSAGE_END, named)["message"]["content"][0]
+    assert thought["thinking"] == "" and thought["thinking_chars"]
+
+
+def test_a_frame_naming_nothing_the_subscriber_asked_for_shares_the_lean_entry():
+    """The cache key is the set of BODIES a want kept out of this frame, not
+    the want: a frame whose bodies belong to no call the subscriber named
+    keeps the empty set, which is what a lean subscriber's projection is keyed
+    under — so the ring serves it from the entry the lean subscribers already
+    paid for instead of minting one nobody can reuse.
+    """
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("message_end", MESSAGE_END)  # thinking + the t1 call's args
+
+    _collect(hub, frozenset())  # a lean subscriber pays for the projection
+    mine = _collect(hub, frozenset({"tool:t2"}))  # a panel on ANOTHER call
+
+    assert list(hub._ring[-1].lean) == [frozenset()], "a per-call entry was minted"
+    assert mine[0][1] == json.loads(hub._ring[-1].lean[frozenset()])
+
+
+def test_the_cache_key_is_the_frame_not_the_want():
+    """Two asks that agree about one frame share its entry, so an ask that
+    names calls this frame has never heard of mints nothing.
+    """
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("message_end", MESSAGE_END)
+    one_entry = frozenset({("tools", "t1")})
+
+    # same kept bodies, three different asks — including one that also names
+    # a call this frame has never heard of, which changes nothing
+    for ask in (
+        frozenset({"tool:t1", "tool:t2"}),
+        frozenset({"tool:t1", "compaction"}),
+        frozenset({"tool:t1", "tool:zzz"}),
+        frozenset({f"tool:t{i}" for i in range(100)}),
+    ):
+        _collect(hub, ask)
+    assert list(hub._ring[-1].lean) == [one_entry]
+
+    # a want that keeps nothing of it shares the lean entry instead
+    _collect(hub, frozenset({"tool:nobody"}))
+    assert list(hub._ring[-1].lean) == [one_entry, frozenset()]
+
+
+def test_one_frame_caches_at_most_its_budget_of_projections():
+    """The cache is memory the ring cap does not count, so an event bounds it:
+    past the budget the projection is still DELIVERED, it is just recomputed —
+    the budget bounds memory, never what a caller may ask for.
+    """
+    calls = [f"c{i}" for i in range(PROJECTIONS_PER_EVENT * 2)]
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("message_end", {"type": "message_end", "message": {
+        "role": "assistant",
+        "content": [{"type": "toolCall", "id": c, "name": "read",
+                     "arguments": {"path": f"/{c}"}} for c in calls]}})
+
+    for i, c in enumerate(calls):
+        parts = _collect(hub, frozenset({f"tool:{c}"}))[0][1]["message"]["content"]
+        assert parts[i]["arguments"] == {"path": f"/{c}"}
+        assert "arguments_omitted" in parts[(i + 1) % len(calls)]
+
+    assert len(hub._ring[-1].lean) == PROJECTIONS_PER_EVENT
+    # and a caller past the budget is still served, from a recompute
+    assert len(_collect(hub, frozenset({"tool:c0"}))) == 1
+    assert len(hub._ring[-1].lean) == PROJECTIONS_PER_EVENT
+
+
+def test_a_frame_carrying_the_named_call_gets_its_own_projection():
+    """The other half: naming a call DOES change this frame, so it gets an
+    entry of its own — and it is not the lean one."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("message_end", MESSAGE_END)
+
+    lean = _collect(hub, frozenset())[0][1]
+    mine = _collect(hub, frozenset({"tool:t1"}))[0][1]
+
+    assert set(hub._ring[-1].lean) == {
+        frozenset(),
+        frozenset({("tools", "t1")}),
+    }
+    assert mine != lean
+    call = [p for p in mine["message"]["content"] if p["type"] == "toolCall"][0]
+    assert call["arguments"] == {"path": "/x", "offset": 0}
+
+
+def test_projection_never_moves_the_cursor_per_call_either():
+    """A dropped frame is consumed exactly like a delivered one, and a
+    redacted one keeps its position: a per-call want changes bytes, never
+    the numbering a resume depends on."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("tool_execution_update", TOOL_EXEC_UPDATE)  # dropped for t2
+    hub.publish("tool_execution_end", TOOL_EXEC_END)  # redacted for t2
+    got = _collect(hub, frozenset({"tool:t2"}))
+    # only the frame that still carries content is on the wire ...
+    assert [name for name, _, _ in got] == ["tool_execution_end"]
+    # ... and it is at its own position, not the first one
+    assert [eid for _, _, eid in got] == [2]
+
+
+def test_events_route_delivers_one_calls_bodies_over_http(tmp_path, monkeypatch):
+    """The wire form end to end: ``?want=tool:t1`` delivers that call's
+    output and leaves the position alone."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("tool_execution_end", TOOL_EXEC_END)
+    c = _client(tmp_path, monkeypatch, hub, [])
+
+    with c.stream("GET", "/api/v1/sessions/s1/events?want=tool:t1") as r:
+        name, (data, eid) = first_frame(r.iter_lines())
+    assert name == "tool_execution_end" and eid == 1
+    assert data["result"] == {"content": [{"type": "text", "text": "a very large file"}]}
+
+    with c.stream("GET", "/api/v1/sessions/s1/events?want=tool:t2") as r:
+        _name, (data, eid) = first_frame(r.iter_lines())
+    assert eid == 1
+    assert data["result"] == {} and data["result_chars"] == len("a very large file")
+
+    # a malformed call entry is a 400, not a silent lean
+    r = c.get("/api/v1/sessions/s1/events?want=tool:")
+    assert r.status_code == 400
+
+    # the UI percent-encodes each entry (a provider's call id is not a bare
+    # word): the framework decodes it before the projection reads it
+    with c.stream("GET", "/api/v1/sessions/s1/events?want=tool%3At1") as r:
+        _name, (data, _eid) = first_frame(r.iter_lines())
+    assert data["result"] == {"content": [{"type": "text", "text": "a very large file"}]}
 
 
 def first_frame(lines) -> tuple[str, tuple[dict, int]]:

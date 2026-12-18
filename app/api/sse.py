@@ -12,34 +12,51 @@ phone, closed app — is simply evicted: the stream emits a ``gap`` event
 hub never issued — an app restart mints fresh hubs with ids from 1, and
 a pre-restart position must re-sync, not wait for the new hub to
 re-issue those ids. The producer never awaits a client — a dropped or
-slow connection never cancels, slows, or stalls a run. Memory is bounded
-(cap + one in-flight event; a delivery projection is cached per event per
-``want`` and is always smaller than the full body); the transcript on
-disk is never touched.
+slow connection never cancels, slows, or stalls a run. Memory is the ring
+cap plus whatever the projection cache holds beside it (below); the
+transcript on disk is never touched.
 
 The cap is a memory policy knob (``SERVITOR_SSE_RING_BYTES``, default
 50 MB) — it sizes the resume window, never a capability cap.
 
 The ring stores full events and projects at delivery, per subscriber:
 each consumer names the content bodies it wants (``want``, see
-``app.api.content``); the rest arrive redacted or dropped. The projection
-is cached on the entry, keyed by ``want``, so a second subscriber at the
-same projection pays no recompute.
+``app.api.content``); the rest arrive redacted or dropped. A projection
+is cached on the entry so a second subscriber at the same projection pays
+no recompute, keyed by the BODIES it kept rather than by the ask — so two
+asks that agree about a frame share one entry. An event caches at most ``PROJECTIONS_PER_EVENT`` of them and the
+cache is not counted against the cap: past the budget a projection is
+still delivered, it is simply recomputed.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from app.api.content import ContentProjection
+from app.api.content import ContentProjection, Heavy, delivery, keeper
 
 # the per-session replay cap (production default; per-hub configurable via
 # SseHub(cap_bytes=...), from SERVITOR_SSE_RING_BYTES)
 EVENT_BUFFER_CAP = 50 * 1024 * 1024
+
+# how many projections one event caches. A memory policy beside the ring
+# cap, never a limit on what a subscriber may ask for: the entry OUTLIVES
+# the subscription that filled it (the ring keeps the event for the resume
+# window), so an unbounded cache holds one copy of the frame per distinct
+# ask ever made. Past the budget a projection is still delivered, it is
+# simply recomputed.
+PROJECTIONS_PER_EVENT = 8
+
+
+def _dumps(record: Any) -> str:
+    """One event body in the wire form — the same compact JSON the ring
+    stores, so a projected frame is indistinguishable from a stored one."""
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+
 
 # the heartbeat sentinel name stream_events yields (the endpoint maps it to
 # a bare ":hb\n\n" comment line — no id, no data)
@@ -52,10 +69,14 @@ class SseEvent:
     name: str
     data: str  # compact JSON, utf-8
     nbytes: int
-    # (categories, droppable whole) for this event, or None when it carries
-    # no negotiable content (see ContentProjection.heavy_of)
-    heavy: tuple[frozenset[str], bool] | None = None
-    lean: dict[frozenset[str], str] = field(default_factory=dict)
+    # the bodies this event carries, or None when it has no negotiable
+    # content (see ContentProjection.heavy_of)
+    heavy: Heavy | None = None
+    # projections this event has been asked for, keyed by the bodies kept
+    # (at most PROJECTIONS_PER_EVENT of them)
+    lean: dict[frozenset[tuple[str, str | None]], str] = field(
+        default_factory=dict
+    )
 
 
 def ring_cap(cap_bytes: int | None) -> int:
@@ -78,7 +99,7 @@ class SseHub:
         self,
         session_id: str,
         cap_bytes: int | None = None,
-        projection: "ContentProjection | None" = None,
+        projection: ContentProjection | None = None,
     ) -> None:
         """``projection`` is this hub's content policy; with none every
         subscriber gets every body (the app-wide stream carries lifecycle
@@ -111,13 +132,8 @@ class SseHub:
     def publish(self, name: str, data: dict[str, Any] | str) -> int:
         """Append one event; return its id. Synchronous. Never blocks on a
         consumer — eviction is unconditional (the gap contract)."""
-        heavy = (
-            self.projection.heavy_of(data) if self.projection else None
-        )
-        if isinstance(data, str):
-            data_str = data
-        else:
-            data_str = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        heavy = self.projection.heavy_of(data) if self.projection else None
+        data_str = data if isinstance(data, str) else _dumps(data)
         ev = SseEvent(
             id=self._next_id,
             name=name,
@@ -200,24 +216,46 @@ class SseHub:
     def events_after(self, cursor: int) -> list[SseEvent]:
         return [e for e in self._ring if e.id > cursor]
 
-    def body(self, ev: SseEvent, want: frozenset[str]) -> str | None:
+    def body(
+        self, ev: SseEvent, keeps: Callable[[str, str | None], bool]
+    ) -> str | None:
         """The body this subscriber receives for ``ev``: full when it asked
-        for everything the event carries, a projection otherwise, or None
-        when the frame's only payload was a body it did not ask for (the
-        caller still advances the cursor)."""
-        if ev.heavy is None or ev.heavy[0] <= want:
+        for every body the event carries, a projection otherwise, or None
+        for a repeated delta it asked for none of (the caller still
+        advances the cursor).
+
+        All three answers come off one comparison against the record's own
+        account of itself (``Heavy.bodies``), so a frame is never reported
+        as carrying less than it does. A projection is cached under the
+        BODIES it kept, not under the ask that made it (see
+        ``app.api.content.delivery``)."""
+        if ev.heavy is None:
             return ev.data
-        if ev.heavy[1]:
+        bodies = ev.heavy.bodies
+        kept = delivery(bodies, keeps)
+        if not kept and ev.heavy.droppable:
+            # nothing is asked for and the frame is a repeated delta: not
+            # sent at all
             return None
-        cached = ev.lean.get(want)
+        if len(kept) == len(bodies):
+            return ev.data  # everything in it is asked for
+        # its projection is keyed under the BODIES it kept, shared with
+        # every other ask that keeps the same of this frame
+        return self._project(ev, kept, keeps)
+
+    def _project(
+        self,
+        ev: SseEvent,
+        kept: frozenset[tuple[str, str | None]],
+        keeps: Callable[[str, str | None], bool],
+    ) -> str:
+        """The redacted form of ``ev``, cached under the bodies it keeps."""
+        assert self.projection is not None  # heavy implies a projection
+        cached = ev.lean.get(kept)
         if cached is None:
-            assert self.projection is not None  # heavy implies a projection
-            cached = json.dumps(
-                self.projection.redact(json.loads(ev.data), want),
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            ev.lean[want] = cached
+            cached = _dumps(self.projection.redact(json.loads(ev.data), keeps))
+            if len(ev.lean) < PROJECTIONS_PER_EVENT:
+                ev.lean[kept] = cached
         return cached
 
     def consume(self, sub_id: int, up_to_id: int) -> None:
@@ -338,6 +376,7 @@ async def stream_events(
     consumed exactly like a filtered one, so lean and verbose subscribers
     resume from the same place.
     """
+    keeps = keeper(want)
     if gap:
         # the requested position was evicted: the client must re-sync from the API
         cursor = hub.latest_id
@@ -349,7 +388,7 @@ async def stream_events(
             if await is_disconnected():
                 return
             if kinds is None or e.name in kinds:
-                body = hub.body(e, want)
+                body = hub.body(e, keeps)
                 if body is not None:
                     yield (e.name, body, e.id)
             cursor = e.id
@@ -380,7 +419,7 @@ async def stream_events(
             if await is_disconnected():
                 return
             if kinds is None or e.name in kinds:
-                body = hub.body(e, want)
+                body = hub.body(e, keeps)
                 if body is not None:
                     yield (e.name, body, e.id)
         if batch:

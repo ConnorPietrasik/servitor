@@ -1536,7 +1536,7 @@
           "chat"
         ],
         "summary": "Messages",
-        "description": "Authoritative active-branch rows (messages plus the compaction\nmarkers between them): the UI's reattach base.\nThe SSE stream is the LIVE TAIL only \u2014 on load the client fetches\nhere and then follows events from the leaf; it never replays.\n\n``?want=`` projects the same bodies the stream projects (an unknown\ncategory is a 400, not a silent omission).",
+        "description": "Authoritative active-branch rows (messages plus the compaction\nmarkers between them): the UI's reattach base.\nThe SSE stream is the LIVE TAIL only \u2014 on load the client fetches\nhere and then follows events from the leaf; it never replays.\n\n``?want=`` projects the same bodies the stream projects, one\nparameter per entry: the categories ``thinking``, ``tools``,\n``compaction``, and one ``tool:<id>`` per call whose bodies the\ncaller is showing (an unknown category or a malformed entry is a\n400, not a silent omission). A tool body rides when its category is\nwanted OR its call is named \u2014 everything else arrives with its size.",
         "operationId": "messages_api_v1_sessions__sid__messages_get",
         "parameters": [
           {
@@ -1553,14 +1553,10 @@
             "in": "query",
             "required": false,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
               "title": "Want"
             }
           }
@@ -3419,7 +3415,7 @@
           "events"
         ],
         "summary": "Events",
-        "description": "The session's live tail. Default lean: thinking, tool, and\ncompaction-summary bodies arrive only for a subscriber that asked\n(``?want=thinking,tools,compaction``); expanding a panel\nre-subscribes and the ring replays the bodies.",
+        "description": "The session's live tail. Default lean: thinking, tool, and\ncompaction-summary bodies arrive only for a subscriber that asked\n(``?want=`` \u2014 one parameter per entry: the categories ``thinking``,\n``tools``, ``compaction``, plus one ``tool:<id>`` per call whose\nbodies are on screen). Naming a call buys that call's bodies alone;\na repeated delta carrying none of them is not sent at all (the\ncursor still advances). Expanding a panel re-subscribes; the ring\nkeeps the full events.",
         "operationId": "events_api_v1_sessions__sid__events_get",
         "parameters": [
           {
@@ -3453,14 +3449,10 @@
             "in": "query",
             "required": false,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
               "title": "Want"
             }
           }
@@ -3575,7 +3567,7 @@
           "events"
         ],
         "summary": "Global Events",
-        "description": "App-wide stream: lifecycle transitions and run state for every\nsession \u2014 what lets the sessions list follow reality on its own\nwithout polling.\n\n``?head=1`` (what the list screen uses) takes no replay: it wants\n\"did anything change?\"; a reconnect with Last-Event-ID resumes\nexactly where it stopped either way.\n\n``?kinds=a,b`` is a per-subscription view: this subscriber is\ndelivered only the named kinds (``gap`` rides whatever the view is\n\u2014 it is the stream's own resync frame, not a kind). The stream\nstill carries exactly GLOBAL_EVENTS \u2014 the view is a subset of the\ncontract, and an unknown kind is a 400 \u2014 ``gap`` excepted.",
+        "description": "App-wide stream: lifecycle transitions and run state for every\nsession \u2014 what lets the sessions list follow reality on its own\nwithout polling.\n\n``?head=1`` (what the list screen uses) takes no replay: it wants\n\"did anything change?\"; a reconnect with Last-Event-ID resumes\nexactly where it stopped either way.\n\n``?kinds=a,b`` is a per-subscription view: this subscriber is\ndelivered only the named kinds (``gap`` rides whatever the view is\n\u2014 it is the stream's own resync frame, not a kind). The stream\nstill carries exactly GLOBAL_EVENTS \u2014 the view is a subset of the\ncontract, and an unknown kind is a 400 \u2014 ``gap`` excepted. A\ncomma-joined list is enough here because the kinds are a closed set\nthis app names; ``?want=`` takes one parameter per entry because\nits entries are ids a provider minted.",
         "operationId": "global_events_api_v1_events_get",
         "parameters": [
           {
@@ -9576,7 +9568,7 @@
           "tool_calls"
         ],
         "title": "Msg",
-        "description": "One active-branch row: a message, or a compaction marker between\nmessages. Bodies arrive whole only for a subscriber that asked\n(``?want=thinking,tools,compaction``); a withheld one is empty with\nits size left behind."
+        "description": "One active-branch row: a message, or a compaction marker between\nmessages. Bodies arrive whole only for a body a subscriber asked for \u2014\n``?want=`` takes one entry per ask: a category (``thinking``, ``tools``,\n``compaction``) or one ``tool:<toolCallId>`` per call it is showing \u2014 and\na withheld one is empty with its size left behind."
       },
       "MsgBlock": {
         "properties": {

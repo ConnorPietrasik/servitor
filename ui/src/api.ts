@@ -212,11 +212,29 @@ export const abort = (sid: string) =>
   jpost<{ ok: boolean }>(`/api/v1/sessions/${sid}/abort`);
 
 // ---- transcript fetch (reattach: fetch, never replay) ----
-// the content categories the server can project out of a delivery
-// (app/api/content.py); none are sent until a subscriber asks
-export type Want = "thinking" | "tools" | "compaction";
-const wantQs = (want: Want[], first: boolean) =>
-  want.length ? `${first ? "?" : "&"}want=${want.join(",")}` : "";
+// what the server can project out of a delivery (app/api/content.py);
+// nothing is sent until a subscriber asks. A category is the blunt
+// instrument (`tools` = every tool body of the session, and what the
+// "expanded by default" box buys); `tool:<id>` is the fine one — that one
+// call's bodies and no other, so opening a single panel buys that panel
+// and does not put the whole run on the wire.
+export type Want = "thinking" | "tools" | "compaction" | `tool:${string}`;
+// one call's want entry, from the tool call id a panel is keyed by
+export const wantCall = (id: string): Want => `tool:${id}`;
+// One `?want=` QUERY PARAMETER PER ENTRY. The server reads a repeated
+// parameter, so an entry is a whole call id and never has to survive a
+// separator: `encodeURIComponent` cannot help a comma-joined list, because
+// the parameter is URL-decoded before anything looks at it and a call id
+// carrying a literal comma then reads as two entries — one unrepresentable
+// id would fail the whole request, a per-panel concern taking down the
+// entire transcript. Percent-encoding still matters: it is what keeps a
+// call id's `&`, `#`, `=` or space out of the URL's own syntax.
+export const wantQs = (want: Want[], first: boolean) =>
+  want
+    .map(
+      (w, i) => `${first && i === 0 ? "?" : "&"}want=${encodeURIComponent(w)}`,
+    )
+    .join("");
 
 export const getMessages = (sid: string, want: Want[] = []) =>
   jget<MessagesResp>(`/api/v1/sessions/${sid}/messages${wantQs(want, true)}`);

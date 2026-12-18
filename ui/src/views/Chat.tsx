@@ -9,12 +9,27 @@ import type {
   ModelEntry,
   ModelSel,
   MsgBlock,
+  Row,
   SessionRow,
   ToolCall,
   ToolImage,
 } from "../types";
 import { modelKey } from "../types";
 import { feedBlock, openBlock, settleText, settleThinking, thinkingPanels, thinkingTotal } from "../blocks";
+import { fp } from "../identity";
+import { toolWants } from "../panels";
+import {
+  LIVE_RESULT,
+  liveSlot,
+  recarry,
+  resultText,
+  roleOrdinals,
+  rowKey,
+  settled,
+  tailCarryTarget,
+  toolImages,
+  toolResultRow,
+} from "../rows";
 import Message, { CompactionRow } from "../components/Message";
 import Files, { type FileEvent } from "../components/Files";
 import { BrowserPanel } from "../components/Browser";
@@ -79,24 +94,6 @@ interface ToolLine {
   // the pictures of the output: the meters alone while this subscriber is
   // lean, the bytes too once it asked for tool bodies
   images?: ToolImage[];
-}
-
-// fingerprint for snapshot/live dedup (events carry no entry ids):
-// role + text + the thinking body. A completed message already in the
-// fetched snapshot is never appended twice. Lean rows withhold the
-// thinking TEXT (it arrives as ""), so the body's SIZE joins the
-// fingerprint too — without it, two identical answers in a lean view
-// collide and the second is deduped away. Both projections report the
-// same size, so a message fingerprints identically lean and verbose.
-function fp(m: {
-  role: string;
-  text: string;
-  thinking: string;
-  thinking_chars?: number;
-}): string {
-  return `${m.role}|${m.text}|${m.thinking}|${
-    charCount(m.thinking) || m.thinking_chars || 0
-  }`;
 }
 
 // ---- per-session scroll position (restored after a re-attach) ---------
@@ -186,22 +183,11 @@ function anchorFp(m: Msg): string {
 // human opened must survive that. The content (assistant text is never
 // projected) says WHICH message; the per-role ordinal says WHICH twin — a
 // repeated exchange produces identical content, and a shared key would open
-// and close both panels at once. The ordinal is stable for a message's
-// life: entries are only appended after it, and a re-attach's interleaved
-// tool rows are a different role (a list index would not survive that — the
-// live list has no tool rows). A fork clears the state with the branch;
+// and close both panels at once. A fork clears the state with the branch;
 // a compaction renumbers the survivors and orphans an open panel's state,
 // which the next fork or session change sweeps. The tail is keyed as the
 // tail: its text is still growing.
-function roleOrdinals(msgs: Msg[]): number[] {
-  const seen: Record<string, number> = {};
-  return msgs.map((m) => {
-    const o = seen[m.role] ?? 0;
-    seen[m.role] = o + 1;
-    return o;
-  });
-}
-function panelKey(m: Msg, ordinal: number, tail: boolean): string {
+function panelKey(m: Row, ordinal: number, tail: boolean): string {
   if (tail) return "__tail__";
   const ids = m.tool_calls.map((t) => t.id).join(",");
   return `${ordinal}.${m.role}.${m.text.length}.${fnv1a(`${m.text}|${ids}`)}`;
@@ -218,6 +204,23 @@ const NEAR_BOTTOM = 120;
 let seq = 0;
 const nextSeq = () => ++seq;
 
+// a minted in-flight assistant slot: the id names it on the wire, the uid
+// is the key its row keeps across every re-identification (its settle, a
+// re-attach's carry) — see Row.uid
+const mintSlot = () => liveSlot(() => String(nextSeq()));
+
+// how long a burst of projection changes waits before the correction it
+// earns: with one want entry per open call, N panels in one gesture are N
+// corrections otherwise, in both directions.
+const WIRE_DEBOUNCE_MS = 120;
+
+// a live tool result the snapshot does not carry yet: pi appends the entry
+// a moment AFTER it emits the message, so a fetch can beat the append and
+// hold the row lean for the life of the tab. Re-fetch after the window,
+// bounded — a result that never lands must not loop.
+const RESULT_RETRY_MS = 750;
+const RESULT_RETRY_MAX = 3;
+
 export default function Chat() {
   const { sid } = useParams<{ sid: string }>();
   const nav = useNavigate();
@@ -232,7 +235,7 @@ export default function Chat() {
   // set when close() releases the session ON PURPOSE: a deliberate close is
   // not a leaving — the namer must not be asked for a session being destroyed
   const closedRef = useRef(false);
-  const [msgs, setMsgs] = useState<Msg[]>([]);
+  const [msgs, setMsgs] = useState<Row[]>([]);
   const [tools, setTools] = useState<ToolLine[]>([]);
   const [running, setRunning] = useState(false);
   // a send is in flight: the composer locks until it lands — a failure must
@@ -309,7 +312,7 @@ export default function Chat() {
   const [showCaps, setShowCaps] = useState(false);
   const [modelErr, setModelErr] = useState<string | null>(null);
 
-  const msgsRef = useRef<Msg[]>([]);
+  const msgsRef = useRef<Row[]>([]);
   msgsRef.current = msgs;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -324,23 +327,25 @@ export default function Chat() {
   const [openCompaction, setOpenCompaction] = useState<Map<string, boolean>>(
     () => new Map(),
   );
-  // The categories to ask the server for: the checkbox (every panel of the
-  // kind is open, including ones not written yet) or any panel opened by
-  // hand. The compaction summary has no checkbox — its row is hidden by
-  // default and only an open panel puts it on the wire. Collapsing one
-  // panel while the default is on does NOT go lean — a message not yet
-  // arrived would open onto nothing.
+  // What to ask the server for: a category while its box is checked or one
+  // of its panels is open, and one `tool:<id>` per open tool panel. The
+  // checkbox is the line between LIVE and CLICK-TO-FETCH (see `toolWants`).
+  // The compaction summary has no checkbox.
   const want = useMemo<api.Want[]>(() => {
-    const w: api.Want[] = [];
+    const w = new Set<api.Want>();
     if (settings.expand_thinking || [...openThinking.values()].some(Boolean))
-      w.push("thinking");
-    if (settings.expand_tools || [...openTool.values()].some(Boolean))
-      w.push("tools");
-    if ([...openCompaction.values()].some(Boolean)) w.push("compaction");
-    return w;
+      w.add("thinking");
+    for (const entry of toolWants(openTool, settings.expand_tools))
+      w.add(entry);
+    if ([...openCompaction.values()].some(Boolean)) w.add("compaction");
+    return [...w];
   }, [settings, openThinking, openTool, openCompaction]);
   const wantRef = useRef(want);
   wantRef.current = want;
+  // The want as a VALUE, which is what the wire effect below keys on: `want`
+  // is recomputed on every frame, and a re-run re-arms that debounce. One
+  // JSON array, never a join: a call id may hold the separator.
+  const wantVal = JSON.stringify(want);
   // The stream's own position: a projection change re-opens the stream
   // from here, not the snapshot cursor (that one is only right for the
   // first connect; replaying from it would re-apply delivered events and
@@ -354,6 +359,14 @@ export default function Chat() {
   // spurious grow-attach, then a spurious retune orphaning the new
   // session's first snapshot)
   const streamWantRef = useRef<api.Want[] | null>(null);
+  // the pending debounced wire correction (see the wire-follows-screen
+  // effect): a session change or an unmount cancels it, or it would fetch
+  // for a view that is already gone
+  const wireTimer = useRef<number | null>(null);
+  // the pending retry for a live tool result a snapshot did not carry yet,
+  // and how many it has taken (see RESULT_RETRY_MS)
+  const resultTimer = useRef<number | null>(null);
+  const resultTries = useRef(0);
   const queue = useRef<{ name: string; data: unknown }[]>([]);
   const flushTimer = useRef<number | null>(null);
   const unsubRef = useRef<(() => void) | null>(null);
@@ -494,6 +507,14 @@ export default function Chat() {
       }
       case "agent_settled":
         setRunning(false);
+        // a settled run has no call in flight, so a line still marked
+        // running is one whose end was lost with the process — and a
+        // stranded "running" would hold its call out of the want for good
+        setTools((cur) =>
+          cur.some((t) => t.status === "running")
+            ? cur.map((t) => (t.status === "running" ? { ...t, status: "error" } : t))
+            : cur,
+        );
         break;
       case "learnings_staged":
         // the queue moved for this session: the badge is the row's count,
@@ -520,13 +541,14 @@ export default function Chat() {
       case "message_start": {
         const m = d.message ?? {};
         if (m.role === "assistant") {
+          // the id names the row on the wire, the uid is the key it keeps
+          const slot = mintSlot();
           setMsgs((cur) => [
             ...cur,
             {
-              id: `live-a-${nextSeq()}`,
+              ...slot,
               parent_id: null,
               timestamp: null,
-              role: "assistant",
               text: "",
               thinking: "",
               thinking_signature: "",
@@ -576,21 +598,21 @@ export default function Chat() {
           const tail = cur[cur.length - 1];
           const hasSlot =
             tail.role === "assistant" && tail.id.startsWith("live-a-");
-          const next = hasSlot
-            ? [...cur]
-            : [
+          const slot = hasSlot ? undefined : mintSlot();
+          const next = slot
+            ? [
                 ...cur,
                 {
-                  id: `live-a-${nextSeq()}`,
+                  ...slot,
                   parent_id: null,
                   timestamp: null,
-                  role: "assistant" as const,
                   text: "",
                   thinking: "",
                   thinking_signature: "",
                   tool_calls: [],
                 },
-              ];
+              ]
+            : [...cur];
           const i = next.length - 1;
           const last = { ...next[i] };
           const t = ev.type;
@@ -638,6 +660,11 @@ export default function Chat() {
             last.thinking_chars = thinkingTotal(blocks);
           } else if (t === "toolcall_start") {
             openBlock(blocks, "tool", ev.contentIndex);
+            // the wire names the call on the event itself: read the id
+            // here or the row has none until `toolcall_end`, and a panel
+            // opened in between is keyed by the tool's NAME — no call to
+            // name on the wire, and open state orphaned when the real id
+            // lands
             last.tool_calls = [
               ...last.tool_calls,
               { id: ev.id ?? "", name: ev.toolName ?? "", arguments: {} },
@@ -678,7 +705,7 @@ export default function Chat() {
         const m = d.message ?? {};
         if (m.role === "assistant") {
           setMsgs((cur) => {
-            const nm = mapMessage({ id: `live-end-${nextSeq()}`, message: m });
+            let nm = mapMessage({ id: `live-end-${nextSeq()}`, message: m });
             if (!nm) return cur;
             // replace the trailing partial assistant slot (if any), else
             // append; dedup against the snapshot — a hit means the
@@ -686,12 +713,47 @@ export default function Chat() {
             // the snapshot's own copy), so the trailing partial goes
             // with it: returning cur would leave the slot as a duplicate
             let arr = [...cur];
-            if (arr.length && arr[arr.length - 1].role === "assistant" && arr[arr.length - 1].id.startsWith("live-a-")) {
+            const tail = arr[arr.length - 1];
+            if (arr.length && tail.role === "assistant" && tail.id.startsWith("live-a-")) {
+              // the settled row IS that slot: it keeps its key, or the row
+              // remounts here and every open panel goes with it
+              nm = settled(tail, nm);
               arr = arr.slice(0, -1);
             }
             if (arr.some((x) => fp(x) === fp(nm))) return arr;
             return [...arr, nm];
           });
+        } else if (m.role === "toolResult") {
+          // the output's row, live: without it a finished tool has nowhere
+          // to put its output — the line's partial is the RUNNING body, so
+          // the bytes would leave the screen at completion and only return
+          // with the next snapshot. The BODY only rides when the ask covers
+          // it; otherwise the row carries the size and the panel is the
+          // fetch (panels.ts).
+          const nm = toolResultRow(`${LIVE_RESULT}${nextSeq()}`, m);
+          if (!nm) break;
+          const call = nm.tool_call_id;
+          setMsgs((cur) => {
+            // one row per CALL — the identity the snapshot's copy of the
+            // same entry carries too, so a redelivery cannot double it
+            if (
+              call &&
+              cur.some((x) => x.role === "tool_result" && x.tool_call_id === call)
+            )
+              return cur;
+            return [...cur, nm];
+          });
+          // the line's copy of the pictures goes with the row, or both
+          // render them. Only the OUTPUT: the line's status and duration are
+          // its own, set by `tool_execution_end` a frame earlier.
+          if (call)
+            setTools((cur) =>
+              cur.some((t) => t.toolCallId === call && t.images)
+                ? cur.map((t) =>
+                    t.toolCallId === call ? { ...t, images: undefined } : t,
+                  )
+                : cur,
+            );
         }
         break;
       }
@@ -751,7 +813,7 @@ export default function Chat() {
         setTools((cur) =>
           cur.map((t) =>
             t.toolCallId === d.toolCallId && t.status === "running"
-              ? { ...t, result: partialText(d.partialResult), status: "running" }
+              ? { ...t, result: resultText(d.partialResult), status: "running" }
               : t,
           ),
         );
@@ -1000,8 +1062,8 @@ export default function Chat() {
   // `keepScroll` marks the projection change: the same transcript is
   // arriving with more of its bodies, so the viewport stays put —
   // restoring the saved position would move the human away from the panel
-  // they just opened. Every other attach is a new view and earns the
-  // restore.
+  // they just opened. It also marks this attach as NOT a new view: only the
+  // branch is re-read, the row/run state/dialogs are left to the stream.
   const attach = useCallback(
     async (keepScroll = false, carryInFlight = true) => {
     if (!idRef.current) return;
@@ -1041,6 +1103,19 @@ export default function Chat() {
         inFlight !== null &&
         m.messages.filter((x) => x.role === "assistant").length >=
           pre.filter((x) => x.role === "assistant").length;
+      // a live tool result the snapshot does not carry yet: pi appends the
+      // entry a moment AFTER it emits the message. Keep it, under the key it
+      // already has, ahead of the carried in-flight message.
+      const have = new Set<string>();
+      for (const x of m.messages)
+        if (x.role === "tool_result" && x.tool_call_id)
+          have.add(x.tool_call_id);
+      const pendingResults = pre.filter(
+        (x) =>
+          x.role === "tool_result" &&
+          x.id.startsWith(LIVE_RESULT) &&
+          !have.has(x.tool_call_id ?? ""),
+      );
       // a re-attach (gap re-sync, fork) replaces the transcript wholesale:
       // drop the old stream's queued events, else a pending flush applies
       // them on top of the fresh snapshot. The clear sits here, not at the
@@ -1049,43 +1124,72 @@ export default function Chat() {
       // drop the queue — its snapshot never lands, and the queue (events at
       // or below the cursor the new stream resumes from) is the only copy
       queue.current = [];
-      setMsgs(
-        inFlight && !settledWhileFetching
-          ? [...m.messages, { ...inFlight, id: `live-a-${nextSeq()}` }]
-          : m.messages
-      );
+      setMsgs([
+        ...m.messages,
+        ...pendingResults,
+        ...(inFlight && !settledWhileFetching
+          ? [recarry(inFlight, () => String(nextSeq()))]
+          : []),
+      ]);
       // the branch's model; null = never switched (the config default runs)
       setMsgModel(m.model ?? null);
-      // the snapshot renders completed tool results as rows: a live entry
-      // whose result is already in it would re-render the call inside the
-      // assistant row. The rest stays — a running tool's end event arrives
-      // on the fresh stream from the cursor, and a done entry whose row is
-      // not (yet) in the snapshot is still its only status line
-      const settled = new Set<string>();
+      // the snapshot renders completed tool results as rows, so a live
+      // entry still marked RUNNING whose result is already in it is a
+      // spinner nothing will ever stop: drop it. A FINISHED entry stays —
+      // its status and duration are the call line's own
+      const settledIds = new Set<string>();
       for (const x of m.messages)
-        if (x.role === "tool_result") settled.add(x.tool_call_id ?? "");
-      setTools((cur) => cur.filter((t) => !settled.has(t.toolCallId)));
+        if (x.role === "tool_result") settledIds.add(x.tool_call_id ?? "");
+      setTools((cur) =>
+        cur.some((t) => settledIds.has(t.toolCallId) && t.status === "running")
+          ? cur.filter(
+              (t) => !(settledIds.has(t.toolCallId) && t.status === "running"),
+            )
+          : cur,
+      );
+      // a fetch that beat pi's append of the entry holds the row lean
+      // until the next attach: re-fetch once the window has passed
+      if (pendingResults.length) {
+        if (resultTries.current < RESULT_RETRY_MAX) {
+          resultTries.current += 1;
+          if (resultTimer.current !== null)
+            window.clearTimeout(resultTimer.current);
+          resultTimer.current = window.setTimeout(() => {
+            resultTimer.current = null;
+            if (gen !== attachGen.current || idRef.current !== s) return;
+            void attach(true, carryInFlight);
+          }, RESULT_RETRY_MS);
+        }
+      } else {
+        resultTries.current = 0;
+      }
       // a full snapshot is the restore point: put the human back where the
       // tab last left them (or at the latest, the default)
       if (!keepScroll) restoreRef.current = loadScrollPos(s);
-      const r = await api.getSession(s);
-      if (gen !== attachGen.current) return; // superseded by a newer attach
-      if (idRef.current !== s) return; // navigated away during fetch
-      setRow(r);
-      // seed run state from the row, not the stream tail: agent_start/
-      // agent_settled for a run already in flight fired before our cursor
-      // and will not be redelivered
-      setRunning(r.busy);
-      // the catalog of the version this session runs — once per version,
-      // never polled; on failure the chip keeps its default label
-      void api
-        .catalogFor(s, r.config_version)
-        .then((c) => {
-          if (idRef.current === s && attachGen.current === gen) setCatalog(c);
-        })
-        .catch(() => {});
-      // a returning client is re-offered any still-pending dialog
-      void refreshDialogs();
+      // `keepScroll` marks a projection change, not a new view: the row, the
+      // run state and the pending dialogs were seeded by the attach that
+      // opened this stream and ride it since, so a grow re-opens the stream
+      // and nothing else. One branch fetch per correction, not four.
+      if (!keepScroll) {
+        const r = await api.getSession(s);
+        if (gen !== attachGen.current) return; // superseded by a newer attach
+        if (idRef.current !== s) return; // navigated away during fetch
+        setRow(r);
+        // seed run state from the row, not the stream tail: agent_start/
+        // agent_settled for a run already in flight fired before our cursor
+        // and will not be redelivered
+        setRunning(r.busy);
+        // the catalog of the version this session runs — once per version,
+        // never polled; on failure the chip keeps its default label
+        void api
+          .catalogFor(s, r.config_version)
+          .then((c) => {
+            if (idRef.current === s && attachGen.current === gen) setCatalog(c);
+          })
+          .catch(() => {});
+        // a returning client is re-offered any still-pending dialog
+        void refreshDialogs();
+      }
       openStream(s, m.cursor);
     } catch (e) {
       if (gen !== attachGen.current) return; // superseded: the newer attach owns the error
@@ -1145,6 +1249,17 @@ export default function Chat() {
         window.clearTimeout(forkTimer.current);
         forkTimer.current = null;
       }
+      if (wireTimer.current !== null) {
+        // the pending correction belongs to the session being left
+        window.clearTimeout(wireTimer.current);
+        wireTimer.current = null;
+      }
+      if (resultTimer.current !== null) {
+        // the pending result retry belongs to the session being left
+        window.clearTimeout(resultTimer.current);
+        resultTimer.current = null;
+      }
+      resultTries.current = 0;
       // leave with the position on disk, under this session's own key:
       // the pending throttled write would die with the component, and
       // idRef already moved on to the next session
@@ -1152,41 +1267,53 @@ export default function Chat() {
     };
   }, [attach, sid, flushPersist]);
 
-  // The wire follows the screen: a category is on it while any panel of
-  // its kind is open (or its box is checked), off when none is. Growing
-  // re-attaches (the lean snapshot never carried the new bodies, and the
-  // re-attach switches the live tail's projection too); shrinking
-  // re-opens the stream only. The comparison is against the projection
-  // the OPEN stream was minted with (streamWantRef): a delta between
-  // consecutive want values reads the previous session's state across a
-  // sid change (the maps clear one render later) and would fire a
-  // spurious grow-attach, then a spurious retune that orphans the new
-  // session's first snapshot. No stream yet (null): nothing to act on —
-  // the pending attach opens the stream with the current want.
+  // The wire follows the screen: a category while any panel of its kind is
+  // open (or its box is checked), a call while ITS panel is open, neither
+  // when nothing asks. Growing re-attaches (the lean snapshot never carried
+  // the new bodies, and the re-attach switches the live tail's projection
+  // too); shrinking re-opens the stream only — what is already on screen
+  // stays. The comparison is against the projection the OPEN stream was
+  // minted with (streamWantRef), never a previous want value: a delta read
+  // across a sid change would fire a spurious grow-attach and then a
+  // spurious retune. Both directions are debounced — the decision is re-read
+  // when the timer fires, against the stream as it THEN is, so a burst that
+  // grows and shrinks back lands on no correction at all.
   useEffect(() => {
+    if (streamWantRef.current === null) return;
     const streamWant = streamWantRef.current;
-    if (streamWant === null) return;
-    const grew = want.some((c) => !streamWant.includes(c));
-    if (grew) {
-      void attach(true);
+    if (
+      !want.some((c) => !streamWant.includes(c)) &&
+      !streamWant.some((c) => !want.includes(c))
+    )
       return;
-    }
-    if (streamWant.some((c) => !want.includes(c))) retune();
-  }, [want, attach, retune]);
+    if (wireTimer.current !== null) window.clearTimeout(wireTimer.current);
+    wireTimer.current = window.setTimeout(() => {
+      wireTimer.current = null;
+      const now = streamWantRef.current;
+      if (now === null) return; // the session went away underneath us
+      const cur = wantRef.current;
+      if (cur.some((c) => !now.includes(c))) void attach(true);
+      else if (now.some((c) => !cur.includes(c))) retune();
+    }, WIRE_DEBOUNCE_MS);
+  }, [wantVal, attach, retune]);
 
   // The tail's thinking-panel states live under "__tail__"-prefixed keys
-  // (one per thinking block) while its text is still growing (a content
-  // key would change on every delta). When the tail changes, carry the
-  // human's choices to the message's content keys — else the panels they
-  // opened collapse the moment the next message lands, and an orphaned
-  // "__tail__" entry keeps the category on the wire for panels that no
-  // longer exist
-  const prevTailRef = useRef<{ id: string; ord: number } | null>(null);
-  useEffect(() => {
+  // (one per thinking block) while its text is still growing (a content key
+  // would change on every delta). When the tail changes, carry the human's
+  // choices to the message's content keys — else the panels they opened
+  // collapse the moment the next message lands.
+  //
+  // A LAYOUT effect: the carry has to land before the browser paints the
+  // turn boundary, or the panel paints one frame closed and the re-open is a
+  // visible blink on every tool turn
+  const prevTailRef = useRef<{ key: string; ord: number } | null>(null);
+  useLayoutEffect(() => {
     const last = msgs[msgs.length - 1];
-    const tailId = last && last.role === "assistant" ? last.id : null;
+    // keyed by what the RENDER keys it under, not by its id: a settle and a
+    // re-attach's carry both re-identify the row
+    const tailKey = last && last.role === "assistant" ? rowKey(last) : null;
     const prev = prevTailRef.current;
-    if (prev && prev.id !== tailId) {
+    if (prev && prev.key !== tailKey) {
       const tailEntries = [...openThinking.entries()].filter(([k]) =>
         k.startsWith(TAIL_PREFIX),
       );
@@ -1198,77 +1325,40 @@ export default function Chat() {
       };
       const dropTail = () => setOpenThinking(withoutTail);
       if (tailEntries.length) {
-        // A new tail at the OLD tail's own ordinal is the same message
-        // re-identified (a re-attach hands it the transcript's id): its
-        // state already rides "__tail__" — nothing to carry. Otherwise the
-        // old tail settled or is gone. A content fingerprint cannot
-        // re-identify it: it changes when the final deltas or a projection
-        // change land in the same render as the tail swap. Position can —
-        // nothing is ever inserted before a settled message, so the old
-        // tail is the last assistant other than the new tail (by id first,
-        // the common case where the settle kept the transcript's id)
         const ords = roleOrdinals(msgs);
-        const tailIdx =
-          tailId === null ? -1 : msgs.findIndex((x) => x.id === tailId);
-        const tailOrd = tailIdx >= 0 ? ords[tailIdx] : -1;
-        if (prev.id.startsWith("live-a-")) {
-          // the old tail was IN FLIGHT: a re-fetch cannot contain it, so
-          // nothing of it is in this list and there is no predecessor to
-          // carry to (that message is a different one the human never
-          // touched). It returns at its own ordinal — carried slot,
-          // re-minted slot, or the settled row once pi persists it — so
-          // keep its state under "__tail__". A tail at a HIGHER ordinal
-          // means it never came back (its end was lost in the fetch
-          // window): drop the state, or it would land on the NEXT
-          // message's panel
-          if (tailOrd > prev.ord) dropTail();
-        } else if (tailOrd !== prev.ord) {
-          let target = msgs.findIndex((x) => x.id === prev.id);
-          if (target < 0)
-            for (let i = msgs.length - 1; i >= 0; i--)
-              if (msgs[i].role === "assistant" && msgs[i].id !== tailId) {
-                target = i;
-                break;
-              }
-          if (target >= 0) {
-            const key = panelKey(msgs[target], ords[target], false);
-            // a state for a block the settled render no longer offers
-            // (a manifest that fell back) is dropped with the tail's
-            // other keys, or it would keep the category on the wire for
-            // a panel that does not exist
-            const panels = thinkingPanels(msgs[target]);
-            setOpenThinking((cur) => {
-              const next = withoutTail(cur);
-              for (const [k, open] of tailEntries) {
-                const n = Number(k.slice(TAIL_PREFIX.length + 2));
-                if (!(n >= 0 && n < panels)) continue;
-                const ck = `${key}:${k.slice(TAIL_PREFIX.length)}`;
-                if (next.get(ck) === undefined) next.set(ck, open);
-              }
-              return next;
-            });
-          } else {
-            // the old tail is not in the list (a compaction removed it):
-            // drop the state, or it keeps the category on the wire for a
-            // panel that no longer exists
-            dropTail();
-          }
+        // -2 is the tail itself: its state already rides "__tail__", so
+        // there is nothing to carry and nothing to drop
+        const target = tailCarryTarget(msgs, prev, tailKey);
+        if (target >= 0) {
+          const key = panelKey(msgs[target], ords[target], false);
+          // a state for a block the settled render no longer offers (a
+          // manifest that fell back) goes with the tail's other keys, or it
+          // would keep the category on the wire for a panel that does not
+          // exist
+          const panels = thinkingPanels(msgs[target]);
+          setOpenThinking((cur) => {
+            const next = withoutTail(cur);
+            for (const [k, open] of tailEntries) {
+              const n = Number(k.slice(TAIL_PREFIX.length + 2));
+              if (!(n >= 0 && n < panels)) continue;
+              const ck = `${key}:${k.slice(TAIL_PREFIX.length)}`;
+              if (next.get(ck) === undefined) next.set(ck, open);
+            }
+            return next;
+          });
+        } else if (target === -1) {
+          // gone from the list (a compaction): drop the state, or it keeps
+          // the category on the wire for a panel that does not exist
+          dropTail();
         }
-        // else the new tail is the old tail re-identified (a re-attach
-        // hands it the transcript's id, ordinal unchanged): its state
-        // already rides "__tail__" — nothing to carry, nothing to drop
       }
     }
     prevTailRef.current =
-      tailId !== null
-        ? { id: tailId, ord: roleOrdinals(msgs)[msgs.length - 1] }
-        : // the in-flight tail is absent from a re-fetch's snapshot but
-          // not gone: hold the prev so its successor (arriving at its
-          // own ordinal) is judged by the ordinal rule, not dropped at
-          // the user-tail seam
-          prev && prev.id.startsWith("live-a-")
-          ? prev
-          : null;
+      tailKey !== null
+        ? { key: tailKey, ord: roleOrdinals(msgs)[msgs.length - 1] }
+        : // not a message right now (a tool result, a user row, a compaction
+          // landed on top): hold the prev, or its carry never happens
+          prev;
   }, [msgs, openThinking]);
 
   // A hidden tab holds its socket open (and the radio with it) — the cost
@@ -2041,7 +2131,7 @@ export default function Chat() {
                 if (m.role === "compaction") {
                   return (
                     <CompactionRow
-                      key={m.id}
+                      key={rowKey(m)}
                       m={m}
                       open={openCompaction.get(key) ?? false}
                       onOpen={(o) =>
@@ -2058,7 +2148,7 @@ export default function Chat() {
                     : [];
                 return (
                   <Message
-                    key={m.id}
+                    key={rowKey(m)}
                     m={m}
                     thinkingOpen={(b) => thinkingShown(`${key}:th${b}`)}
                     onToggleThinking={(b, o) =>
@@ -2386,78 +2476,24 @@ export default function Chat() {
   );
 }
 
-function partialText(p: any): string | undefined {
-  if (!p) return undefined;
-  const c = p.content;
-  if (Array.isArray(c))
-    return c
-      .filter((x: any) => x?.type === "text")
-      .map((x: any) => x.text)
-      .join("");
-  return undefined;
-}
-
-function resultText(r: any): string {
-  if (!r) return "";
-  const c = r.content;
-  if (typeof c === "string") return c;
-  if (Array.isArray(c))
-    return c
-      .filter((x: any) => x?.type === "text")
-      .map((x: any) => x.text)
-      .join("");
-  return "";
-}
-
-// The decoded size of a base64 body, without decoding it — the client's
-// mirror of content.py's _b64_bytes (a lean record arrives pre-metered;
-// this only meters the raw parts a subscriber that asked for tool bodies
-// received). The vectors are pinned server-side in
-// test_image_meter_counts_padding_the_way_base64_decodes — a drift here
-// would weigh the same picture differently as bytes than as withheld.
-function b64Bytes(data: string): number {
-  const pad = data.split("=").length - 1; // _b64_bytes counts '=' the same way
-  return Math.max(0, Math.floor(data.length / 4) * 3 - pad);
-}
-
-// The pictures a tool output carried. A subscriber that asked for tool
-// bodies gets the body verbatim, so its image parts are pi's own shape;
-// one that did not gets the server's size-only manifest under `images`.
-// Preferring the parts means a panel shows the picture the moment it has it.
-function toolImages(d: any): ToolImage[] | undefined {
-  const content = d.result?.content;
-  const parts = Array.isArray(content)
-    ? content
-    : content && typeof content === "object"
-      ? [content]
-      : [];
-  const imgs = parts
-    .filter((p: any) => p?.type === "image" && typeof p.data === "string" && p.data)
-    .map((p: any) => ({
-      mime: p.mimeType || "application/octet-stream",
-      bytes: b64Bytes(p.data),
-      data: p.data as string,
-    }));
-  if (imgs.length) return imgs;
-  return Array.isArray(d.images) && d.images.length ? d.images : undefined;
-}
-
+// The trailing assistant slot's settled form, from pi's own message_end.
+// The only caller is the assistant branch of `message_end`: a user row is
+// built at message_start and a tool result's row by `toolResultRow`, so
+// nothing else reaches here.
 function mapMessage(entry: { id: string; message: any }): Msg | null {
   const m = entry.message ?? {};
-  const role = m.role;
-  if (role !== "assistant" && role !== "user" && role !== "toolResult") return null;
+  if (m.role !== "assistant") return null;
   const content = m.content;
   let text = "";
   let thinking = "";
   let thinking_chars = 0;
   let thinking_omitted = false;
   const tool_calls: ToolCall[] = [];
-  // the order manifest (blocks.ts); assistant rows only
+  // the order manifest (blocks.ts)
   const blocks: MsgBlock[] = [];
-  const isAssistant = role === "assistant";
   if (typeof content === "string") {
     text = content;
-    if (isAssistant) blocks.push({ kind: "text", chars: content.length });
+    blocks.push({ kind: "text", chars: content.length });
   } else if (Array.isArray(content)) {
     for (const p of content) {
       if (!p) continue;
@@ -2467,18 +2503,17 @@ function mapMessage(entry: { id: string; message: any }): Msg | null {
         // same manifest for the same row
         if (typeof p.text !== "string") continue;
         text += p.text;
-        if (isAssistant) blocks.push({ kind: "text", chars: p.text.length });
+        blocks.push({ kind: "text", chars: p.text.length });
       } else if (p.type === "thinking") {
         if (typeof p.thinking !== "string") continue;
         const body = p.thinking;
         thinking += body;
         thinking_chars += p.thinking_chars ?? 0;
         if (p.thinking_omitted) thinking_omitted = true;
-        if (isAssistant)
-          blocks.push({
-            kind: "thinking",
-            chars: body.length || (p.thinking_chars ?? 0),
-          });
+        blocks.push({
+          kind: "thinking",
+          chars: body.length || (p.thinking_chars ?? 0),
+        });
       } else if (p.type === "toolCall") {
         tool_calls.push({
           id: p.id ?? "",
@@ -2487,7 +2522,7 @@ function mapMessage(entry: { id: string; message: any }): Msg | null {
           arguments_chars: p.arguments_chars,
           arguments_omitted: p.arguments_omitted,
         });
-        if (isAssistant) blocks.push({ kind: "tool" });
+        blocks.push({ kind: "tool" });
       }
     }
   }
@@ -2495,13 +2530,13 @@ function mapMessage(entry: { id: string; message: any }): Msg | null {
     id: entry.id,
     parent_id: null,
     timestamp: null,
-    role: role === "toolResult" ? "tool_result" : role,
+    role: "assistant",
     text,
     thinking,
     thinking_signature: "",
     thinking_chars: thinking_chars || undefined,
     thinking_omitted: thinking_omitted || undefined,
     tool_calls,
-    blocks: isAssistant && blocks.length ? blocks : undefined,
+    blocks: blocks.length ? blocks : undefined,
   };
 }

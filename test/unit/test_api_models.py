@@ -62,7 +62,7 @@ from app import caps
 from app.api import app as app_mod
 from app.api import models
 from app.api.app import EDGE_KEY_HEADER, build_app
-from app.api.content import CONTENT
+from app.api.content import CONTENT, keeper
 from app.api.models import (
     BrowserStatus,
     Capabilities,
@@ -295,7 +295,7 @@ def test_the_message_model_matches_the_transcript_mapper():
         "input": 10, "output": 2
     }
     assert result["images"][0]["mime"] == "image/png"
-    lean = CONTENT.redact(result, frozenset())
+    lean = CONTENT.redact(result, keeper(frozenset()))
     _accepts(Msg, lean)
     assert lean["result"] == "" and lean["result_omitted"] is True
 
