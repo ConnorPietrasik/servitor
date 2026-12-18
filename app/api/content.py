@@ -4,8 +4,8 @@ Thinking text, tool content, and the compaction summary are the bulk of a
 run's bytes, and a collapsed panel renders none of them, so delivery
 defaults lean: a body rides only for an ask that covers it, and the rest
 arrives as its size. ``want`` is one QUERY PARAMETER PER ENTRY: a
-category (``CATS``), or one ``tool:<toolCallId>`` whose bodies are on
-screen.
+category (``CATS``), one ``tool:<toolCallId>`` whose bodies are on screen,
+or one ``think:<entryId>`` whose reasoning is.
 
 Projection is delivery-only: the ring keeps full events, and the
 transcript, ``get_entries``, and the probe path are untouched — nothing
@@ -36,6 +36,8 @@ from typing import Any, NamedTuple
 __all__ = [
     "CATS",
     "CALL_PREFIX",
+    "THINK_PREFIX",
+    "Asked",
     "Heavy",
     "parse_want",
     "split_want",
@@ -43,6 +45,7 @@ __all__ = [
     "delivery",
     "CONTENT",
     "project_message",
+    "project_messages",
     "image_meters",
     "image_rows",
 ]
@@ -72,6 +75,21 @@ CATS = ("thinking", "tools", "compaction")
 # body can name no call at all — a streamed ``toolcall_delta`` gives pi's
 # ``contentIndex`` and no id — and only the category can buy that.
 CALL_PREFIX = "tool:"
+
+# a per-MESSAGE thinking ask: ``think:<entryId>`` buys THAT message's
+# reasoning and no other; the ``thinking`` category buys every one. The
+# name is the transcript entry's own id — the only identity a reasoning
+# part has, pi giving no id to a part.
+#
+# Only the SNAPSHOT can honor it: pi mints the entry id when it APPENDS
+# the entry and no frame carries one, so a body a stream is still writing
+# is the category's alone — the same gap ``tool:`` has for a
+# ``toolcall_delta``.
+THINK_PREFIX = "think:"
+
+# the named axes: the prefix an entry carries and the word for what sits
+# behind it. ``parse_want`` reads this, so a third axis is one row here.
+_NAMED = ((CALL_PREFIX, "call"), (THINK_PREFIX, "message"))
 
 # field names whose value is a thinking or tool body
 _THINKING = ("thinking", "thinkingSignature")
@@ -123,36 +141,73 @@ def parse_want(entries: Iterable[str]) -> frozenset[str]:
     ordinary character and one unrepresentable id cannot fail the request.
 
     Every entry is therefore byte-exact — never trimmed, never split, and
-    never two asks in one. An entry that is neither a category nor a call is
-    a 400, not a silent drop: a client typo would otherwise read as withheld
-    content. A blank entry asks for nothing.
+    never two asks in one. An entry that is neither a category, a call, nor
+    a message is a 400, not a silent drop: a client typo would otherwise
+    read as withheld content. A blank entry asks for nothing.
 
     A tool body rides when its CATEGORY is wanted or when the CALL it
-    belongs to is named (see CALL_PREFIX): one open panel should not buy
-    every tool output of the run."""
+    belongs to is named (see CALL_PREFIX); a thinking body rides when its
+    CATEGORY is wanted or when the MESSAGE carrying it is named (see
+    THINK_PREFIX): one open panel should not buy every body of its kind in
+    the run."""
     asked: set[str] = set()
     for entry in entries:
         if not entry:
             continue
-        if entry.startswith(CALL_PREFIX):
-            if entry == CALL_PREFIX:
-                raise ValueError(f"{CALL_PREFIX}<toolCallId> names no call")
-            asked.add(entry)
-        elif entry in CATS:
-            asked.add(entry)
-        else:
+        axis = _axis(entry)
+        if axis is None:
+            if entry in CATS:
+                asked.add(entry)
+                continue
             raise ValueError(
                 f"unknown content category: {entry} — one ?want= per entry, "
-                f"a call is {CALL_PREFIX}<id>"
+                + " and ".join(f"a {word} is {prefix}<id>" for prefix, word in _NAMED)
             )
+        prefix, word = axis
+        # a bare prefix names nothing at all, and asking for everything is
+        # not what a client that mistyped one meant
+        if entry == prefix:
+            raise ValueError(f"{prefix}<{word}> names nothing")
+        asked.add(entry)
     return frozenset(asked)
 
 
-def split_want(want: frozenset[str]) -> tuple[frozenset[str], frozenset[str]]:
-    """A want as the projection reads it: (categories, call ids)."""
-    cats = {w for w in want if not w.startswith(CALL_PREFIX)}
-    calls = {w[len(CALL_PREFIX):] for w in want if w.startswith(CALL_PREFIX)}
-    return frozenset(cats), frozenset(calls)
+def _axis(entry: str) -> tuple[str, str] | None:
+    """The (prefix, word) a named entry carries, or None when it names no
+    axis. A lookup only — deciding what a bare prefix means is the caller's
+    call to make loudly."""
+    for prefix, word in _NAMED:
+        if entry.startswith(prefix):
+            return prefix, word
+    return None
+
+
+class Asked(NamedTuple):
+    """A parsed ``?want=`` as the projection reads it: the three kinds of
+    ask, kept apart so a caller never has to remember which prefix means
+    what (and never reads the wrong set because it is the second one)."""
+
+    #: categories (``CATS``), the blunt ask
+    cats: frozenset[str]
+    #: the calls named ``tool:<toolCallId>``
+    calls: frozenset[str]
+    #: the messages named ``think:<entryId>`` — the snapshot's axis only
+    msgs: frozenset[str]
+
+
+def split_want(want: frozenset[str]) -> Asked:
+    """A want as the projection reads it. Every entry is one ask, never two:
+    the axes are disjoint, and a bare one never reaches here (it is a 400
+    out of ``parse_want``)."""
+
+    def behind(prefix: str) -> frozenset[str]:
+        return frozenset(w[len(prefix) :] for w in want if w.startswith(prefix))
+
+    return Asked(
+        cats=frozenset(w for w in want if w in CATS),
+        calls=behind(CALL_PREFIX),
+        msgs=behind(THINK_PREFIX),
+    )
 
 
 def _len(value: Any) -> int:
@@ -274,8 +329,9 @@ def _owner(node: dict[str, Any], inherited: str | None) -> str | None:
 
     A node that names no call — or names an empty one — inherits the
     enclosing node's answer, so a body nested inside a call's own record is
-    that call's. A record that names none anywhere answers None, and a body
-    with no call behind it can only be bought by the category."""
+    that call's. A record that names none anywhere answers None: a tool
+    body then rides on the category alone, and so does a thinking body
+    (see THINK_PREFIX — a frame names no message)."""
     tid = node.get("toolCallId")
     if isinstance(tid, str) and tid:
         return tid
@@ -388,17 +444,19 @@ def keeper(want: frozenset[str]) -> Callable[[str, str | None], bool]:
     """A subscriber's want as a per-body decision, built once per
     subscription.
 
-    A tool body rides on the CATEGORY or on the CALL it belongs to; every
-    other category rides on its own name. A body with no call behind it can
-    only be bought by the category.
+    A tool body rides on the CATEGORY or on the CALL it belongs to; a
+    thinking body on its CATEGORY alone, because a frame names no message
+    for ``think:`` to match — that axis is the snapshot's; every other
+    category rides on its own name. A body with no call behind it rides on
+    the category too.
     """
-    cats, calls = split_want(want)
-    everything = "tools" in cats
+    asked = split_want(want)
+    everything = "tools" in asked.cats
 
     def keeps(cat: str, call: str | None) -> bool:
         if cat != "tools":
-            return cat in cats
-        return everything or (call is not None and call in calls)
+            return cat in asked.cats
+        return everything or (call is not None and call in asked.calls)
 
     return keeps
 
@@ -463,28 +521,50 @@ class ContentProjection:
 CONTENT = ContentProjection()
 
 
+def project_messages(
+    msgs: Iterable[dict[str, Any]], want: frozenset[str]
+) -> list[dict[str, Any]]:
+    """A whole branch by ONE read of the ask: the projection is the same per
+    row, so the split belongs to the branch and not to each row."""
+    asked = split_want(want)
+    return [_project(asked, m) for m in msgs]
+
+
 def project_message(msg: dict[str, Any], want: frozenset[str]) -> dict[str, Any]:
+    """One snapshot row (see ``project_messages`` for the branch form)."""
+    return _project(split_want(want), msg)
+
+
+def _project(asked: Asked, msg: dict[str, Any]) -> dict[str, Any]:
     """Project one snapshot message (the flat ``entry_to_message`` shape,
     not pi's content parts) by the same rule the stream projects by: a tool
-    body rides on the category or on the call it belongs to."""
-    cats, calls = split_want(want)
+    body rides on the category or on the call it belongs to, and a thinking
+    body on the category or on the MESSAGE that carries it — the row's own
+    entry id, which only the snapshot has.
+
+    A named row's reasoning arrives whole: the blocks manifest slices each
+    part out of one accumulator (ui/src/blocks.ts), so a per-PART ask would
+    have to renumber every slice behind the one it kept."""
     out = dict(msg)
     if out.get("role") == "compaction":
         # the summary is withheld like a thinking body; the row (its
         # position in the branch) is control content and always arrives
-        if "compaction" not in cats and out.get("summary"):
+        if "compaction" not in asked.cats and out.get("summary"):
             out["summary_chars"] = len(out["summary"])
             out["summary"] = ""
             out["summary_omitted"] = True
         return out
-    if "thinking" not in cats and out.get("thinking"):
+    named_msg = isinstance(out.get("id"), str) and out["id"] in asked.msgs
+    if "thinking" not in asked.cats and not named_msg and out.get("thinking"):
         out["thinking_chars"] = len(out["thinking"])
         out["thinking"] = ""
         out["thinking_omitted"] = True
         out["thinking_signature"] = ""
     # a tool_result row answers exactly one call: its own
     own = out.get("tool_call_id")
-    keep_result = "tools" in cats or (isinstance(own, str) and own in calls)
+    keep_result = "tools" in asked.cats or (
+        isinstance(own, str) and own in asked.calls
+    )
     if not keep_result:
         if out.get("result"):
             out["result_chars"] = len(out["result"])
@@ -500,7 +580,7 @@ def project_message(msg: dict[str, Any], want: frozenset[str]) -> dict[str, Any]
         if out.get("images"):
             out["images"] = _flat_meters(out["images"])
             out["images_omitted"] = True
-    if "tools" not in cats:
+    if "tools" not in asked.cats:
         listed = out.get("tool_calls")
         if isinstance(listed, list):
             kept = []
@@ -510,7 +590,7 @@ def project_message(msg: dict[str, Any], want: frozenset[str]) -> dict[str, Any]
                 named = (
                     isinstance(tc, dict)
                     and isinstance(tc.get("id"), str)
-                    and tc["id"] in calls
+                    and tc["id"] in asked.calls
                 )
                 if isinstance(tc, dict) and tc.get("arguments") and not named:
                     tc = dict(tc)

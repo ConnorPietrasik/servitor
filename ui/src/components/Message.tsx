@@ -5,6 +5,7 @@ import { charCount, fmtBytes } from "../format";
 import { manifestFor } from "../blocks";
 import Tail from "./Tail";
 import { argsKey, resultKey } from "../panels";
+import { isLiveSlot } from "../rows";
 
 interface Props {
   m: Msg;
@@ -114,9 +115,10 @@ export default function Message({
           ) : (
             <div className="muted sm thinking-body">
               {chars
-                // a thinking panel is bought by its own category, so it is
-                // always fetchable
-                ? `${chars} chars — ${withheldNote(streaming, true)}`
+                ? `${chars} chars — ${withheldNote(
+                    streaming && isLiveSlot(m.id),
+                    !isLiveSlot(m.id),
+                  )}`
                 : streaming
                   ? "arrives when the message completes"
                   : "loading thinking…"}
@@ -438,12 +440,15 @@ function ToolImages({ imgs }: { imgs: ToolImage[] }) {
   );
 }
 
-// the body was withheld by the server: when does it arrive? A settled
-// message loads on the re-attach the expand triggers; the in-flight tail
-// cannot ride that fetch — pi persists it on completion, so its body
-// arrives when the message does (or live, if its block is still open).
-// `fetchable`: a tool body is bought by its call, so a panel with no call
-// to name is never fetched and must not say it is loading.
+// the body was withheld by the server: when does it arrive? Reasoning is
+// bought by the row's entry id, which a snapshot is the only thing that
+// hands a row this tab minted — so the question is whether the row is still
+// being written. One that is: the body arrives when the message completes.
+// One that is not: the read this panel's own tap spends can name it.
+//
+// `fetchable`: a body is bought by the call, the message, or nothing at all
+// — a tool panel with no call to name is never fetched and must not say it
+// is loading.
 const withheldNote = (streaming: boolean, fetchable: boolean) =>
   streaming
     ? "arrives when the message completes"

@@ -26,6 +26,32 @@ export function rowKey(m: Row): string {
   return m.uid ?? m.id;
 }
 
+// Every id this UI mints itself carries the one prefix, and every mint
+// site builds its id from these constants: the difference between a minted
+// id and a transcript one is load-bearing on the wire (a `think:` ask names
+// a message by its entry id, and a minted id names nothing), so a prefix
+// spelled out at a mint site and then drifting would put an ask on the wire
+// that matches no row and reads as content that is never coming.
+export const LIVE_PREFIX = "live-";
+// Did THIS client mint the id, or did the transcript? A minted row has no
+// entry id, so there is nothing to name on the wire — panels.ts's
+// `thinkWants` asks NOTHING for one, and the branch read a panel's own tap
+// spends is what gets the body.
+export const isLiveId = (id: string) => id.startsWith(LIVE_PREFIX);
+// Is the id an in-flight ASSISTANT SLOT specifically? Narrower than
+// isLiveId on purpose: a row a `message_end` just settled keeps a minted
+// `end-` id, and appending a delta to it would write into a completed
+// message.
+export const LIVE_SLOT = `${LIVE_PREFIX}a-`;
+export const isLiveSlot = (id: string) => id.startsWith(LIVE_SLOT);
+// A live row that is no longer being written: this tab saw its
+// `message_end`, so the message is complete here while pi is still a moment
+// from appending the entry — and that entry's id is the only thing
+// `think:<id>` can ask by, so these are the rows one branch read away from
+// having a body (panels.ts's `unnamedReasoning`). Only an assistant row is
+// ever asked this: the other minted ids name rows with no reasoning.
+export const isSettledLiveId = (id: string) => isLiveId(id) && !isLiveSlot(id);
+
 // An in-flight assistant slot. The id names the row on the wire; the uid is
 // the key it keeps for the rest of its life — a settle hands it the
 // transcript's own id, a re-attach mints a fresh wire id, and the key must
@@ -33,22 +59,28 @@ export function rowKey(m: Row): string {
 export function liveSlot(
   nextId: () => string,
 ): { id: string; uid: string; role: "assistant" } {
-  const id = `live-a-${nextId()}`;
+  const id = `${LIVE_SLOT}${nextId()}`;
   return { id, uid: id, role: "assistant" };
 }
 
-// The settled row IS the in-flight slot: it takes the message's own id and
-// keeps the key it was minted with, or the row remounts at the exact moment
-// the run shows its next tool call.
+// The settled row IS the in-flight slot: it keeps the key it was minted
+// with, or the row remounts at the exact moment the run shows its next tool
+// call. The message's own id does not come with it — pi names an entry only
+// when it APPENDS it, and a `message_end` frame carries none — so the row
+// keeps a minted id until a snapshot replaces it, and until then its
+// reasoning is one branch read away (see `isSettledLiveId`).
 export function settled(slot: Row, row: Msg): Row {
   return slot.uid ? { ...row, uid: slot.uid } : row;
 }
 
-// A live tool result needs no slot: its identity IS the call it answers
-// (`rowKey`), which the live row and the snapshot's copy agree on from the
-// start. What it does need is the id prefix `attach` carries it back under
-// when the snapshot was read before pi appended the entry.
-export const LIVE_RESULT = "live-t-";
+// The rest of what the stream mints as rows land: a tool result (its
+// identity IS the call it answers, so `attach` carries it back under this
+// prefix when the snapshot was read before pi appended the entry), a user
+// row, a compaction marker, and the row a `message_end` produced.
+export const LIVE_RESULT = `${LIVE_PREFIX}t-`;
+export const LIVE_USER = `${LIVE_PREFIX}u-`;
+export const LIVE_COMPACT = `${LIVE_PREFIX}c-`;
+export const LIVE_END = `${LIVE_PREFIX}end-`;
 
 // The per-role ordinal a panel's open state is counted by: entries are only
 // appended after a settled message, so it does not move for its life, and a
@@ -96,7 +128,7 @@ export function tailCarryTarget(
 // completion, so the snapshot has no copy of it): it goes back on the wire
 // under a fresh id and keeps its key.
 export function recarry(row: Row, nextId: () => string): Row {
-  return { ...row, id: `live-a-${nextId()}` };
+  return { ...row, id: `${LIVE_SLOT}${nextId()}` };
 }
 
 // ---- the wire shapes this module reads ------------------------------ #

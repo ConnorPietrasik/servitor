@@ -117,6 +117,16 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   fetch earns is the branch's ROWS plus that call: the rows are what a
   re-attach is made of and travel together, and the named call's
   unfinished bodies ride the open stream as they land.
+  Reasoning is negotiated at the granularity it has: one accumulator per
+  message, so an open panel names the MESSAGE — `think:<entryId>` buys
+  that row's reasoning and sizes the branch's other rows. Only the
+  snapshot can honor it: pi mints an entry's id when it APPENDS the entry
+  and no frame carries one, so a body a stream is still writing is the
+  `thinking` category's alone, and the checkbox is what buys it. A panel
+  therefore asks only for a message the transcript has named: a panel whose
+  row is gone asks nothing, and a row this client minted asks nothing until
+  a read names it — the tap spends that read, one per row, and never on a
+  timer.
   Control content is never withheld — the call line's status and the row's
   size are what a lean view is made of. A derived view is drawn on the
   one request that shows it and revalidated by ETag, never pinned: an

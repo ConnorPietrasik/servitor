@@ -27,7 +27,7 @@ from app.iso.screencast import Screencast
 from app.iso.spawn import SpawnError, slot_identity
 from app.iso.sweep import kill_pids_of_uid, kill_strays_by_uid
 from app.iso.release import ReleaseOutcome, area_footprint, pinned_versions, release_session
-from app.api.content import CONTENT, project_message
+from app.api.content import CONTENT, project_messages
 from app.api.sse import SseHub
 from app.api.transcript import (
     active_branch,
@@ -2599,8 +2599,8 @@ class Lifecycle:
             else:
                 m = entry_to_message(e)
             if m is not None:
-                out.append(project_message(m, want))
-        return out
+                out.append(m)
+        return project_messages(out, want)
 
     async def fetch_messages(
         self, session_id: str, want: frozenset[str] = frozenset()

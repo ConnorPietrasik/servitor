@@ -24,8 +24,9 @@ Routes:
     GET    /api/v1/sessions/{id}/messages  (?want=... the same content
                                              projection as the stream —
                                              one ?want= per entry, lean by
-                                             default; a category, or
-                                             tool:<id> per open call)
+                                             default; a category, tool:<id>
+                                             per open call, think:<id> per
+                                             message whose reasoning is open)
     POST   /api/v1/sessions/{id}/fork
     GET    /api/v1/models                          (catalog of the ACTIVE config version; ETag/304)
     GET    /api/v1/sessions/{id}/models            (catalog of THIS session's own config version; ETag/304)
@@ -50,7 +51,9 @@ Routes:
                                                      one ?want= per entry,
                                                      lean by default; a
                                                      category, or tool:<id>
-                                                     per call on screen)
+                                                     per call on screen.
+                                                     think:<id> is a
+                                                     /messages-only ask)
     GET    /api/v1/events                          (app-wide SSE: session list, no poll;
                                                      ?kinds=a,b is a per-subscription
                                                      view of it — only those kinds
@@ -176,7 +179,7 @@ from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.api.content import parse_want
+from app.api.content import THINK_PREFIX, parse_want
 from app.api.models import (
     Autonamed,
     BrowserHandoff,
@@ -1219,7 +1222,18 @@ def build_app(app_state, cfg) -> FastAPI:
     # ------------------------------------------------------------------ #
 
     @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/messages", **responds(Messages))
-    async def messages(sid: str, want: list[str] = Query(default_factory=list)):
+    async def messages(
+        sid: str,
+        want: list[str] = Query(
+            default_factory=list,
+            description=(
+                "One entry per ask, and every one is honored here: a "
+                "category (``thinking``, ``tools``, ``compaction``), one "
+                "``tool:<toolCallId>`` per call whose bodies are on screen, "
+                "or one ``think:<entryId>`` per message whose reasoning is."
+            ),
+        ),
+    ):
         """Authoritative active-branch rows (messages plus the compaction
         markers between them): the UI's reattach base.
         The SSE stream is the LIVE TAIL only — on load the client fetches
@@ -1227,10 +1241,12 @@ def build_app(app_state, cfg) -> FastAPI:
 
         ``?want=`` projects the same bodies the stream projects, one
         parameter per entry: the categories ``thinking``, ``tools``,
-        ``compaction``, and one ``tool:<id>`` per call whose bodies the
-        caller is showing (an unknown category or a malformed entry is a
+        ``compaction``, one ``tool:<id>`` per call whose bodies the caller
+        is showing, and one ``think:<entryId>`` per message whose reasoning
+        it is showing (an unknown category or a malformed entry is a
         400, not a silent omission). A tool body rides when its category is
-        wanted OR its call is named — everything else arrives with its size.
+        wanted OR its call is named; a thinking body when its category is
+        wanted OR its message is — everything else arrives with its size.
         """
         _get_row(app_state, sid)  # 404 before 400: the same order as /events
         try:
@@ -1664,16 +1680,27 @@ def build_app(app_state, cfg) -> FastAPI:
         sid: str,
         request: Request,
         after: int | None = Query(default=None, ge=0),
-        want: list[str] = Query(default_factory=list),
+        want: list[str] = Query(
+            default_factory=list,
+            description=(
+                "One entry per ask: a category (``thinking``, ``tools``, "
+                "``compaction``) or one ``tool:<toolCallId>`` per call whose "
+                "bodies are on screen. ``think:<entryId>`` is a 400 here — a "
+                "streamed frame names no message, so only ``/messages`` can "
+                "honor one."
+            ),
+        ),
     ):
         """The session's live tail. Default lean: thinking, tool, and
         compaction-summary bodies arrive only for a subscriber that asked
         (``?want=`` — one parameter per entry: the categories ``thinking``,
         ``tools``, ``compaction``, plus one ``tool:<id>`` per call whose
-        bodies are on screen). Naming a call buys that call's bodies alone;
-        a repeated delta carrying none of them is not sent at all (the
-        cursor still advances). Expanding a panel re-subscribes; the ring
-        keeps the full events."""
+        bodies are on screen). Naming a call buys that call's bodies alone.
+        A ``think:<entryId>`` entry is a 400 here: a frame names no message,
+        so the reasoning of a row still being written is the ``thinking``
+        category's. A repeated delta carrying none of the wanted bodies is
+        not sent at all (the cursor still advances). Expanding a panel
+        re-subscribes; the ring keeps the full events."""
         _get_row(app_state, sid)
         if app_state.lc.shutting_down:
             # the stop path is draining: gate BEFORE hub() — hub() is lazy,
@@ -1683,6 +1710,16 @@ def build_app(app_state, cfg) -> FastAPI:
             asked = parse_want(want)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+        if any(w.startswith(THINK_PREFIX) for w in asked):
+            # a frame names no message, so an entry only the snapshot can
+            # honor is a 400 here rather than an ask that silently buys none
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{THINK_PREFIX}<entryId> names a message and a frame "
+                    "carries no message id — only /messages honors one"
+                ),
+            )
         return _stream(app_state.lc.hub(sid), request, after, want=asked)
 
     @app.get(

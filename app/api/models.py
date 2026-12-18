@@ -523,8 +523,9 @@ class Msg(Payload):
     """One active-branch row: a message, or a compaction marker between
     messages. Bodies arrive whole only for a body a subscriber asked for —
     ``?want=`` takes one entry per ask: a category (``thinking``, ``tools``,
-    ``compaction``) or one ``tool:<toolCallId>`` per call it is showing — and
-    a withheld one is empty with its size left behind."""
+    ``compaction``), one ``tool:<toolCallId>`` per call it is showing, or
+    one ``think:<id>`` per message whose reasoning it is showing — and a
+    withheld one is empty with its size left behind."""
 
     id: str
     parent_id: str | None
@@ -533,6 +534,8 @@ class Msg(Payload):
     #: a tool result's text is withheld unless the tools category is wanted,
     #: or the call this row answers is named
     text: str
+    #: an assistant row's reasoning: withheld unless the thinking category
+    #: is wanted, or THIS row's id is named (``think:<id>``)
     thinking: str
     thinking_signature: str
     thinking_chars: int | None = None

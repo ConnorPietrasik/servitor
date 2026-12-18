@@ -215,12 +215,34 @@ export const abort = (sid: string) =>
 // what the server can project out of a delivery (app/api/content.py);
 // nothing is sent until a subscriber asks. A category is the blunt
 // instrument (`tools` = every tool body of the session, and what the
-// "expanded by default" box buys); `tool:<id>` is the fine one — that one
-// call's bodies and no other, so opening a single panel buys that panel
-// and does not put the whole run on the wire.
-export type Want = "thinking" | "tools" | "compaction" | `tool:${string}`;
+// "expanded by default" box buys); `tool:<id>` and `think:<id>` are the
+// fine ones — that one call's bodies, that one message's reasoning.
+//
+// The prefix is spelled once: `wantMsg` mints an entry with it and
+// `streamWants` reads one out of it, so the two cannot drift.
+const THINK_PREFIX = "think:";
+
+export type Want =
+  | "thinking"
+  | "tools"
+  | "compaction"
+  | `tool:${string}`
+  | `think:${string}`;
+
+// The asks a STREAM can honor. A frame names no message, so a `think:`
+// entry is the snapshot's alone and /events 400s one — saying that here
+// puts the route's rule where the one call site could get it wrong, and a
+// message ask on the stream is a type error rather than a 400 that kills
+// the EventSource (which would then reconnect to the same url forever).
+export type StreamWant = Exclude<Want, `think:${string}`>;
+
 // one call's want entry, from the tool call id a panel is keyed by
 export const wantCall = (id: string): Want => `tool:${id}`;
+// one message's want entry, from the entry id of the row a panel sits on
+export const wantMsg = (id: string): Want => `${THINK_PREFIX}${id}`;
+// The entries a STREAM can honor: every ask but the message axis.
+export const streamWants = (want: Want[]): StreamWant[] =>
+  want.filter((w): w is StreamWant => !w.startsWith(THINK_PREFIX));
 // One `?want=` QUERY PARAMETER PER ENTRY. The server reads a repeated
 // parameter, so an entry is a whole call id and never has to survive a
 // separator: `encodeURIComponent` cannot help a comma-joined list, because
@@ -942,7 +964,7 @@ function _bind(
 export function subscribeEvents(
   sid: string,
   after: number,
-  want: Want[],
+  want: StreamWant[],
   onEvent: SseHandler,
   onGap: () => void,
   onReopen?: () => void,

@@ -2,7 +2,8 @@
 
 The per-session stream and the message snapshot default lean; a body rides
 only for what ``?want=`` names — a category (``thinking``, ``tools``,
-``compaction``) or one ``tool:<toolCallId>`` whose bodies are on screen.
+``compaction``), one ``tool:<toolCallId>`` whose bodies are on screen, or
+one ``think:<entryId>`` whose reasoning is.
 The tests hold three properties: a lean subscriber pays nothing (body-only
 frames are dropped, mixed frames arrive with the body reduced to its size);
 projection never touches position (the ring keeps full events, the cursor
@@ -35,6 +36,7 @@ from app.api.content import (
     keeper,
     parse_want,
     project_message,
+    project_messages,
     split_want,
 )
 from app.api.sse import PROJECTIONS_PER_EVENT, SseHub, stream_events
@@ -259,6 +261,21 @@ def test_project_message_marks_sizes_not_bodies():
         frozenset(),
     )
     assert out["result"] == "" and out["result_chars"] == 90
+
+
+def test_the_branch_form_projects_every_row_by_one_read_of_the_ask():
+    """The ask is read once per BRANCH, not once per row — the two forms must
+    not disagree about a single row."""
+    rows = [
+        {"id": "e1", "role": "assistant", "text": "a", "thinking": "t" * 40,
+         "thinking_signature": "SIG", "tool_calls": []},
+        {"id": "e2", "role": "user", "text": "b", "thinking": "",
+         "thinking_signature": "", "tool_calls": []},
+    ]
+    for want in (frozenset(), frozenset({"thinking"}), frozenset({"think:e1"})):
+        assert project_messages(rows, want) == [
+            project_message(r, want) for r in rows
+        ]
 
 
 def test_parse_want():
@@ -809,12 +826,16 @@ def test_messages_default_lean_and_pass_the_projection(tmp_path, monkeypatch):
     c.get("/api/v1/sessions/s1/messages?want=thinking&want=tools")
     c.get("/api/v1/sessions/s1/messages?want=tools")
     c.get("/api/v1/sessions/s1/messages?want=compaction")
-    assert seen[-3:] == [
+    c.get("/api/v1/sessions/s1/messages?want=think%3Ae20")
+    assert seen[-4:] == [
         frozenset({"thinking", "tools"}),
         frozenset({"tools"}),
         frozenset({"compaction"}),
+        frozenset({"think:e20"}),
     ]
     assert c.get("/api/v1/sessions/s1/messages?want=reasoning").status_code == 400
+    # a bare prefix names nothing, on either axis
+    assert c.get("/api/v1/sessions/s1/messages?want=think:").status_code == 400
     # the row is checked before the parameter: a bad category on a missing
     # session is a 404, not a 400 — the same order as the events route
     assert c.get("/api/v1/sessions/nope/messages?want=bogus").status_code == 404
@@ -835,6 +856,20 @@ def test_events_route_parses_want_before_streaming(tmp_path, monkeypatch):
     # the default (lean) stream delivers the same frame the hub published
     with c.stream("GET", "/api/v1/sessions/s1/events") as r:
         assert first_frame(r.iter_lines())[0] == "agent_settled"
+
+
+def test_events_route_refuses_an_ask_a_frame_cannot_honor(tmp_path, monkeypatch):
+    """A frame names no message, so ``think:`` on the stream is a 400 rather
+    than an ask that silently buys nothing — the same loudness rule a
+    mistyped category is held to."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("agent_settled", {"aborted": False})
+    c = _client(tmp_path, monkeypatch, hub, [])
+    got = c.get("/api/v1/sessions/s1/events?want=think%3Ae20")
+    assert got.status_code == 400
+    assert "e20" not in got.json()["detail"]
+    # the snapshot is where a message is named, and it takes the same entry
+    assert c.get("/api/v1/sessions/s1/messages?want=think%3Ae20").status_code == 200
 
 
 def test_events_route_delivers_the_projection_over_http(tmp_path, monkeypatch):
@@ -896,9 +931,11 @@ def test_parse_want_reads_call_entries():
     # any more — it is a 400
     with pytest.raises(ValueError):
         parse_want([" tool:t1"])
-    assert split_want(parse_want(["thinking", "tool:t1"])) == (
+    asked = split_want(parse_want(["thinking", "tool:t1"]))
+    assert (asked.cats, asked.calls, asked.msgs) == (
         frozenset({"thinking"}),
         frozenset({"t1"}),
+        frozenset(),
     )
     assert f"{CALL_PREFIX}t1" in parse_want(["tool:t1"])
     # a typo is a 400, not a silent omission: the same rule as a category
@@ -1046,6 +1083,94 @@ def test_the_calls_of_one_message_are_each_their_own():
     both = project_message(TWO_CALLS_ROW, frozenset({"tool:t1", "tool:t2"}))
     assert [tc["arguments"] for tc in both["tool_calls"]] == [
         {"path": "/x"}, {"command": "ls -la"},
+    ]
+
+
+# ---- the thinking axis ---------------------------------------------- #
+
+THINK_ROW = {
+    "id": "e20", "parent_id": "e19", "timestamp": "2026-01-01T00:00:00Z",
+    "role": "assistant", "text": "the answer",
+    "thinking": "ponder" * 40, "thinking_signature": "SIG",
+    "tool_calls": [{"id": "t1", "name": "read", "arguments": {"path": "/x"}}],
+}
+OTHER_THINK_ROW = {**THINK_ROW, "id": "e21", "thinking": "wonder" * 40}
+
+
+def test_parse_want_reads_message_entries():
+    assert parse_want(["think:e20"]) == frozenset({"think:e20"})
+    asked = split_want(parse_want(["think:e20", "tool:t1", "tools"]))
+    assert (asked.cats, asked.calls, asked.msgs) == (
+        frozenset({"tools"}),
+        frozenset({"t1"}),
+        frozenset({"e20"}),
+    )
+    # the three kinds of ask stay apart: a named message is not a call and
+    # not a category, whatever the projection is asked to do with it
+    assert asked.msgs.isdisjoint(asked.calls | asked.cats)
+    # an entry is byte-exact, the rule a call id is held to
+    assert parse_want(["think:e20 ", "think: e21"]) == frozenset(
+        {"think:e20 ", "think: e21"}
+    )
+    with pytest.raises(ValueError):
+        parse_want(["think:"])
+
+
+def test_the_snapshot_fills_in_the_reasoning_being_shown():
+    """One projection, two rows: the named message's reasoning arrives whole,
+    the branch's other reasoning stays a size. The accumulator is the
+    MESSAGE's, so that is the granularity a client can be given — a
+    per-part ask would renumber every slice behind the one it kept
+    (ui/src/blocks.ts)."""
+    named = project_message(THINK_ROW, frozenset({"think:e20"}))
+    assert named["thinking"] == THINK_ROW["thinking"]
+    assert named["thinking_signature"] == "SIG"
+    assert "thinking_omitted" not in named
+    other = project_message(OTHER_THINK_ROW, frozenset({"think:e20"}))
+    assert other["thinking"] == "" and other["thinking_signature"] == ""
+    assert other["thinking_chars"] == len(OTHER_THINK_ROW["thinking"])
+    assert other["thinking_omitted"] is True
+    # and the category still buys all of it
+    assert (
+        project_message(OTHER_THINK_ROW, frozenset({"thinking"}))["thinking"]
+        == OTHER_THINK_ROW["thinking"]
+    )
+
+
+def test_a_named_message_buys_nothing_but_its_reasoning():
+    """The two axes are independent: naming a message is not a tool ask and
+    naming a call is not a thinking one."""
+    out = project_message(THINK_ROW, frozenset({"think:e20"}))
+    assert out["tool_calls"][0]["arguments"] == {}
+    assert out["tool_calls"][0]["arguments_omitted"] is True
+    # and the other way round: naming the call leaves the reasoning a size
+    call = project_message(THINK_ROW, frozenset({"tool:t1"}))
+    assert call["thinking"] == ""
+    assert call["thinking_omitted"] is True
+
+
+def test_a_stream_frame_names_no_message_so_only_the_category_buys_it():
+    """pi mints the entry id when it APPENDS the entry and no frame carries
+    one, so a ``think:`` entry cannot cover a body a stream is still
+    writing — the checkbox's category is the only ask that does."""
+    hub = SseHub("s1", projection=CONTENT)
+    hub.publish("message_update", THINKING_DELTA)
+    hub.publish("message_end", MESSAGE_END)
+
+    # the delta frame is nothing but the body: not sent at all
+    got = _collect(hub, frozenset({"think:e20"}))
+    assert [name for name, _body, _id in got] == ["message_end"]
+    lean = got[0][1]
+    part = [p for p in lean["message"]["content"] if p.get("type") == "thinking"][0]
+    assert part["thinking"] == "" and part["thinking_omitted"] is True
+    assert "the thought" not in json.dumps(lean)
+    # the category buys the same frames whole, deltas included
+    full = dict((name, body) for name, body, _id in _collect(hub, frozenset({"thinking"})))
+    assert full["message_update"]["assistantMessageEvent"]["delta"] == (
+        "pondering at length"
+    )
+    assert [p["type"] for p in full["message_end"]["message"]["content"]] == [
+        "thinking", "text", "toolCall",
     ]
 
 

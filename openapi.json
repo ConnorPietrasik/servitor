@@ -1536,7 +1536,7 @@
           "chat"
         ],
         "summary": "Messages",
-        "description": "Authoritative active-branch rows (messages plus the compaction\nmarkers between them): the UI's reattach base.\nThe SSE stream is the LIVE TAIL only \u2014 on load the client fetches\nhere and then follows events from the leaf; it never replays.\n\n``?want=`` projects the same bodies the stream projects, one\nparameter per entry: the categories ``thinking``, ``tools``,\n``compaction``, and one ``tool:<id>`` per call whose bodies the\ncaller is showing (an unknown category or a malformed entry is a\n400, not a silent omission). A tool body rides when its category is\nwanted OR its call is named \u2014 everything else arrives with its size.",
+        "description": "Authoritative active-branch rows (messages plus the compaction\nmarkers between them): the UI's reattach base.\nThe SSE stream is the LIVE TAIL only \u2014 on load the client fetches\nhere and then follows events from the leaf; it never replays.\n\n``?want=`` projects the same bodies the stream projects, one\nparameter per entry: the categories ``thinking``, ``tools``,\n``compaction``, one ``tool:<id>`` per call whose bodies the caller\nis showing, and one ``think:<entryId>`` per message whose reasoning\nit is showing (an unknown category or a malformed entry is a\n400, not a silent omission). A tool body rides when its category is\nwanted OR its call is named; a thinking body when its category is\nwanted OR its message is \u2014 everything else arrives with its size.",
         "operationId": "messages_api_v1_sessions__sid__messages_get",
         "parameters": [
           {
@@ -1557,8 +1557,10 @@
               "items": {
                 "type": "string"
               },
+              "description": "One entry per ask, and every one is honored here: a category (``thinking``, ``tools``, ``compaction``), one ``tool:<toolCallId>`` per call whose bodies are on screen, or one ``think:<entryId>`` per message whose reasoning is.",
               "title": "Want"
-            }
+            },
+            "description": "One entry per ask, and every one is honored here: a category (``thinking``, ``tools``, ``compaction``), one ``tool:<toolCallId>`` per call whose bodies are on screen, or one ``think:<entryId>`` per message whose reasoning is."
           }
         ],
         "responses": {
@@ -3415,7 +3417,7 @@
           "events"
         ],
         "summary": "Events",
-        "description": "The session's live tail. Default lean: thinking, tool, and\ncompaction-summary bodies arrive only for a subscriber that asked\n(``?want=`` \u2014 one parameter per entry: the categories ``thinking``,\n``tools``, ``compaction``, plus one ``tool:<id>`` per call whose\nbodies are on screen). Naming a call buys that call's bodies alone;\na repeated delta carrying none of them is not sent at all (the\ncursor still advances). Expanding a panel re-subscribes; the ring\nkeeps the full events.",
+        "description": "The session's live tail. Default lean: thinking, tool, and\ncompaction-summary bodies arrive only for a subscriber that asked\n(``?want=`` \u2014 one parameter per entry: the categories ``thinking``,\n``tools``, ``compaction``, plus one ``tool:<id>`` per call whose\nbodies are on screen). Naming a call buys that call's bodies alone.\nA ``think:<entryId>`` entry is a 400 here: a frame names no message,\nso the reasoning of a row still being written is the ``thinking``\ncategory's. A repeated delta carrying none of the wanted bodies is\nnot sent at all (the cursor still advances). Expanding a panel\nre-subscribes; the ring keeps the full events.",
         "operationId": "events_api_v1_sessions__sid__events_get",
         "parameters": [
           {
@@ -3453,8 +3455,10 @@
               "items": {
                 "type": "string"
               },
+              "description": "One entry per ask: a category (``thinking``, ``tools``, ``compaction``) or one ``tool:<toolCallId>`` per call whose bodies are on screen. ``think:<entryId>`` is a 400 here \u2014 a streamed frame names no message, so only ``/messages`` can honor one.",
               "title": "Want"
-            }
+            },
+            "description": "One entry per ask: a category (``thinking``, ``tools``, ``compaction``) or one ``tool:<toolCallId>`` per call whose bodies are on screen. ``think:<entryId>`` is a 400 here \u2014 a streamed frame names no message, so only ``/messages`` can honor one."
           }
         ],
         "responses": {
@@ -9568,7 +9572,7 @@
           "tool_calls"
         ],
         "title": "Msg",
-        "description": "One active-branch row: a message, or a compaction marker between\nmessages. Bodies arrive whole only for a body a subscriber asked for \u2014\n``?want=`` takes one entry per ask: a category (``thinking``, ``tools``,\n``compaction``) or one ``tool:<toolCallId>`` per call it is showing \u2014 and\na withheld one is empty with its size left behind."
+        "description": "One active-branch row: a message, or a compaction marker between\nmessages. Bodies arrive whole only for a body a subscriber asked for \u2014\n``?want=`` takes one entry per ask: a category (``thinking``, ``tools``,\n``compaction``), one ``tool:<toolCallId>`` per call it is showing, or\none ``think:<id>`` per message whose reasoning it is showing \u2014 and a\nwithheld one is empty with its size left behind."
       },
       "MsgBlock": {
         "properties": {

@@ -61,6 +61,15 @@ describe("fp", () => {
     expect(fp(noArgs)).toBe(fp(withArgs));
   });
 
+  it("lets a reasoning body ride without deciding identity", () => {
+    // the same rule for the reasoning accumulator: a row this tab settled
+    // whole and the snapshot's lean copy of it are ONE message, and the
+    // fingerprint reading the body instead of its size says otherwise
+    const lean = m({ text: "Done.", thinking_chars: 9 });
+    const whole = m({ text: "Done.", thinking: "pondering" });
+    expect(fp(lean)).toBe(fp(whole));
+  });
+
   it("still tells apart identical answers in a lean view", () => {
     const a = m({ text: "Done.", thinking_chars: 4 });
     const b = m({ text: "Done.", thinking_chars: 4 });
