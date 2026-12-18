@@ -7,7 +7,9 @@ that make that safe rather than merely cheap:
 - the bytes are the identity. Two names for one picture draw once; a rewrite
   of one name draws the NEW picture, never the old version's view (the
   ETag moves with the sha, so a revalidating client cannot be told the old
-  version is still current either);
+  version is still current either). One version MAY wear two names at once —
+  the sha, and its size+mtime while that hash is in flight — and both must
+  revalidate, or the sha landing costs a client a second full picture;
 - nothing is pinned. A view of a session's bytes is revalidated, never held
   for a max-age, so no thumbnail outlives the session on a disk nobody can
   tell to drop;
@@ -139,6 +141,35 @@ def test_a_known_version_revalidates_without_bytes(tmp_path):
     again = _thumb(c, "shot.png", headers={"if-none-match": first.headers["etag"]})
     assert again.status_code == 304
     assert again.content == b""
+
+
+def test_the_sha_landing_does_not_cost_a_second_picture(tmp_path):
+    """One version, two names. A version drawn while its sha is still in
+    flight is filed under its own size+mtime; when the hash lands, the client
+    holding THAT name must still get a 304 — the transition is the store's
+    business, not the phone's.
+
+    The ask comes before any listing on purpose: a listing queues the hash,
+    so list-then-thumb races the pass and would pass by luck when the hash
+    wins. Asking first reaches the same state deterministically — nothing has
+    hashed this version yet — which is the state a fast client races into.
+    """
+    c, _state, root = make_client(tmp_path)
+    _write(root, "shot.png", _png())
+
+    early = _thumb(c, "shot.png")
+    assert early.status_code == 200
+
+    c.get("/api/v1/sessions/s1/files")  # now the background pass runs
+    _settle()
+    sha = c.get("/api/v1/sessions/s1/files").json()["outbox"][0]["sha256"]
+    assert early.headers["etag"] != f'"{sha}"'  # the version's own name
+
+    again = _thumb(c, "shot.png", headers={"if-none-match": early.headers["etag"]})
+    assert again.status_code == 304
+    assert again.content == b""
+    # and the answer names the bytes the strong way, so the next ask is by sha
+    assert again.headers["etag"] == f'"{sha}"'
 
 
 def test_a_validator_the_rfc_allows_still_revalidates(tmp_path):

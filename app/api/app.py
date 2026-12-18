@@ -2169,10 +2169,15 @@ def build_app(app_state, cfg) -> FastAPI:
         request has none. The file exists and downloads whole; the server just
         has no JPEG rendition of it to send.
 
-        Nothing is pinned. The ETag names the bytes (the sha when the app has
-        it) so a revalidating client learns nothing changed for ~200 bytes,
-        but a view of another session's bytes must not outlive that session on
-        a disk it cannot be told to drop.
+        Nothing is pinned. The ETag names the bytes — the sha when the app has
+        it, the version's own size+mtime while that hash is in flight — and
+        BOTH names revalidate, so a client that already drew the version pays
+        nothing when the sha lands. (A rewrite holding both size and mtime is
+        invisible to the alias; the download route's validator and the
+        ``stable`` meter already make that trade.) A revalidating client
+        learns nothing changed for ~200 bytes, but a view of another session's
+        bytes must not outlive that session on a disk it cannot be told to
+        drop.
         """
         _row, sfiles = _session_files(sid)
 
@@ -2222,7 +2227,13 @@ def build_app(app_state, cfg) -> FastAPI:
         ver = f"{sid}:{path}:{st.st_size}-{st.st_mtime}"
         ident = sha or ver
         etag = '"' + ident + '"'
-        if _revalidates(request, etag):
+        # One version, two lawful names: a version drawn while its sha was
+        # still in flight is filed under `ver`, and the sha landing must not
+        # turn that cache entry into a second full picture. Scoped here and
+        # not to `_revalidates`, whose other bodies describe one immutable
+        # thing and take one name. The 304 answers with the CURRENT etag, so
+        # the client converges on the sha and the alias stops mattering.
+        if _revalidates(request, etag) or _revalidates(request, '"' + ver + '"'):
             return Response(status_code=304, headers={"ETag": etag})
         # `ver` rides along as the alias: a version drawn while its sha was
         # still in flight sits under the size+mtime name, and the sha landing
