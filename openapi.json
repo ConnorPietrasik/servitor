@@ -194,6 +194,7 @@
           "sessions"
         ],
         "summary": "List Sessions",
+        "description": "Every held session, most recent first.\n\nETag'd like every other listing (DESIGN.md, \"The UI pays for change,\nnot for waiting\"): the app-wide stream is coarse \u2014 GLOBAL_EVENTS\ncarries no per-token type \u2014 so between frames the body is unchanged\nand a revalidation costs headers, not rows.\n\nOne shape, no projection parameter: a subset could only be\ndocumented as a union, and no single response model says that\nhonestly (``responds``). A client that wants less holds what it has.",
         "operationId": "list_sessions_api_v1_sessions_get",
         "responses": {
           "200": {
@@ -275,6 +276,9 @@
                 }
               }
             }
+          },
+          "304": {
+            "description": "the ETag revalidated: the payload is unchanged"
           }
         }
       },

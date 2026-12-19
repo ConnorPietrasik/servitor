@@ -7,7 +7,8 @@ Lifecycle the stdio protocol used — lifecycle semantics unchanged.
 Routes:
 
     GET    /healthz
-    GET    /api/v1/sessions
+    GET    /api/v1/sessions              (ETag/304: the one list a client
+                                          refetches per stream frame)
     POST   /api/v1/sessions              (body: display_name?, preset? xor
                                                      capabilities? (+ prompt?) —
                                                      a create-time capability grant)
@@ -728,8 +729,13 @@ def _revalidates(request: Request, etag: str) -> bool:
 
 
 def _json_etag_response(payload: dict, request: Request) -> Response:
-    """Serialize + ETag/304 a payload whose body is immutable for the thing it
-    describes, so the etag never needs invalidating."""
+    """Serialize + ETag/304 a payload, so a client holding the body can ask
+    whether it still holds the answer instead of paying for it again.
+
+    The validator is DERIVED from the body on every call, so it cannot go
+    stale: that is what makes one helper serve both a version's content (a
+    catalogue, immutable for the version) and a live listing (the sessions
+    list, which changes) — neither needs invalidating."""
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
         "utf-8"
     )
@@ -987,21 +993,35 @@ def build_app(app_state, cfg) -> FastAPI:
         report["gc_idle_days"] = app_state.lc.cfg.gc_idle_days
         return report
 
-    @app.get(f"/api/{API_VERSION}/sessions", **responds(SessionList))
-    async def list_sessions():
+    @app.get(f"/api/{API_VERSION}/sessions", **responds(SessionList, also=_304))
+    async def list_sessions(request: Request):
+        """Every held session, most recent first.
+
+        ETag'd like every other listing (DESIGN.md, "The UI pays for change,
+        not for waiting"): the app-wide stream is coarse — GLOBAL_EVENTS
+        carries no per-token type — so between frames the body is unchanged
+        and a revalidation costs headers, not rows.
+
+        One shape, no projection parameter: a subset could only be
+        documented as a union, and no single response model says that
+        honestly (``responds``). A client that wants less holds what it has.
+        """
         # released sessions are GONE (404 everywhere); most recent first:
         # last_activity descending, created_at as the tiebreak (mint order)
         rows = app_state.registry.list_sessions(include_released=False)
         rows.sort(key=lambda r: (r.last_activity, r.created_at), reverse=True)
         pending = app_state.registry.pending_learning_counts()
         flags = await asyncio.to_thread(_read_only_flags, app_state.lc, rows)
-        return {
-            "sessions": [
-                _row_dict(r, app_state.lc, pending.get(r.id, 0),
-                          flags.get(r.id, False))
-                for r in rows
-            ]
-        }
+        return _json_etag_response(
+            {
+                "sessions": [
+                    _row_dict(r, app_state.lc, pending.get(r.id, 0),
+                              flags.get(r.id, False))
+                    for r in rows
+                ]
+            },
+            request,
+        )
 
     @app.post(f"/api/{API_VERSION}/sessions", **responds(SessionCreated))
     async def create_session(body: StartBody):
