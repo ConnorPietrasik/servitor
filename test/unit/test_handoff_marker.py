@@ -191,9 +191,10 @@ def test_a_restart_re_raises_only_a_handoff_browser(tmp_path):
         return ensured
 
     # handoff pending (the process may have been reaped under the badge):
-    # the door stays open
+    # the door stays open — a pending handoff has its marker standing
     lc = _lc(tmp_path, uid=os.getuid())
     ensured = with_ensure(lc)
+    _write(lc, "captcha at the login")
     lc.cfg.registry.set_browser_handoff(SID, "captcha at the login")
     assert asyncio.run(lc.restore_browsers()) == [
         {"session": SID, "slot": "slot1", "started": False, "already": True}]
@@ -205,6 +206,47 @@ def test_a_restart_re_raises_only_a_handoff_browser(tmp_path):
     ensured2 = with_ensure(lc2)
     assert asyncio.run(lc2.restore_browsers()) == []
     assert ensured2 == []
+
+
+def test_a_restart_with_a_flag_but_no_marker_retires_instead_of_re_raising(tmp_path):
+    """The marker was withdrawn before the restart and the tick has not run
+    yet: restore must retire the stale flag, not re-raise a browser for a
+    call nobody is making."""
+    lc = _lc(tmp_path, uid=os.getuid())
+    ensured: list[str] = []
+
+    async def rec_ensure(sid):
+        ensured.append(sid)
+        return {"started": False, "already": True}
+
+    lc.browser_ensure = rec_ensure  # type: ignore[method-assign]
+    lc.cfg.browser_ports = object()
+    lc.cfg.registry.set_browser_handoff(SID, "captcha at the login")
+    assert asyncio.run(lc.restore_browsers()) == []
+    assert ensured == []
+    assert lc.cfg.registry.get(SID).browser_handoff is None
+    assert lc.browser_stops == [SID], "no process: the stale exemption ends"
+
+
+def test_a_restart_with_a_present_but_unreadable_marker_still_re_raises(tmp_path):
+    """Absence withdraws a call; unreadability does not. A marker that is
+    standing but not the slot's to read still keeps the door open."""
+    lc = _lc(tmp_path, uid=os.getuid() + 1)  # the marker is not this slot's
+    ensured: list[str] = []
+
+    async def rec_ensure(sid):
+        ensured.append(sid)
+        return {"started": False, "already": True}
+
+    lc.browser_ensure = rec_ensure  # type: ignore[method-assign]
+    lc.cfg.browser_ports = object()
+    _write(lc, "captcha at the login")
+    lc.cfg.registry.set_browser_handoff(SID, "captcha at the login")
+    assert asyncio.run(lc.restore_browsers()) == [
+        {"session": SID, "slot": "slot1", "started": False, "already": True}]
+    assert ensured == [SID]
+    assert lc.cfg.registry.get(SID).browser_handoff == "captcha at the login"
+    assert lc.browser_stops == []
 
 
 def test_done_stops_the_browser_only_when_the_process_is_gone(tmp_path):
@@ -247,3 +289,87 @@ def test_handoff_needs_a_browser_row(tmp_path):
 
     with pytest.raises(BrowserError):
         asyncio.run(lc.browser_handoff(SID, "captcha"))
+
+
+def test_deleting_the_marker_retires_the_flag_and_the_processless_browser(tmp_path):
+    """Deleting HANDOFF.md through the file menu (not the clear button)
+    withdraws the call: the sweep must retire the flag it raised and stop
+    a process-less browser, or the next pickup kills the stack crudely
+    instead of through stop()."""
+    lc = _lc(tmp_path, uid=os.getuid())
+    seen: list[tuple[str, str]] = []
+    lc.events.add = lambda sid, kind, detail="": seen.append((kind, detail))  # type: ignore[method-assign]
+    path = _write(lc, "captcha at the login")
+    assert asyncio.run(lc.handoff_tick()) == [SID]
+
+    os.remove(path)  # the file menu, not the clear path
+    assert asyncio.run(lc.handoff_tick()) == []
+    assert lc.cfg.registry.get(SID).browser_handoff is None
+    assert seen[-1] == ("browser_handoff", "cleared")
+    assert lc.browser_stops == [SID], "no process: the browser has nowhere to belong"
+
+
+def test_deleting_the_marker_with_a_live_process_keeps_the_browser(tmp_path):
+    from app.lifecycle import Live
+
+    class _Proc:
+        exited = False
+        exit_code = None
+
+    lc = _lc(tmp_path, uid=os.getuid())
+    lc.live[SID] = Live(session_id=SID, sp=None, driver=_Proc(), config_version="")
+    path = _write(lc, "captcha at the login")
+    assert asyncio.run(lc.handoff_tick()) == [SID]
+    os.remove(path)
+    assert asyncio.run(lc.handoff_tick()) == []
+    assert lc.cfg.registry.get(SID).browser_handoff is None
+    assert lc.browser_stops == [], "a running process keeps its browser"
+
+
+def test_a_marker_that_is_present_but_unreadable_is_not_a_withdrawal(tmp_path):
+    """read_handoff returning None for a file that still exists (wrong
+    owner, unresolvable slot) must not retire a live call: only absence
+    withdraws it."""
+    lc = _lc(tmp_path, uid=os.getuid() + 1)  # the marker is not this slot's
+    _write(lc, "captcha at the login")
+    lc.cfg.registry.set_browser_handoff(SID, "captcha at the login")
+    assert asyncio.run(lc.handoff_tick()) == []
+    assert lc.cfg.registry.get(SID).browser_handoff == "captcha at the login"
+    assert lc.browser_stops == []
+
+
+def test_handoff_marker_gone_without_a_flag_is_a_noop(tmp_path):
+    lc = _lc(tmp_path, uid=os.getuid())
+    asyncio.run(lc.handoff_marker_gone(SID))
+    assert lc.cfg.registry.get(SID).browser_handoff is None
+    assert lc.browser_stops == []
+
+
+def test_handoff_marker_gone_with_the_marker_still_present_is_a_noop(tmp_path):
+    """Absence is verified, not taken on the caller's word: a rename to
+    itself (a no-op) or a marker recreated after the unlink must not retire
+    a call that is still standing at its summoning path."""
+    lc = _lc(tmp_path, uid=os.getuid())
+    path = _write(lc, "captcha at the login")
+    assert asyncio.run(lc.handoff_tick()) == [SID]
+    asyncio.run(lc.handoff_marker_gone(SID))  # the file is still there
+    assert lc.cfg.registry.get(SID).browser_handoff == "captcha at the login"
+    assert lc.browser_stops == []
+    os.remove(path)
+    asyncio.run(lc.handoff_marker_gone(SID))
+    assert lc.cfg.registry.get(SID).browser_handoff is None
+    assert lc.browser_stops == [SID]
+
+
+def test_handoff_marker_gone_for_a_non_browser_row_is_a_noop(tmp_path):
+    lc = _lc(tmp_path, browser=False, uid=os.getuid())
+    lc.cfg.registry.set_browser_handoff(SID, "captcha at the login")
+    asyncio.run(lc.handoff_marker_gone(SID))
+    assert lc.cfg.registry.get(SID).browser_handoff == "captcha at the login"
+    assert lc.browser_stops == []
+
+
+def test_handoff_marker_gone_for_an_unknown_session_is_a_noop(tmp_path):
+    lc = _lc(tmp_path, uid=os.getuid())
+    asyncio.run(lc.handoff_marker_gone("00000000-1111-2222-3333-444444444444"))
+    assert lc.browser_stops == []

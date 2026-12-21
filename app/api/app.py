@@ -156,6 +156,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import secrets
 import signal
@@ -754,6 +755,13 @@ def _get_row(app_state, sid: str) -> SessionRow:
     if row is None or row.state == "free":
         raise HTTPException(status_code=404, detail="no such session")
     return row
+
+
+def _is_handoff_path(path: str) -> bool:
+    """Whether an outbox-relative path names the root ``HANDOFF.md``, however
+    spelled: ``sub/../HANDOFF.md`` and ``./HANDOFF.md`` are the marker,
+    ``sub/HANDOFF.md`` is not. Raw request strings are not identities."""
+    return posixpath.normpath(path.replace("\\", "/")) == browser.HANDOFF_FILE
 
 
 def _live_driver(app_state, sid: str):
@@ -1946,6 +1954,17 @@ def build_app(app_state, cfg) -> FastAPI:
             raise HTTPException(status_code=404, detail="no such file")
         app_state.lc.events.add(sid, "file_deleted", f"outbox/{gone['path']}")
         app_state.lc.usage.invalidate()
+        if _is_handoff_path(gone["path"]) and getattr(_row, "browser", False):
+            # deleting the marker is withdrawing the call it made, the
+            # same as the clear button: retire the flag (and a
+            # process-less browser) now, not on the next sweep. The
+            # delete already landed — a failure here is housekeeping,
+            # logged, never a failed delete.
+            try:
+                await app_state.lc.handoff_marker_gone(sid)
+            except Exception:
+                log.warning("handoff retire after delete for %s failed", sid,
+                            exc_info=True)
         return {"deleted": f"outbox/{gone['path']}", "size": gone["size"]}
 
     @app.patch(
@@ -1986,6 +2005,20 @@ def build_app(app_state, cfg) -> FastAPI:
         except (FileNotDelivered, DeliveryError) as e:
             raise HTTPException(status_code=404, detail=str(e) or "no such file")
         app_state.lc.events.add(sid, "file_renamed", f"outbox/{path} -> {moved['to']}")
+        if (
+            getattr(_row, "browser", False)
+            and _is_handoff_path(moved["from"])
+            and not _is_handoff_path(moved["to"])
+        ):
+            # the marker no longer sits at its summoning path: same
+            # withdrawal as deleting it (the sweep backstops this too). A
+            # rename to itself is a no-op — the marker is still there — and
+            # a rename INTO the marker path creates a call, not a withdrawal
+            try:
+                await app_state.lc.handoff_marker_gone(sid)
+            except Exception:
+                log.warning("handoff retire after rename for %s failed", sid,
+                            exc_info=True)
         # no usage.invalidate(): a rename moves no bytes — the meter's cache
         # is still exactly right
         return moved

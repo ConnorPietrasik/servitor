@@ -373,3 +373,94 @@ def test_http_delete_upload_unlinked_under_the_gate_is_a_404(tmp_path, monkeypat
     assert [u["name"] for u in c.get("/api/v1/sessions/s1/files").json()["uploads"]] == [
         "a.txt"
     ]
+
+
+def test_http_delete_handoff_file_retires_the_handoff(tmp_path):
+    """HANDOFF.md deleted through the file menu is the clear button by
+    another door: the delete must retire the handoff it raised (flag and
+    process-less browser), not leave it for a prompt to trip over. Other
+    artifacts delete without touching the handoff."""
+    c, app_state = _client(tmp_path)
+    app_state.registry.get("s1").browser = True
+    retired: list[str] = []
+
+    async def _gone(sid):
+        retired.append(sid)
+
+    app_state.lc.handoff_marker_gone = _gone
+    out = _outbox_dir(tmp_path)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "report.md").write_text("x")
+    assert c.delete("/api/v1/sessions/s1/files/outbox/report.md").status_code == 200
+    assert retired == [], "an ordinary artifact is not a handoff"
+
+    (out / "HANDOFF.md").write_text("captcha at the login")
+    assert c.delete("/api/v1/sessions/s1/files/outbox/HANDOFF.md").status_code == 200
+    assert retired == ["s1"]
+
+    # renaming it away withdraws the call the same way
+    (out / "HANDOFF.md").write_text("captcha at the login")
+    r = c.patch(
+        "/api/v1/sessions/s1/files/outbox/HANDOFF.md", json={"to": "old-handoff.md"}
+    )
+    assert r.status_code == 200, r.text
+    assert retired == ["s1", "s1"]
+
+    # a rename to itself is a no-op: the marker is still standing, so
+    # nothing is withdrawn — however the destination is spelled
+    (out / "HANDOFF.md").write_text("captcha at the login")
+    for dest in ("HANDOFF.md", "outbox/HANDOFF.md"):
+        r = c.patch(
+            "/api/v1/sessions/s1/files/outbox/HANDOFF.md", json={"to": dest}
+        )
+        assert r.status_code == 200, r.text
+        assert retired == ["s1", "s1"], f"self-rename to {dest} retired the handoff"
+        assert (out / "HANDOFF.md").exists()
+
+    # renaming something INTO the marker path creates a call, not a withdrawal
+    (out / "HANDOFF.md").unlink()
+    (out / "other.md").write_text("captcha at the login")
+    r = c.patch("/api/v1/sessions/s1/files/outbox/other.md", json={"to": "HANDOFF.md"})
+    assert r.status_code == 200, r.text
+    assert retired == ["s1", "s1"]
+
+    # a HANDOFF.md under a subfolder is not the marker
+    (out / "sub").mkdir(exist_ok=True)
+    (out / "sub" / "HANDOFF.md").write_text("not the marker")
+    assert c.delete("/api/v1/sessions/s1/files/outbox/sub/HANDOFF.md").status_code == 200
+    assert retired == ["s1", "s1"]
+
+    # the marker reached through a dot-dot spelling is still the marker,
+    # on delete and on rename alike
+    (out / "sub").mkdir(exist_ok=True)
+    assert (
+        c.delete("/api/v1/sessions/s1/files/outbox/sub/%2e%2e/HANDOFF.md").status_code
+        == 200
+    )
+    assert retired == ["s1", "s1", "s1"], "dot-dot delete missed the handoff"
+    (out / "HANDOFF.md").write_text("captcha at the login")
+    (out / "sub").mkdir(exist_ok=True)
+    r = c.patch(
+        "/api/v1/sessions/s1/files/outbox/sub/%2e%2e/HANDOFF.md",
+        json={"to": "old-again.md"},
+    )
+    assert r.status_code == 200, r.text
+    assert retired == ["s1", "s1", "s1", "s1"], "dot-dot rename missed the handoff"
+
+
+def test_http_delete_handoff_file_without_a_browser_does_not_retire(tmp_path):
+    """A session created without a browser has no handoff to retire, however
+    its outbox is spelled."""
+    c, app_state = _client(tmp_path)
+    assert app_state.registry.get("s1").browser is False
+    retired: list[str] = []
+
+    async def _gone(sid):
+        retired.append(sid)
+
+    app_state.lc.handoff_marker_gone = _gone
+    out = _outbox_dir(tmp_path)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "HANDOFF.md").write_text("captcha at the login")
+    assert c.delete("/api/v1/sessions/s1/files/outbox/HANDOFF.md").status_code == 200
+    assert retired == []

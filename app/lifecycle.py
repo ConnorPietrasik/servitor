@@ -758,13 +758,51 @@ class Lifecycle:
             # it through the same stop() as everything else; the next pickup
             # raises it with the process. A running process keeps the browser:
             # the agent takes it back and works on.
-            live = self.live.get(session_id)
-            d = live.driver if live is not None else None
-            if d is None or d.exited or d.exit_code is not None:
+            if self._handoff_driver_gone(session_id):
                 await self.browser_stop(session_id)
         self.cfg.registry.set_browser_handoff(session_id, text)
         self.events.add(session_id, "browser_handoff", text or "cleared")
         return {"handoff": text}
+
+    def _handoff_driver_gone(self, session_id: str) -> bool:
+        """No live driver to take the browser back: the exemption a
+        handoff grants is over, and nothing else would stop it."""
+        live = self.live.get(session_id)
+        d = live.driver if live is not None else None
+        return d is None or d.exited or d.exit_code is not None
+
+    async def handoff_marker_gone(self, session_id: str) -> None:
+        """The HANDOFF.md file itself is gone — deleted through the file
+        menu, renamed away, or removed by the agent — not cleared through
+        the clear button. The call the marker made is withdrawn, so retire
+        it the way that button does: flag off, suppression record reset,
+        and a process-less browser stopped through stop(). A running
+        process keeps its browser: the agent takes it back. Best-effort
+        on the stop: the flag is already retired, and a failed stop is
+        logged, never raised into the delete that triggered this.
+
+        Absence is verified here, not taken on the caller's word: a rename
+        to itself is a no-op, and a marker recreated in the window after
+        the unlink is still standing — either way the call has not been
+        withdrawn. A present-but-unreadable marker likewise does not
+        withdraw it."""
+        row = self.cfg.registry.get(session_id)
+        if row is None or not row.browser or row.browser_handoff is None:
+            return
+        if os.path.lexists(
+            f"{self.cfg.state.outbox_for(session_id)}/{browser_pool.HANDOFF_FILE}"
+        ):
+            return
+        self._handoff_seen[session_id] = None
+        self.cfg.registry.set_browser_handoff(session_id, None)
+        self.events.add(session_id, "browser_handoff", "cleared")
+        if self._handoff_driver_gone(session_id):
+            try:
+                await self.browser_stop(session_id)
+            except Exception:
+                log.warning(
+                    "handoff %s: browser not stopped after marker removal",
+                    session_id, exc_info=True)
 
     async def browser_watch(self, session_id: str, on: bool) -> dict:
         """Frames of the agent's tab, for the chat's frame strip — on a
@@ -898,7 +936,9 @@ class Lifecycle:
         after a reboot), and nothing would ever stop a browser such a row
         re-held (the idle tick skips process-less rows). The marker
         recording runs for every browser row regardless, so an answered call
-        does not re-fire on the first tick after boot.
+        does not re-fire on the first tick after boot. A flag whose marker
+        is already absent is retired, not re-raised: the call was withdrawn
+        before the restart and the tick has not run yet.
         """
         out: list[dict] = []
         if self.cfg.browser_ports is None:
@@ -918,6 +958,19 @@ class Lifecycle:
             if sig is not None:
                 self._handoff_seen[row.id] = sig[:2]
             if row.browser_handoff is None:
+                continue
+            if not os.path.lexists(path):
+                # Flag without a marker: the marker was withdrawn before
+                # the restart and the tick that would retire the flag has
+                # not run yet. Retire it instead of re-raising a browser
+                # for a call nobody is making; a present-but-unreadable
+                # marker (lexists) still re-raises below.
+                try:
+                    await self.handoff_marker_gone(row.id)
+                except Exception as exc:
+                    log.warning(
+                        "retire handoff %s (%s) at restore: %s",
+                        row.id, row.slot, exc)
                 continue
             try:
                 res = await self.browser_ensure(row.id)
@@ -2055,6 +2108,15 @@ class Lifecycle:
             got = browser_pool.read_handoff(path, self._slot_uid(row.slot))
             if got is None:
                 self._handoff_seen.pop(row.id, None)
+                if row.browser_handoff is not None and not os.path.lexists(path):
+                    # The marker is absent, not merely unreadable: a
+                    # deletion through the file menu, a rename, or the
+                    # agent itself withdrew the call. Retire the flag
+                    # the clear button would have — a flag left behind
+                    # keeps the browser up past the idle kill, re-raises
+                    # it on restart, and makes the next pickup kill the
+                    # stack crudely instead of through stop().
+                    await self.handoff_marker_gone(row.id)
                 continue
             sig, note = got
             if self._handoff_seen.get(row.id) == sig:
