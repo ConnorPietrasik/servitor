@@ -997,14 +997,14 @@ def build_app(app_state, cfg) -> FastAPI:
     async def list_sessions(request: Request):
         """Every held session, most recent first.
 
-        ETag'd like every other listing (DESIGN.md, "The UI pays for change,
-        not for waiting"): the app-wide stream is coarse — GLOBAL_EVENTS
-        carries no per-token type — so between frames the body is unchanged
-        and a revalidation costs headers, not rows.
+        ETag'd like every other listing — the UI pays for change, not for
+        waiting. The app-wide stream is coarse (GLOBAL_EVENTS carries no
+        per-token type), so between frames the body is unchanged and a
+        revalidation costs headers, not rows.
 
         One shape, no projection parameter: a subset could only be
         documented as a union, and no single response model says that
-        honestly (``responds``). A client that wants less holds what it has.
+        honestly. A client that wants less holds what it has.
         """
         # released sessions are GONE (404 everywhere); most recent first:
         # last_activity descending, created_at as the tiebreak (mint order)
