@@ -134,6 +134,37 @@ def test_overlay_writes_land_in_upper(iso_env):
         M.unmount_all(ops)
 
 
+def test_upper_remounts_against_a_replaced_lower(iso_env):
+    """A surviving upper must remount against a DIFFERENT lower (the
+    workdir's /opt/toolkit on a swapped image's new root disk). With
+    the kernel-default index=on, the first mount stamps the upper root
+    with the old lower's file handle and this remount fails ESTALE;
+    the plan's index=off,metacopy=off pin is what makes it mount, with
+    the upper's writes intact and the new lower visible."""
+    sp, ops, lower_dir = _mount_session(iso_env, "s-replace-lower")
+    second = None
+    try:
+        # a slot-uid write lands in the UPPER, not the lower
+        r = _as_slot(["sh", "-c", f"printf 'from the first lower\\n' > {sp.workdir}/kept.txt"])
+        assert r.returncode == 0, r.stderr
+        assert os.path.isfile(f"{sp.upper}/kept.txt")
+        assert not os.path.exists(f"{iso_env['toolkit']}/kept.txt")
+        M.unmount_all(ops)
+        # a fresh lower tree (new inode, same contents plus a new file)
+        toolkit2 = iso_env["run_root"] / "toolkit2"
+        shutil.copytree(iso_env["toolkit"], toolkit2)
+        (toolkit2 / "new-lower-file.txt").write_text("only in the new lower\n")
+        second = M.plan_session_mounts(
+            sp, lower_dir, iso_env["state"],
+            toolkit_dir=str(toolkit2),
+        )[0]
+        second.mount()
+        assert Path(f"{sp.workdir}/kept.txt").read_text() == "from the first lower\n"
+        assert Path(f"{sp.workdir}/new-lower-file.txt").read_text() == "only in the new lower\n"
+    finally:
+        M.aunmount_all_safe([second] if second is not None else ops)
+
+
 def test_overlay_whiteout(iso_env):
     sp, ops, _ = _mount_session(iso_env, "s-whiteout")
     try:

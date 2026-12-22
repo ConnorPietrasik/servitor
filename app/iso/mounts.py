@@ -293,15 +293,32 @@ def plan_session_mounts(
     (overlayfs refuses a later `remount,ro` — "No changes allowed in
     reconfigure" — so the negative config gate must use this flag, which
     reproduces the simplified/broken layout the gate exists to catch).
+
+    ``index``/``metacopy`` are pinned off on both overlays: the guest
+    kernel defaults both on, and an index=on first mount stamps the
+    upper root with the lower's file handle + fs UUID
+    (``trusted.overlay.origin``). A remount of a surviving upper against
+    a replaced lower — the workdir's ``/opt/toolkit`` on a swapped
+    image's new root disk — then fails ESTALE even though the upper is
+    intact. Neither feature is used here (no NFS export; both lowers
+    are small read-only trees), so the mount must not inherit the
+    kernel default.
     """
-    agent_opts = f"lowerdir={config_lower},upperdir={sp.agent_upper},workdir={sp.agent_work}"
+    overlay_opts = "index=off,metacopy=off"
+    agent_opts = (
+        f"lowerdir={config_lower},upperdir={sp.agent_upper},workdir={sp.agent_work},"
+        f"{overlay_opts}"
+    )
     if agent_dir_ro:
         agent_opts += ",ro"
     ops = [
         MountOp(
             kind="overlay",
             target=sp.workdir,
-            options=f"lowerdir={toolkit_dir},upperdir={sp.upper},workdir={sp.work}",
+            options=(
+                f"lowerdir={toolkit_dir},upperdir={sp.upper},workdir={sp.work},"
+                f"{overlay_opts}"
+            ),
         ),
         MountOp(
             kind="overlay",
