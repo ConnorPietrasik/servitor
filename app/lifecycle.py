@@ -745,23 +745,38 @@ class Lifecycle:
             raise browser_pool.BrowserError(f"{session_id} has no browser to hand over")
         text = (note or "").strip() or None
         if text is None:
-            # a human took over and is done: acknowledge the marker that is
-            # sitting in the outbox, so the same write does not call again
+            # "done, hand back" ends the call: delete the marker too, so
+            # the outbox does not keep clutter for a badge that is gone.
+            # Only a marker verified as this session's own is deleted
+            # (see delete_handoff_marker). If the removal itself fails,
+            # fall back to suppressing the verified marker in memory so
+            # the badge does not immediately re-fire.
             path = f"{self.cfg.state.outbox_for(session_id)}/{browser_pool.HANDOFF_FILE}"
-            sig = browser_pool.handoff_marker(path, self._slot_uid(row.slot))
-            self._handoff_seen[session_id] = sig[:2] if sig else None
-            # "done" ends the handoff's exemption from "a browser belongs to
-            # its process": with the process gone (the idle kill reaps it
-            # while the badge is up — that is what keeps the door open for
-            # the human), the browser has nothing to belong to, and nothing
-            # would ever stop it: the idle tick skips process-less rows. Stop
-            # it through the same stop() as everything else; the next pickup
-            # raises it with the process. A running process keeps the browser:
-            # the agent takes it back and works on.
+            outcome, sig = browser_pool.delete_handoff_marker(path, self._slot_uid(row.slot))
+            if outcome == "failed" and sig is not None:
+                log.warning("handoff %s: marker not deleted on clear", session_id)
+                self._handoff_seen[session_id] = sig[:2]
+            else:
+                self._handoff_seen[session_id] = None
+            # Flag first, then stop: the tick must not see a cleared
+            # marker with a stale flag during the stop's await and retire
+            # the same clear a second time. The stop is best-effort for
+            # the same reason handoff_marker_gone's is — the flag is
+            # already retired, and a failed stop is logged, not raised.
+            self.cfg.registry.set_browser_handoff(session_id, text)
+            self.events.add(session_id, "browser_handoff", "cleared")
+            # "done" ends the handoff's exemption from "a browser belongs
+            # to its process": process-less, nothing else would ever stop
+            # it (the idle tick skips process-less rows). A running process
+            # keeps the browser — the agent takes it back.
             if self._handoff_driver_gone(session_id):
-                await self.browser_stop(session_id)
+                try:
+                    await self.browser_stop(session_id)
+                except Exception:
+                    log.warning("handoff %s: browser not stopped on clear", session_id, exc_info=True)
+            return {"handoff": text}
         self.cfg.registry.set_browser_handoff(session_id, text)
-        self.events.add(session_id, "browser_handoff", text or "cleared")
+        self.events.add(session_id, "browser_handoff", text)
         return {"handoff": text}
 
     def _handoff_driver_gone(self, session_id: str) -> bool:
@@ -773,8 +788,10 @@ class Lifecycle:
 
     async def handoff_marker_gone(self, session_id: str) -> None:
         """The HANDOFF.md file itself is gone — deleted through the file
-        menu, renamed away, or removed by the agent — not cleared through
-        the clear button. The call the marker made is withdrawn, so retire
+        menu, renamed away, or removed by the agent. The clear button
+        deletes the marker itself and retires the flag directly; this is
+        the path for every other disappearance. The call the marker made
+        is withdrawn, so retire
         it the way that button does: flag off, suppression record reset,
         and a process-less browser stopped through stop(). A running
         process keeps its browser: the agent takes it back. Best-effort
@@ -934,10 +951,12 @@ class Lifecycle:
         Every other settled session stays quiet: its first pickup respawns
         the process and raises the stack with it (including the first one
         after a reboot), and nothing would ever stop a browser such a row
-        re-held (the idle tick skips process-less rows). The marker
-        recording runs for every browser row regardless, so an answered call
-        does not re-fire on the first tick after boot. A flag whose marker
-        is already absent is retired, not re-raised: the call was withdrawn
+        re-held (the idle tick skips process-less rows). A flag-less
+        marker is left for the tick: it was never announced, so recording
+        it here would suppress it forever. A flagged row's standing
+        marker is recorded, so the first tick after boot does not
+        announce the same call a second time. A flag whose marker is
+        already absent is retired, not re-raised: the call was withdrawn
         before the restart and the tick has not run yet.
         """
         out: list[dict] = []
@@ -948,17 +967,12 @@ class Lifecycle:
                 break
             if not row.browser or row.state not in (ALLOCATED, LIVE):
                 continue
-            # remember whatever marker is sitting in the outbox — with or
-            # without the flag: a human's "done, hand back" clears the flag
-            # while the file stays (by design — only they clear the badge, and
-            # they are not told to delete the file), and a restart must not
-            # re-announce a call that was already answered
+            if row.browser_handoff is None:
+                continue
             path = f"{self.cfg.state.outbox_for(row.id)}/{browser_pool.HANDOFF_FILE}"
             sig = browser_pool.handoff_marker(path, self._slot_uid(row.slot))
             if sig is not None:
                 self._handoff_seen[row.id] = sig[:2]
-            if row.browser_handoff is None:
-                continue
             if not os.path.lexists(path):
                 # Flag without a marker: the marker was withdrawn before
                 # the restart and the tick that would retire the flag has
@@ -2088,8 +2102,8 @@ class Lifecycle:
         No new surface for it: a session cannot be given a credential (with the
         API authenticating no user, the edge key would let it drive every other
         session), and a file needs none — it works from a plain shell command
-        mid-captcha. Only a CHANGED marker (mtime + size) sets the flag, so a
-        human's "hand back" is not overruled by the file still sitting there.
+        mid-captcha. Only a CHANGED marker (mtime + size) sets the flag, so
+        a marker the sweep has already announced is not announced again.
         NOT gated on a hub with subscribers: the point is that nobody is
         watching yet. A session whose slot uid cannot be resolved is skipped —
         the timer reads with root privileges and never reads unbounded (the

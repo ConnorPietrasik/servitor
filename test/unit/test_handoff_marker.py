@@ -5,8 +5,8 @@ being handed an API credential it could use against every OTHER session, so it
 is tested as a mechanism: a marker appears → one row flag + one app-wide event,
 the note being the file's first line, not the agent's whole essay; the same
 marker is not a second request (a sweep re-reads the same inode); a NEW marker
-calls again; a human's "hand back" acknowledges the marker that is sitting
-there, so clearing does not immediately re-fire; a session with no browser is
+calls again; a human's "hand back" clears the flag and deletes the marker,
+so clearing does not immediately re-fire; a session with no browser is
 never watched, and a session whose slot uid cannot be resolved is skipped
 rather than read (the sweep reads with root privileges).
 """
@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+from unittest import mock
 
 import pytest
 
+from app.iso.browser import delete_handoff_marker, handoff_marker
 from app.iso.layout import state_paths
 from app.lifecycle import EventFeed, Lifecycle
 from app.registry import ALLOCATED, Registry
@@ -95,20 +97,20 @@ def test_a_new_marker_calls_again(tmp_path):
     assert lc.cfg.registry.get(SID).browser_handoff == "the form wants a cover letter I cannot see"
 
 
-def test_a_human_clearing_the_flag_does_not_get_overruled_by_the_file(tmp_path):
+def test_a_human_clearing_the_flag_deletes_the_marker(tmp_path):
     lc = _lc(tmp_path, uid=os.getuid())
     path = _write(lc, "take over at the 2FA prompt")
     assert asyncio.run(lc.handoff_tick()) == [SID]
 
     asyncio.run(lc.browser_handoff(SID, None))
     assert lc.cfg.registry.get(SID).browser_handoff is None
-    assert asyncio.run(lc.handoff_tick()) == [], "the marker sitting there was acknowledged"
+    assert not os.path.exists(path), "clearing ends the call: no clutter left behind"
+    assert asyncio.run(lc.handoff_tick()) == []
 
     # writing it again IS a new call
     _write(lc, "still stuck here, and it moved to a captcha")
     assert asyncio.run(lc.handoff_tick()) == [SID]
     assert lc.cfg.registry.get(SID).browser_handoff.startswith("still stuck here")
-    os.remove(path)
 
 
 def test_a_session_with_no_browser_is_never_watched(tmp_path):
@@ -135,19 +137,15 @@ def test_a_marker_the_session_does_not_own_is_not_a_call(tmp_path):
     assert asyncio.run(lc.handoff_tick()) == []
 
 
-def test_a_restart_does_not_reannounce_a_cleared_marker(tmp_path):
-    """A human's "done, hand back" clears the flag while the marker file stays
-    (by design — only the human clears the badge, and they are not told to
-    delete the file). The suppression signature is in-memory, so the restart's
-    restore must record whatever marker is sitting in the outbox — flag or no
-    flag — or the answered call re-fires on the first tick after boot."""
+def test_a_cleared_marker_stays_cleared_across_a_restart(tmp_path):
+    """Clearing deletes the marker, so a restart has nothing to re-announce:
+    the row flag and the file both end with the human's "done"."""
     lc = _lc(tmp_path, uid=os.getuid())
-    _write(lc, "take over at the 2FA prompt")
+    path = _write(lc, "take over at the 2FA prompt")
     assert asyncio.run(lc.handoff_tick()) == [SID]
-    asyncio.run(lc.browser_handoff(SID, None))  # the human answers; the file stays
+    asyncio.run(lc.browser_handoff(SID, None))
+    assert not os.path.exists(path)
 
-    # the restart: the row (flag cleared) and the marker file survive, the
-    # in-memory state does not
     lc2 = _lc(tmp_path, uid=os.getuid())
     assert lc2.cfg.registry.get(SID).browser_handoff is None
     seen: list[tuple[str, str]] = []
@@ -158,20 +156,32 @@ def test_a_restart_does_not_reannounce_a_cleared_marker(tmp_path):
     lc2.browser_ensure = no_ensure  # type: ignore[method-assign]
     lc2.cfg.browser_ports = object()
 
-    # settled and answered: the browser is NOT re-raised — it belongs to the
-    # process, and the next pickup raises the stack with it. Nothing else
-    # would ever stop a browser such a row re-held (the idle tick skips
-    # process-less rows). The marker, though, IS recorded — which is what
-    # keeps the answered call from firing below.
     assert asyncio.run(lc2.restore_browsers()) == []
-    assert asyncio.run(lc2.handoff_tick()) == [], "an answered call is not a second call"
+    assert asyncio.run(lc2.handoff_tick()) == []
     assert seen == []
 
-    # contrast: the same outbox WITHOUT the restore re-fires — that is the bug
-    # the restore's recording closes
-    lc3 = _lc(tmp_path, uid=os.getuid())
-    assert asyncio.run(lc3.handoff_tick()) == [SID]
-    asyncio.run(lc3.browser_handoff(SID, None))
+
+def test_a_pending_marker_is_not_reannounced_after_a_restart(tmp_path):
+    """A call still pending at restart: the suppression record is in-memory,
+    so restore must record the standing marker or the first tick after boot
+    announces the same call a second time."""
+    lc = _lc(tmp_path, uid=os.getuid())
+    _write(lc, "take over at the 2FA prompt")
+    assert asyncio.run(lc.handoff_tick()) == [SID]
+
+    lc2 = _lc(tmp_path, uid=os.getuid())
+    seen: list[tuple[str, str]] = []
+    lc2.events.add = lambda sid, kind, detail="": seen.append((kind, detail))  # type: ignore[method-assign]
+
+    async def no_ensure(sid):
+        return {"started": False, "already": True}
+    lc2.browser_ensure = no_ensure  # type: ignore[method-assign]
+    lc2.cfg.browser_ports = object()
+
+    assert asyncio.run(lc2.restore_browsers()) == [
+        {"session": SID, "slot": "slot1", "started": False, "already": True}]
+    assert asyncio.run(lc2.handoff_tick()) == []
+    assert seen == []
 
 
 def test_a_restart_re_raises_only_a_handoff_browser(tmp_path):
@@ -373,3 +383,343 @@ def test_handoff_marker_gone_for_an_unknown_session_is_a_noop(tmp_path):
     lc = _lc(tmp_path, uid=os.getuid())
     asyncio.run(lc.handoff_marker_gone("00000000-1111-2222-3333-444444444444"))
     assert lc.browser_stops == []
+
+
+def test_restore_does_not_suppress_a_flagless_marker(tmp_path):
+    """A marker written before a restart but never announced (no flag) is
+    a fresh call: restore must not record it, or the tick would suppress
+    it forever. Only flagged, already-announced calls are recorded."""
+    lc = _lc(tmp_path, uid=os.getuid())
+    _write(lc, "take over at the 2FA prompt")
+    lc.cfg.browser_ports = object()
+    ensured: list[str] = []
+
+    async def rec_ensure(sid):
+        ensured.append(sid)
+        return {"started": False, "already": True}
+
+    lc.browser_ensure = rec_ensure  # type: ignore[method-assign]
+    assert asyncio.run(lc.restore_browsers()) == []
+    assert ensured == []
+    assert asyncio.run(lc.handoff_tick()) == [SID]
+    assert lc.cfg.registry.get(SID).browser_handoff == "take over at the 2FA prompt"
+
+
+def test_clear_retires_once_even_if_the_tick_runs_during_the_stop(tmp_path):
+    """The flag is written before the stop's await, so a tick interleaved
+    in that await sees a cleared flag and a gone marker — it must not
+    retire the same clear a second time."""
+    lc = _lc(tmp_path, uid=os.getuid())
+    seen: list[tuple[str, str]] = []
+    lc.events.add = lambda sid, kind, detail="": seen.append((kind, detail))  # type: ignore[method-assign]
+    path = _write(lc, "captcha at the login")
+    assert asyncio.run(lc.handoff_tick()) == [SID]
+
+    async def stop_during_tick(sid):
+        await lc.handoff_tick()  # the files loop, mid-clear
+        lc.browser_stops.append(sid)
+        return {"stopped": 1}
+
+    lc.browser_stop = stop_during_tick  # type: ignore[method-assign]
+    asyncio.run(lc.browser_handoff(SID, None))
+    assert not os.path.exists(path)
+    assert lc.browser_stops == [SID]
+    assert seen == [("browser_handoff", "captcha at the login"),
+                    ("browser_handoff", "cleared")]
+
+
+def test_clear_resets_the_suppression_record_when_the_marker_vanishes(tmp_path):
+    """If the marker disappears between verification and removal, the
+    suppression record still resets — a recreated marker is a new call."""
+    lc = _lc(tmp_path, uid=os.getuid())
+    _write(lc, "captcha at the login")
+    assert asyncio.run(lc.handoff_tick()) == [SID]
+    assert lc._handoff_seen[SID] is not None
+    with mock.patch("os.rename", side_effect=FileNotFoundError("gone")):
+        asyncio.run(lc.browser_handoff(SID, None))
+    assert lc.cfg.registry.get(SID).browser_handoff is None
+    assert lc._handoff_seen[SID] is None
+
+
+def test_clear_keeps_a_marker_the_session_does_not_own(tmp_path):
+    """Clearing never deletes a marker that was not verified as this
+    session's own — an unowned file at the summoning path survives."""
+    lc = _lc(tmp_path, uid=os.getuid() + 1)
+    path = _write(lc, "written by someone else")
+    asyncio.run(lc.browser_handoff(SID, None))
+    assert os.path.exists(path)
+    assert lc.cfg.registry.get(SID).browser_handoff is None
+
+
+def test_clear_suppresses_the_marker_when_removal_fails(tmp_path):
+    """A removal that raises falls back to suppressing the verified
+    marker: the flag clears, the file stays, and the tick does not
+    re-announce it."""
+    lc = _lc(tmp_path, uid=os.getuid())
+    path = _write(lc, "captcha at the login")
+    assert asyncio.run(lc.handoff_tick()) == [SID]
+    sig = handoff_marker(path, os.getuid())
+    assert sig is not None
+    with mock.patch("os.rename", side_effect=PermissionError("denied")):
+        asyncio.run(lc.browser_handoff(SID, None))
+    assert os.path.exists(path)
+    assert lc.cfg.registry.get(SID).browser_handoff is None
+    assert lc._handoff_seen[SID] == sig[:2]
+    assert asyncio.run(lc.handoff_tick()) == []
+
+
+def test_clear_swallows_a_browser_stop_failure(tmp_path):
+    """The flag is retired before the stop's await; a failed stop is
+    logged, not raised, and the clear still stands."""
+    lc = _lc(tmp_path, uid=os.getuid())
+    path = _write(lc, "captcha at the login")
+    assert asyncio.run(lc.handoff_tick()) == [SID]
+
+    async def boom(sid):
+        raise RuntimeError("stack unreachable")
+
+    lc.browser_stop = boom  # type: ignore[method-assign]
+    asyncio.run(lc.browser_handoff(SID, None))
+    assert lc.cfg.registry.get(SID).browser_handoff is None
+    assert not os.path.exists(path)
+
+
+def test_delete_handoff_marker_deletes_the_verified_file(tmp_path):
+    path = tmp_path / "HANDOFF.md"
+    path.write_text("captcha at the login")
+    st = path.stat()
+    outcome, sig = delete_handoff_marker(str(path), os.getuid())
+    assert outcome == "deleted" and sig == (st.st_mtime, st.st_size, os.getuid())
+    assert not path.exists()
+    assert list(tmp_path.iterdir()) == [], "no rename residue left behind"
+
+
+def test_delete_handoff_marker_leaves_unowned_and_linked_files(tmp_path):
+    path = tmp_path / "HANDOFF.md"
+    path.write_text("captcha at the login")
+    assert delete_handoff_marker(str(path), os.getuid() + 1) == ("absent", None)
+    assert path.exists()
+    # a hardlinked marker is a shared inode: not the session's alone
+    os.link(path, tmp_path / "other.md")
+    assert delete_handoff_marker(str(path), os.getuid()) == ("absent", None)
+    assert path.exists() and (tmp_path / "other.md").exists()
+    # a symlink at the path is not the marker at all
+    os.unlink(tmp_path / "other.md")
+    os.unlink(path)
+    target = tmp_path / "target.md"
+    target.write_text("captcha at the login")
+    os.symlink(target, path)
+    assert delete_handoff_marker(str(path), os.getuid()) == ("absent", None)
+    assert os.path.islink(path) and target.exists()
+
+
+def test_delete_handoff_marker_reports_a_failed_removal(tmp_path):
+    path = tmp_path / "HANDOFF.md"
+    path.write_text("captcha at the login")
+    with mock.patch("os.rename", side_effect=PermissionError("denied")):
+        outcome, sig = delete_handoff_marker(str(path), os.getuid())
+    assert outcome == "failed" and sig is not None
+    assert path.exists()
+
+
+def test_delete_handoff_marker_preserves_a_marker_written_after_the_rename(tmp_path):
+    """The agent writes a new marker while the old one is parked under
+    its private name: only the parked copy is unlinked."""
+    path = tmp_path / "HANDOFF.md"
+    path.write_text("the old call")
+    real_rename = os.rename
+
+    def rename_then_new_marker(src, dst, **kw):
+        result = real_rename(src, dst, **kw)
+        path.write_text("a newer call, written mid-clear")
+        return result
+
+    with mock.patch("os.rename", side_effect=rename_then_new_marker):
+        outcome, _sig = delete_handoff_marker(str(path), os.getuid())
+    assert outcome == "deleted"
+    assert path.read_text() == "a newer call, written mid-clear"
+    assert [p.name for p in tmp_path.iterdir()] == ["HANDOFF.md"]
+
+
+def test_delete_handoff_marker_deletes_a_rewrite_captured_at_the_rename(tmp_path):
+    """A rewrite landing before the rename is the marker at handler time:
+    it is captured and deleted, not preserved."""
+    path = tmp_path / "HANDOFF.md"
+    path.write_text("captcha at the login")
+    real_rename = os.rename
+
+    captured: dict[str, tuple[float, int, int]] = {}
+
+    def rewrite_then_rename(src, dst, **kw):
+        fd = os.open(src, os.O_WRONLY | os.O_TRUNC, dir_fd=kw["src_dir_fd"])
+        with os.fdopen(fd, "w") as f:
+            f.write("rewritten in place, a longer and newer call")
+        st = os.stat(src, dir_fd=kw["src_dir_fd"], follow_symlinks=False)
+        captured["sig"] = (st.st_mtime, st.st_size, st.st_uid)
+        return real_rename(src, dst, **kw)
+
+    with mock.patch("os.rename", side_effect=rewrite_then_rename):
+        outcome, sig = delete_handoff_marker(str(path), os.getuid())
+    assert outcome == "deleted"
+    assert sig == captured["sig"], "sig must describe the captured rewrite, not the gate's file"
+    assert not path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_delete_handoff_marker_deletes_a_replacement_captured_at_the_rename(tmp_path):
+    """The entry at the path is swapped for a new inode between the gate
+    and the rename: the replacement is the marker at handler time, so it
+    is captured and deleted like any other verified-owned entry."""
+    path = tmp_path / "HANDOFF.md"
+    path.write_text("the old call")
+    real_rename = os.rename
+
+    captured: dict[str, tuple[float, int, int]] = {}
+
+    def replace_then_rename(src, dst, **kw):
+        os.unlink(src, dir_fd=kw["src_dir_fd"])
+        fd = os.open(src, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=kw["src_dir_fd"])
+        with os.fdopen(fd, "w") as f:
+            f.write("a replacement call")
+        st = os.stat(src, dir_fd=kw["src_dir_fd"], follow_symlinks=False)
+        captured["sig"] = (st.st_mtime, st.st_size, st.st_uid)
+        return real_rename(src, dst, **kw)
+
+    with mock.patch("os.rename", side_effect=replace_then_rename):
+        outcome, sig = delete_handoff_marker(str(path), os.getuid())
+    assert outcome == "deleted"
+    assert sig == captured["sig"], "sig must describe the captured replacement, not the gate's file"
+    assert not path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_delete_handoff_marker_reports_a_failed_unlink_and_restores(tmp_path):
+    """The final unlink raising puts the verified marker back and
+    reports ``failed`` — with no private-name residue left behind."""
+    path = tmp_path / "HANDOFF.md"
+    path.write_text("captcha at the login")
+    real_unlink = os.unlink
+    calls = {"n": 0}
+
+    def unlink_once_failing(target, *args, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise PermissionError("denied")
+        return real_unlink(target, *args, **kw)
+
+    with mock.patch("os.unlink", side_effect=unlink_once_failing):
+        outcome, sig = delete_handoff_marker(str(path), os.getuid())
+    assert outcome == "failed" and sig is not None
+    assert path.read_text() == "captcha at the login"
+    assert [p.name for p in tmp_path.iterdir()] == ["HANDOFF.md"]
+
+
+def test_delete_handoff_marker_reports_the_captured_signature_when_unlink_fails(tmp_path):
+    """A replacement captured at the rename, restored because the final
+    unlink raised: ``failed`` must carry the replacement's signature,
+    so the caller's suppression silences the restored marker, not the
+    pre-rename file the gate saw."""
+    path = tmp_path / "HANDOFF.md"
+    path.write_text("the old call")
+    real_rename, real_unlink = os.rename, os.unlink
+    captured: dict[str, tuple[float, int, int]] = {}
+
+    def replace_then_rename(src, dst, **kw):
+        os.unlink(src, dir_fd=kw["src_dir_fd"])
+        fd = os.open(src, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=kw["src_dir_fd"])
+        with os.fdopen(fd, "w") as f:
+            f.write("a replacement call, different size")
+        st = os.stat(src, dir_fd=kw["src_dir_fd"], follow_symlinks=False)
+        captured["sig"] = (st.st_mtime, st.st_size, st.st_uid)
+        return real_rename(src, dst, **kw)
+
+    def fail_private_unlink_once(target, *args, **kw):
+        if isinstance(target, str) and ".deleting-" in target and not getattr(fail_private_unlink_once, "done", False):
+            fail_private_unlink_once.done = True
+            raise PermissionError("denied")
+        return real_unlink(target, *args, **kw)
+
+    with mock.patch("os.rename", side_effect=replace_then_rename), \
+            mock.patch("os.unlink", side_effect=fail_private_unlink_once):
+        outcome, sig = delete_handoff_marker(str(path), os.getuid())
+    assert outcome == "failed"
+    assert sig == captured["sig"], "sig must be the restored replacement's, not the gate's"
+    assert path.read_text() == "a replacement call, different size"
+    assert [p.name for p in tmp_path.iterdir()] == ["HANDOFF.md"]
+
+
+def test_clear_suppresses_a_replacement_restored_by_a_failed_unlink(tmp_path):
+    """End to end: the replacement captured at the rename is restored
+    when the unlink fails, and the suppression recorded on ``failed``
+    must match it — or the tick re-fires the call just cleared."""
+    lc = _lc(tmp_path, uid=os.getuid())
+    path = _write(lc, "captcha at the login")
+    assert asyncio.run(lc.handoff_tick()) == [SID]
+    real_rename, real_unlink = os.rename, os.unlink
+    captured: dict[str, tuple[float, int, int]] = {}
+
+    def replace_then_rename(src, dst, **kw):
+        os.unlink(src, dir_fd=kw["src_dir_fd"])
+        fd = os.open(src, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=kw["src_dir_fd"])
+        with os.fdopen(fd, "w") as f:
+            f.write("a replacement call, different size")
+        st = os.stat(src, dir_fd=kw["src_dir_fd"], follow_symlinks=False)
+        captured["sig"] = (st.st_mtime, st.st_size, st.st_uid)
+        return real_rename(src, dst, **kw)
+
+    def fail_private_unlink_once(target, *args, **kw):
+        if isinstance(target, str) and ".deleting-" in target and not getattr(fail_private_unlink_once, "done", False):
+            fail_private_unlink_once.done = True
+            raise PermissionError("denied")
+        return real_unlink(target, *args, **kw)
+
+    with mock.patch("os.rename", side_effect=replace_then_rename), \
+            mock.patch("os.unlink", side_effect=fail_private_unlink_once):
+        asyncio.run(lc.browser_handoff(SID, None))
+    with open(path) as f:
+        assert f.read() == "a replacement call, different size"
+    assert lc.cfg.registry.get(SID).browser_handoff is None
+    assert lc._handoff_seen[SID] == captured["sig"][:2]
+    assert asyncio.run(lc.handoff_tick()) == []
+
+
+def test_delete_handoff_marker_reports_failed_when_the_private_name_cannot_be_dropped(tmp_path):
+    """A restore whose private-name drop fails leaves the marker
+    dual-linked under both names: report ``failed``, not a clean put-back."""
+    path = tmp_path / "HANDOFF.md"
+    path.write_text("captcha at the login")
+    with mock.patch("os.unlink", side_effect=PermissionError("denied")):
+        outcome, _sig = delete_handoff_marker(str(path), os.getuid())
+    assert outcome == "failed"
+    assert path.read_text() == "captcha at the login"
+    assert path.stat().st_nlink == 2, "the private name was never dropped"
+    assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_delete_handoff_marker_reports_failed_when_a_put_back_cannot_link(tmp_path):
+    """A captured entry that fails verification (hard-linked before the
+    rename, so ``nlink > 1``) and cannot be linked back stays parked
+    under its private name: report ``failed``."""
+    path = tmp_path / "HANDOFF.md"
+    path.write_text("captcha at the login")
+    real_rename, real_link = os.rename, os.link
+
+    def link_then_rename(src, dst, **kw):
+        real_link(src, "other.md", src_dir_fd=kw["src_dir_fd"], dst_dir_fd=kw["src_dir_fd"])
+        return real_rename(src, dst, **kw)
+
+    with mock.patch("os.rename", side_effect=link_then_rename), \
+            mock.patch("os.link", side_effect=PermissionError("denied")):
+        outcome, _sig = delete_handoff_marker(str(path), os.getuid())
+    assert outcome == "failed"
+    assert not path.exists()
+    entries = [p for p in tmp_path.iterdir() if p.name.startswith(".HANDOFF.md.deleting-")]
+    assert len(entries) == 1
+    assert entries[0].read_text() == "captcha at the login"
+
+
+def test_delete_handoff_marker_with_no_resolvable_uid_is_absent(tmp_path):
+    path = tmp_path / "HANDOFF.md"
+    path.write_text("captcha at the login")
+    assert delete_handoff_marker(str(path), None) == ("absent", None)
+    assert path.exists()

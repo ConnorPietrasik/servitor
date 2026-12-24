@@ -965,7 +965,10 @@ def handoff_marker(path: str, uid: int | None) -> tuple[float, int, int] | None:
     if got is None:
         return None
     fd, st = got
-    os.close(fd)
+    try:
+        os.close(fd)
+    except OSError:
+        pass
     return (st.st_mtime, st.st_size, st.st_uid)
 
 
@@ -982,8 +985,136 @@ def read_handoff(path: str, uid: int | None) -> tuple[tuple[float, int], str] | 
     except OSError:
         raw = b""
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     return ((st.st_mtime, st.st_size), _first_line(raw))
+
+
+def _handoff_put_back(dir_fd: int, name: str, tmp: str) -> bool:
+    """Put the renamed entry back at ``name``, or drop it when a newer
+    entry stands there. A hard link is created first: it fails instead of
+    replacing a standing entry, so no check-then-rename window exists.
+    True when the entry is back at ``name`` as its single link, or a newer
+    entry stands at ``name`` and the private copy was dropped; False when
+    it is still parked under ``tmp`` or left dual-linked (the ownership
+    gate rejects ``nlink > 1``, so a dual-linked restore hides the
+    marker)."""
+    try:
+        os.link(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+    except FileExistsError:
+        # A newer entry stands at ``name``: the private copy is redundant.
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except OSError:
+            log.warning("handoff marker: could not drop renamed copy %s", tmp)
+        return True
+    except OSError:
+        log.warning("handoff marker %s: could not restore %s", name, tmp)
+        return False
+    try:
+        os.unlink(tmp, dir_fd=dir_fd)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        log.warning(
+            "handoff marker %s: restored, but could not drop private name %s; "
+            "marker left dual-linked", name, tmp)
+        return False
+
+
+def delete_handoff_marker(path: str, uid: int | None) -> tuple[str, tuple[float, int, int] | None]:
+    """Delete the marker, but only if the entry captured is this session's own.
+
+    Returns ``(outcome, sig)``: ``deleted`` / ``absent`` (nothing verified
+    as this session's own — no marker, wrong owner, symlink, hardlink, uid
+    unresolvable — or the entry vanished before the rename) / ``failed``
+    (verified, but the removal itself raised, so the marker still stands).
+    ``sig`` is the verified signature on every path after the initial gate
+    (None only when the gate rejected); once the rename has landed it is
+    the *captured* entry's signature from the re-verifying ``fstat``, not
+    the initial gate's — the caller suppresses exactly that marker on
+    ``failed``.
+
+    The entry is renamed to a name only this process knows, then the
+    private copy is re-verified by ``fstat`` before unlinking it, so a
+    marker the agent writes after the rename is never touched. The
+    semantics are handler-time: whatever stands at the path when the
+    rename lands is the marker being cleared.
+    """
+    got = _open_handoff(path, uid)
+    if got is None:
+        return "absent", None
+    _fd, st = got
+    try:
+        os.close(_fd)
+    except OSError:
+        pass
+    sig = (st.st_mtime, st.st_size, st.st_uid)
+    name = os.path.basename(path)
+    try:
+        dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return "failed", sig
+    try:
+        tmp = f".{name}.deleting-{secrets.token_hex(16)}"
+        try:
+            os.rename(name, tmp, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except FileNotFoundError:
+            return "absent", sig
+        except OSError:
+            return "failed", sig
+        try:
+            rfd = os.open(tmp, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        except OSError:
+            # No descriptor to fstat: fall back to a stat of the private
+            # name (only this process knows it) so ``sig`` still describes
+            # the captured entry, not the pre-rename gate's file.
+            try:
+                captured = os.stat(tmp, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                captured = None
+            if captured is not None:
+                sig = (captured.st_mtime, captured.st_size, captured.st_uid)
+            _handoff_put_back(dir_fd, name, tmp)
+            return "failed", sig
+        try:
+            rst = os.fstat(rfd)
+        except OSError:
+            rst = None
+        finally:
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
+        if rst is not None:
+            # The rename may have captured a rewrite/replacement that
+            # landed after the initial gate: from here on, ``sig`` must
+            # describe this entry, or a ``failed`` suppression would
+            # miss the restored marker and the tick would re-fire it.
+            sig = (rst.st_mtime, rst.st_size, rst.st_uid)
+        if (
+            rst is None
+            or not statmod.S_ISREG(rst.st_mode)
+            or rst.st_uid != uid
+            or rst.st_nlink > 1
+        ):
+            if not _handoff_put_back(dir_fd, name, tmp):
+                return "failed", sig
+            return "absent", None
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except OSError:
+            _handoff_put_back(dir_fd, name, tmp)
+            return "failed", sig
+        return "deleted", sig
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 def _first_line(raw: bytes) -> str:

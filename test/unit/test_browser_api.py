@@ -160,10 +160,11 @@ def test_handoff_needs_a_browser_and_is_a_row_flag_plus_an_event(tmp_path):
     assert reg.get(SID).browser_handoff == "captcha at 2FA"
     assert seen == [("browser_handoff", "captcha at 2FA")]
 
-    # the human's "hand back": the flag clears (the outbox marker is acknowledged
-    # separately by the sweep, which is what stops it firing again). No process
-    # is running in this fake world, so the done ends the handoff's exemption
-    # and stops the browser with it — nothing else would ever stop it.
+    # the human's "hand back": the flag clears (deletion of a standing
+    # marker is pinned in test_handoff_marker.py — this fake world has
+    # no marker and no uid to verify one against). No process is running
+    # here, so the done ends the handoff's exemption and stops the
+    # browser with it — nothing else would ever stop it.
     r = client.post(f"/api/v1/sessions/{SID}/browser/handoff", json={})
     assert r.json()["handoff"] is None
     assert reg.get(SID).browser_handoff is None
