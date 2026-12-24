@@ -39,6 +39,9 @@ export function BrowserPanel({
   const [phase, setPhase] = useState<Phase>("loading");
   const [note, setNote] = useState<string | null>(null);
   const [viewOnly, setViewOnly] = useState(false);
+  const [resizing, setResizing] = useState(false);
+  const [customW, setCustomW] = useState("");
+  const [customH, setCustomH] = useState("");
   const stage = useRef<HTMLDivElement | null>(null);
   const rfb = useRef<RFB | null>(null);
   const busy = useRef(false);
@@ -201,6 +204,107 @@ export function BrowserPanel({
     }
   }
 
+  async function resizeTo(width: number, height: number) {
+    if (resizing) return;
+    // Growing past the live framebuffer re-raises the stack: tabs close
+    // (the profile is kept), so say so before it happens. An unknown
+    // display (an adopted stack) can restart on any size, so it asks
+    // too rather than guessing the request fits.
+    const screen = s?.screen;
+    const pastKnown =
+      screen != null && (width > screen.width || height > screen.height);
+    if (
+      (pastKnown || !screen) &&
+      !window.confirm(
+        screen && pastKnown
+          ? `Grow the display past ${screen.width}×${screen.height} to ${width}×${height}?\n\n` +
+              "The browser restarts at the new size: open tabs will close " +
+              "(saved logins are kept)."
+          : `Resize the window to ${width}×${height}?\n\n` +
+              "The display size is unknown, so this may restart the " +
+              "browser at the new size: open tabs will close " +
+              "(saved logins are kept).",
+      )
+    )
+      return;
+    const wasLinked = phase === "linked";
+    setResizing(true);
+    try {
+      const out = await api.browserResize(sid, { width, height });
+      if (out.restarted && wasLinked) {
+        // the pipe is to a dead x11vnc: drop it before it can bookkeep
+        // (its late disconnect is stale-checked, but the note race is
+        // not worth it), then re-take the screen on the new stack the
+        // way start() does — a restart the human asked for must not
+        // leave them staring at a dead canvas
+        disconnect();
+        setPhase("ready");
+        const fresh = await load();
+        if (fresh?.up && stage.current) void connect();
+      } else {
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                window: { width: out.width, height: out.height, windowState: out.windowState },
+                screen: out.screen ?? prev.screen,
+              }
+            : prev,
+        );
+      }
+      setNote(
+        out.restarted
+          ? `display resized to ${out.width}×${out.height} — the browser restarted (tabs closed, profile kept)`
+          : `window resized to ${out.width}×${out.height}`,
+      );
+    } catch (e) {
+      setNote(String(e));
+    } finally {
+      setResizing(false);
+    }
+  }
+
+  async function fillDisplay() {
+    if (resizing) return;
+    setResizing(true);
+    try {
+      const out = await api.browserResize(sid, { maximized: true });
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              window: { width: out.width, height: out.height, windowState: out.windowState },
+              screen: out.screen ?? prev.screen,
+            }
+          : prev,
+      );
+      setNote(`window filled to ${out.width}×${out.height}`);
+    } catch (e) {
+      setNote(String(e));
+    } finally {
+      setResizing(false);
+    }
+  }
+
+  function applyCustom() {
+    const w = Number(customW);
+    const h = Number(customH);
+    if (
+      !Number.isInteger(w) ||
+      !Number.isInteger(h) ||
+      w < RESIZE_MIN_W ||
+      w > RESIZE_MAX_W ||
+      h < RESIZE_MIN_H ||
+      h > RESIZE_MAX_H
+    ) {
+      setNote(
+        `custom size must be ${RESIZE_MIN_W}–${RESIZE_MAX_W} × ${RESIZE_MIN_H}–${RESIZE_MAX_H}`,
+      );
+      return;
+    }
+    void resizeTo(w, h);
+  }
+
   const s = status;
   const linked = phase === "linked";
   return (
@@ -257,6 +361,54 @@ export function BrowserPanel({
           ✕
         </button>
       </div>
+
+      {s?.up && (
+        <div className="browser-resize">
+          <span className="browser-meta">
+            {s.window
+              ? `window ${s.window.width}×${s.window.height} · display ${s.screen ? `${s.screen.width}×${s.screen.height}` : "?"}`
+              : "window size unknown"}
+          </span>
+          {RESIZE_PRESETS.map((p) => (
+            <button
+              key={p.label}
+              className="btn ghost sm"
+              disabled={resizing}
+              onClick={() => void resizeTo(p.width, p.height)}
+              title={`resize the window to ${p.width}×${p.height}`}
+            >
+              {p.label}
+            </button>
+          ))}
+          <button className="btn ghost sm" disabled={resizing} onClick={() => void fillDisplay()}>
+            fill display
+          </button>
+          <input
+            className="browser-size-input"
+            type="number"
+            min={RESIZE_MIN_W}
+            max={RESIZE_MAX_W}
+            placeholder="W"
+            aria-label="custom width"
+            value={customW}
+            onChange={(e) => setCustomW(e.target.value)}
+          />
+          ×
+          <input
+            className="browser-size-input"
+            type="number"
+            min={RESIZE_MIN_H}
+            max={RESIZE_MAX_H}
+            placeholder="H"
+            aria-label="custom height"
+            value={customH}
+            onChange={(e) => setCustomH(e.target.value)}
+          />
+          <button className="btn ghost sm" disabled={resizing} onClick={applyCustom}>
+            apply
+          </button>
+        </div>
+      )}
 
       {handoff && (
         <div className="banner warn">
@@ -370,6 +522,22 @@ export function BrowserPanel({
     </div>
   );
 }
+
+// the resize range, mirroring SCREEN_MIN/SCREEN_CEILING in
+// app/iso/browser.py (the API body is the gate; this only keeps the
+// inputs honest) — one definition for validation and the inputs
+const RESIZE_MIN_W = 320;
+const RESIZE_MAX_W = 2560;
+const RESIZE_MIN_H = 240;
+const RESIZE_MAX_H = 1440;
+
+const RESIZE_PRESETS = [
+  { label: "phone", width: 390, height: 844 },
+  { label: "800×600", width: 800, height: 600 },
+  { label: "1440×900", width: 1440, height: 900 },
+  { label: "1920×1080", width: 1920, height: 1080 },
+  { label: "2560×1440", width: 2560, height: 1440 },
+];
 
 function octal(mode: number | null): string {
   return mode === null ? "?" : `0${mode.toString(8)}`;

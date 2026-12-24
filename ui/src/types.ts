@@ -125,6 +125,10 @@ export interface BrowserStatus {
   vnc_port: number;
   cdp_url: string;
   cdp: { answering: boolean; browser: string | null };
+  /** the main window's live bounds, when CDP answers */
+  window: { width: number; height: number; windowState: string } | null;
+  /** the framebuffer this stack was started at, when known */
+  screen: { width: number; height: number } | null;
   vnc_port_open: boolean;
   xvfb_socket: boolean;
   processes: number;

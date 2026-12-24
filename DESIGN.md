@@ -170,7 +170,10 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   watching-only CDP client (observation verbs only — no input, navigation,
   or script evaluation) and a two-frame RAM ring, behind an explicit viewer
   ask, never on disk, in the registry, or in a transcript. The capability
-  grant is the only browser decision.
+  grant is the only browser decision. Window size is a human resize act
+  through a separate one-shot CDP client (window bounds only — never the
+  watcher's connection): live inside the framebuffer, and a re-raise of
+  the stack at the new geometry past it (Xvfb's screen is set at spawn).
 
 - **A model is a session's choice, not the config's.** The default is
   a pin in `settings.json` (unpinned, pi takes the first model in

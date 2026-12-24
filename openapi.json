@@ -2933,6 +2933,129 @@
         }
       }
     },
+    "/api/v1/sessions/{sid}/browser/resize": {
+      "post": {
+        "tags": [
+          "browser"
+        ],
+        "summary": "Browser Resize",
+        "description": "Resize the session's window \u2014 live inside the framebuffer, by\nre-raising the stack at the new geometry past it.",
+        "operationId": "browser_resize_api_v1_sessions__sid__browser_resize_post",
+        "parameters": [
+          {
+            "name": "sid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Sid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserResizeBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserResized"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Bad Gateway"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Detail"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/sessions/{sid}/browser/wipe": {
       "post": {
         "tags": [
@@ -7678,6 +7801,102 @@
         ],
         "title": "BrowserProfile"
       },
+      "BrowserResizeBody": {
+        "properties": {
+          "width": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 2560.0,
+                "minimum": 320.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Width"
+          },
+          "height": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 1440.0,
+                "minimum": 240.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Height"
+          },
+          "maximized": {
+            "type": "boolean",
+            "title": "Maximized",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "BrowserResizeBody"
+      },
+      "BrowserResized": {
+        "properties": {
+          "width": {
+            "type": "integer",
+            "title": "Width"
+          },
+          "height": {
+            "type": "integer",
+            "title": "Height"
+          },
+          "windowState": {
+            "type": "string",
+            "title": "Windowstate"
+          },
+          "screen": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrowserScreen"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restarted": {
+            "type": "boolean",
+            "title": "Restarted"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "width",
+          "height",
+          "windowState",
+          "screen",
+          "restarted"
+        ],
+        "title": "BrowserResized"
+      },
+      "BrowserScreen": {
+        "properties": {
+          "width": {
+            "type": "integer",
+            "title": "Width"
+          },
+          "height": {
+            "type": "integer",
+            "title": "Height"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "width",
+          "height"
+        ],
+        "title": "BrowserScreen"
+      },
       "BrowserStarted": {
         "properties": {
           "started": {
@@ -7756,6 +7975,26 @@
           "cdp": {
             "$ref": "#/components/schemas/BrowserCdp"
           },
+          "window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrowserWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "screen": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BrowserScreen"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "vnc_port_open": {
             "type": "boolean",
             "title": "Vnc Port Open"
@@ -7823,6 +8062,8 @@
           "vnc_port",
           "cdp_url",
           "cdp",
+          "window",
+          "screen",
           "vnc_port_open",
           "xvfb_socket",
           "processes",
@@ -7885,6 +8126,30 @@
         },
         "type": "object",
         "title": "BrowserWatchBody"
+      },
+      "BrowserWindow": {
+        "properties": {
+          "width": {
+            "type": "integer",
+            "title": "Width"
+          },
+          "height": {
+            "type": "integer",
+            "title": "Height"
+          },
+          "windowState": {
+            "type": "string",
+            "title": "Windowstate"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "width",
+          "height",
+          "windowState"
+        ],
+        "title": "BrowserWindow"
       },
       "BrowserWiped": {
         "properties": {

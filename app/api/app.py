@@ -41,6 +41,7 @@ Routes:
     GET    /api/v1/sessions/{id}/browser            (pool status: endpoints, profile, problems)
     POST   /api/v1/sessions/{id}/browser            (raise it — the explicit start)
     POST   /api/v1/sessions/{id}/browser/stop
+    POST   /api/v1/sessions/{id}/browser/resize  (window size; grows past the framebuffer by re-raising the stack)
     POST   /api/v1/sessions/{id}/browser/wipe      (human-only: delete the slot's durable profile)
     POST   /api/v1/sessions/{id}/browser/handoff    (a human is needed: row flag + event)
     POST   /api/v1/sessions/{id}/browser/watch      (this viewer wants frames: on/off)
@@ -176,7 +177,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -185,6 +186,7 @@ from app.api.content import THINK_PREFIX, parse_want
 from app.api.models import (
     Autonamed,
     BrowserHandoff,
+    BrowserResized,
     BrowserStarted,
     BrowserStatus,
     BrowserStopped,
@@ -422,6 +424,24 @@ class BrowserHandoffBody(BaseModel):
     #: what the human needs to know ("captcha at 2FA", "login expired").
     #: Empty/absent clears the marker.
     note: str | None = None
+
+
+class BrowserResizeBody(BaseModel):
+    #: a new window size (both, or neither — with ``maximized`` instead).
+    #: Past the live framebuffer the stack re-raises at the new geometry.
+    width: int | None = Field(default=None, ge=browser.SCREEN_MIN[0], le=browser.SCREEN_CEILING[0])
+    height: int | None = Field(default=None, ge=browser.SCREEN_MIN[1], le=browser.SCREEN_CEILING[1])
+    #: fill the window back to its display, instead of a size.
+    maximized: bool = False
+
+    @model_validator(mode="after")
+    def _exactly_one_shape(self):
+        if self.maximized:
+            if self.width is not None or self.height is not None:
+                raise ValueError("maximized takes no width/height")
+        elif self.width is None or self.height is None:
+            raise ValueError("a resize needs both width and height (or maximized)")
+        return self
 
 
 class BrowserWatchBody(BaseModel):
@@ -1459,6 +1479,20 @@ def build_app(app_state, cfg) -> FastAPI:
             return await app_state.lc.browser_stop(row.id)
         except browser.BrowserError as e:
             raise HTTPException(status_code=503, detail=str(e))
+
+    @app.post(
+        f"/api/{API_VERSION}/sessions/{{sid}}/browser/resize", **responds(BrowserResized)
+    )
+    async def browser_resize(sid: str, body: BrowserResizeBody):
+        """Resize the session's window — live inside the framebuffer, by
+        re-raising the stack at the new geometry past it."""
+        row = _get_row(app_state, sid)
+        try:
+            return await app_state.lc.browser_resize(
+                row.id, body.width, body.height, body.maximized
+            )
+        except browser.BrowserError as e:
+            raise HTTPException(status_code=409, detail=str(e))
 
     @app.post(
         f"/api/{API_VERSION}/sessions/{{sid}}/browser/wipe", **responds(BrowserWiped)

@@ -30,7 +30,7 @@ from types import SimpleNamespace
 import pytest
 from websockets.asyncio.server import serve
 
-from app.iso import screencast as sc
+from app.iso import devtools, screencast as sc
 from app.iso.screencast import FRAME_MAX_BYTES, Frame, Screencast
 
 JPEG = base64.b64encode(b"\xff\xd8\xff" + b"frame" * 40 + b"\xff\xd9").decode()
@@ -536,14 +536,16 @@ async def test_a_viewer_who_arrived_early_keeps_waiting_for_the_browser():
 
 
 def test_the_endpoint_chrome_names_must_be_ours(monkeypatch):
+    # the endpoint check lives in the shared devtools module now, so the
+    # fetch it consults is patched there, not on the watcher
     plan = _plan(port=9301)
-    monkeypatch.setattr(sc, "_http_json", lambda url, timeout=2.0: {
+    monkeypatch.setattr(devtools, "http_json", lambda url, timeout=2.0: {
         "webSocketDebuggerUrl": "ws://127.0.0.1:9307/devtools/browser/other"
     })
     with pytest.raises(RuntimeError, match="not this slot"):
         sc._browser_ws_url(plan)
 
-    monkeypatch.setattr(sc, "_http_json", lambda url, timeout=2.0: {
+    monkeypatch.setattr(devtools, "http_json", lambda url, timeout=2.0: {
         "webSocketDebuggerUrl": "ws://127.0.0.1:9301/devtools/browser/ours"
     })
     assert sc._browser_ws_url(plan).endswith("/devtools/browser/ours")

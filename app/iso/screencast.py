@@ -53,13 +53,13 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Callable
-from urllib import parse as urlparse
-from urllib import request as urlrequest
 
 from websockets import exceptions as ws_exc  # noqa: F401
 from websockets.asyncio.client import connect as ws_connect
 
 from app.iso.browser import BrowserPlan
+from app.iso.devtools import browser_ws_url as _browser_ws_url
+from app.iso.devtools import http_json as _http_json
 
 log = logging.getLogger("servitor.screencast")
 
@@ -653,34 +653,11 @@ def _loads(raw) -> dict | None:
     return msg if isinstance(msg, dict) else None
 
 
-def _http_json(url: str, timeout: float = 2.0):
-    with urlrequest.urlopen(url, timeout=timeout) as r:
-        return json.loads(r.read().decode())
-
-
 def _cdp_alive(plan: BrowserPlan) -> bool:
     try:
         return bool(_http_json(f"{plan.cdp_url}/json/version"))
     except Exception:
         return False
-
-
-def _browser_ws_url(plan: BrowserPlan) -> str:
-    """The browser-level DevTools socket, and only ever this slot's.
-
-    Chrome names the endpoint itself, so the host and port are checked against
-    the plan the registry row produced: a watcher must not be pointed at another
-    slot's browser by the very endpoint it is asking to be watched.
-    """
-    doc = _http_json(f"{plan.cdp_url}/json/version")
-    raw = str(doc.get("webSocketDebuggerUrl") or "")
-    got = urlparse.urlsplit(raw)
-    want = urlparse.urlsplit(plan.cdp_url)
-    if got.scheme != "ws" or got.hostname != want.hostname or got.port != want.port:
-        raise RuntimeError(
-            f"{plan.slot}: DevTools offered {raw!r}, not this slot's own endpoint"
-        )
-    return raw
 
 
 # the exception names a watcher can meet; everything else is a bug worth

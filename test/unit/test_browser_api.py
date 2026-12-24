@@ -21,6 +21,8 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.api import models
 from app.api.app import build_app
+from app.iso import browser as browser_mod
+from app.iso.browser import BrowserError, RestartFailed
 from app.caps import TOOL_INHERIT, CapabilityError, Grant
 from app.lifecycle import EventFeed, Lifecycle
 from app.registry import ALLOCATED, FREE
@@ -483,3 +485,94 @@ async def test_a_plain_sessions_ask_never_starts_a_cast():
 
     assert SID not in lc._frames_wanted
     assert SID not in lc._casts
+
+
+def test_resize_needs_a_browser(tmp_path):
+    lc = _lc(_Registry(_row(browser=False)))
+    r = _client(lc).post(f"/api/v1/sessions/{SID}/browser/resize",
+                         json={"width": 800, "height": 600})
+    assert r.status_code == 409
+
+
+def test_resize_body_is_exactly_one_shape(tmp_path):
+    lc = _lc(_Registry(_row(browser=True)))
+    client = _client(lc)
+    for bad in ({"width": 800}, {"height": 600}, {},
+                {"maximized": True, "width": 800, "height": 600},
+                {"width": 9999, "height": 600}, {"width": 800, "height": 100}):
+        r = client.post(f"/api/v1/sessions/{SID}/browser/resize", json=bad)
+        assert r.status_code == 422, bad
+
+
+async def test_resize_without_a_size_is_a_browser_error_not_an_assert(tmp_path):
+    """The API body enforces the shape; the lifecycle refuses a direct
+    call the same way instead of asserting (asserts vanish under -O)."""
+    lc = _lc(_Registry(_row(browser=True)))
+    with pytest.raises(BrowserError, match="both width and height"):
+        await lc.browser_resize(SID, None, None, False)
+
+
+async def test_resize_on_a_terminal_row_is_refused(tmp_path, monkeypatch):
+    """A resize past the framebuffer stops and re-raises the stack, so
+    like browser_ensure it is refused on a terminal row — before any
+    plan or pool call, never against a slot release is tearing down."""
+    from app.lifecycle import SessionNotResumable
+
+    row = _row(browser=True)
+    row.state = FREE
+    lc = _lc(_Registry(row))
+    lc.browser_plan = lambda row: SimpleNamespace()
+
+    async def never(plan, width, height):
+        raise AssertionError("a terminal row must not reach the pool")
+
+    monkeypatch.setattr(browser_mod, "resize", never)
+    with pytest.raises(SessionNotResumable):
+        await lc.browser_resize(SID, 1920, 1080, False)
+
+
+async def test_resize_failed_restart_still_announces_the_down(tmp_path, monkeypatch):
+    """A restart that stopped the stack and then failed must announce
+    the down (and the up, when a new stack did come up) before the
+    error reaches the human — the UI must not keep showing a browser
+    that is gone."""
+    lc = _lc(_Registry(_row(browser=True)))
+    lc.browser_plan = lambda row: SimpleNamespace()
+    kinds = []
+    lc.events.add = lambda sid, kind, detail="": kinds.append(kind)
+
+    async def fail_down(plan, width, height):
+        raise RestartFailed("re-raise failed", started=False)
+
+    monkeypatch.setattr(browser_mod, "resize", fail_down)
+    with pytest.raises(RestartFailed):
+        await lc.browser_resize(SID, 1920, 1080, False)
+    assert kinds == ["browser_down"]
+
+    kinds.clear()
+
+    async def fail_started(plan, width, height):
+        raise RestartFailed("bounds unreadable", started=True)
+
+    monkeypatch.setattr(browser_mod, "resize", fail_started)
+    with pytest.raises(RestartFailed):
+        await lc.browser_resize(SID, 1920, 1080, False)
+    assert kinds == ["browser_down", "browser_up"]
+
+
+async def test_resize_delegates_and_announces_a_restart(tmp_path):
+    reg = _Registry(_row(browser=True))
+    lc = _lc(reg)
+    seen = []
+
+    async def fake_resize(session_id, width, height, maximized):
+        seen.append((session_id, width, height, maximized))
+        return {"width": width, "height": height, "windowState": "maximized",
+                "screen": {"width": width, "height": height}, "restarted": True}
+
+    lc.browser_resize = fake_resize
+    r = _client(lc).post(f"/api/v1/sessions/{SID}/browser/resize",
+                         json={"width": 1920, "height": 1080})
+    assert r.status_code == 200
+    assert r.json()["restarted"] is True
+    assert seen == [(SID, 1920, 1080, False)]

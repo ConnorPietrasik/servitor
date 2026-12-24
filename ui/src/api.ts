@@ -128,6 +128,20 @@ export const browserStart = (sid: string) =>
   );
 export const browserStop = (sid: string) =>
   jpost<{ stopped: number }>(`/api/v1/sessions/${sid}/browser/stop`);
+/** Resize the headed window. A size inside the live framebuffer is a live
+ * CDP move; past it the stack re-raises at the new geometry (tabs close,
+ * the profile is kept) — the response says which happened. */
+export const browserResize = (
+  sid: string,
+  body: { width: number; height: number } | { maximized: true },
+) =>
+  jpost<{
+    width: number;
+    height: number;
+    windowState: string;
+    screen: { width: number; height: number } | null;
+    restarted: boolean;
+  }>(`/api/v1/sessions/${sid}/browser/resize`, body);
 /** human-only: stop the browser and delete this slot's durable profile (its
     saved logins). The only way a browser profile is ever removed. */
 export const browserWipe = (sid: string) =>

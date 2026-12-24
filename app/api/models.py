@@ -90,6 +90,9 @@ __all__ = [
     "BrowserGolden",
     "FrameSubject",
     "BrowserStatus",
+    "BrowserWindow",
+    "BrowserScreen",
+    "BrowserResized",
     "BrowserStarted",
     "BrowserStopped",
     "BrowserWiped",
@@ -621,6 +624,19 @@ class FrameSubject(Payload):
     title: str
 
 
+class BrowserWindow(Payload):
+    width: int
+    height: int
+    windowState: str
+
+
+class BrowserScreen(Payload):
+    #: the framebuffer this stack was started at (unknown for an
+    #: adopted stack, whose starter's bookkeeping is gone)
+    width: int
+    height: int
+
+
 class BrowserStatus(Payload):
     """What a human needs to decide whether to tap in. Every field is
     derived from the live slot — ports, sockets, the profile on disk — so
@@ -638,6 +654,10 @@ class BrowserStatus(Payload):
     #: loopback-only; the firewall pins this port to the slot uid
     cdp_url: str
     cdp: BrowserCdp
+    #: the main window's live bounds, when CDP answers
+    window: BrowserWindow | None
+    #: the framebuffer this stack was started at, when known
+    screen: BrowserScreen | None
     vnc_port_open: bool
     xvfb_socket: bool
     #: the stack's process count — after an app restart the browser is up
@@ -653,6 +673,18 @@ class BrowserStatus(Payload):
     subject: FrameSubject | None
     #: what is wrong, in words, when it is not up
     problems: list[str]
+
+
+class BrowserResized(Payload):
+    width: int
+    height: int
+    windowState: str
+    #: the framebuffer the window now lives on (None when the resize was
+    #: live and the stack's geometry is unknown)
+    screen: BrowserScreen | None
+    #: the display was too small for the request, so the stack was
+    #: re-raised at the new geometry (tabs closed; the profile kept)
+    restarted: bool
 
 
 class BrowserStarted(Payload):

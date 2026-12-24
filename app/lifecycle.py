@@ -709,6 +709,50 @@ class Lifecycle:
         self.events.add(session_id, "browser_down", f"{killed} process(es) signalled")
         return {"stopped": killed}
 
+    async def browser_resize(self, session_id: str, width: int | None,
+                             height: int | None, maximized: bool) -> dict:
+        """Resize the session's window (or fill it, when ``maximized``).
+
+        A size inside the live framebuffer is a CDP move and the tabs
+        survive; a size past it re-raises the stack at the new geometry
+        (the profile survives, the tabs do not), which is announced the
+        way any down/up is."""
+        row = self._row_or_raise(session_id)
+        if not row.browser:
+            raise browser_pool.BrowserError(
+                f"{session_id} was created without a browser (there is nothing "
+                "of its own to resize)"
+            )
+        # a resize past the framebuffer stops and re-raises the stack, so
+        # it is a raise like browser_ensure's: refused on a terminal row,
+        # never against a slot release is tearing down
+        if row.state not in (ALLOCATED, LIVE):
+            raise SessionNotResumable(session_id, row.state)
+        if not maximized and (width is None or height is None):
+            # the API body enforces this shape; a direct caller gets the
+            # same refusal as a BrowserError, not an AssertionError
+            raise browser_pool.BrowserError(
+                f"{session_id}: a resize needs both width and height (or maximized)"
+            )
+        p = self.browser_plan(row)
+        if maximized:
+            return await browser_pool.maximize(p)
+        try:
+            out = await browser_pool.resize(p, width, height)
+        except browser_pool.RestartFailed as e:
+            # the stack went down before the failure: announce the down
+            # (and the up, when a new stack did come up) even though the
+            # human sees an error — a failed restart must not leave the
+            # UI showing a browser that is gone
+            self.events.add(session_id, "browser_down", "display resized")
+            if e.started:
+                self.events.add(session_id, "browser_up", f"{width}x{height}")
+            raise
+        if out["restarted"]:
+            self.events.add(session_id, "browser_down", "display resized")
+            self.events.add(session_id, "browser_up", f"{width}x{height}")
+        return out
+
     async def browser_wipe(self, session_id: str) -> dict:
         """Human-only: stop this slot's browser and delete its durable profile.
 

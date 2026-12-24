@@ -1098,6 +1098,24 @@ a {
   font-size: 12px;
 }
 
+.browser-resize {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.browser-size-input {
+  width: 64px;
+  padding: 3px 6px;
+  background: var(--panel, #14181f);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: inherit;
+  font: inherit;
+}
+
 .browser-stage {
   flex: 1;
   min-height: 320px;

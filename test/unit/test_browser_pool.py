@@ -21,6 +21,7 @@ import pytest
 import app.iso.browser as browser_mod
 from app.caps import TOOL_INHERIT, Grant
 from app.env import ConfigError, deployment_ints
+from app.iso.cdp import BoundsMismatch
 from app.iso.browser import (CLONE_EXCLUDE, GOLDEN_USER, BrowserError,
                              BrowserPorts, _browser_stack, _x_listening,
                              _x_socket, absent_status, cdp_url_for, ensure_area,
@@ -980,3 +981,616 @@ async def test_the_profile_footprint_is_walked_once_per_window(state, monkeypatc
     monkeypatch.setattr(browser_mod, "_footprint_cache", {})
     st = await browser_mod.status(p, wanted=True)
     assert st["profile"]["exists"] is False
+
+
+# ---- resize: live inside the framebuffer, restart past it ----------------- #
+
+def test_geometry_and_bounds_validation():
+    from app.iso.browser import SCREEN_CEILING, SCREEN_DEFAULT, SCREEN_MIN, check_bounds, geometry_str
+
+    assert geometry_str(SCREEN_DEFAULT) == "1440x900x24"
+    assert geometry_str(SCREEN_CEILING) == "2560x1440x24"
+    check_bounds(SCREEN_MIN[0], SCREEN_MIN[1])
+    check_bounds(SCREEN_CEILING[0], SCREEN_CEILING[1])
+    for bad in ((319, 240), (2561, 1440), (320, 239), (320, 1441)):
+        with pytest.raises(BrowserError, match="outside the display range"):
+            check_bounds(*bad)
+
+
+async def test_resize_live_within_the_framebuffer(state, monkeypatch):
+    """A size the live display can hold is a CDP move: no stop, no restart,
+    and the reported screen is the one the stack was started at."""
+    p = plan(session_id="rz1", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz1": browser_mod._StackState(procs=[], screen=(1440, 900))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    monkeypatch.setattr(browser_mod, "_set_window_size",
+                        lambda plan, w, h: _bounds(w, h))
+    monkeypatch.setattr(browser_mod, "stop_locked", _never)  # a restart would be a bug
+    out = await browser_mod.resize(p, 800, 600)
+    assert out == {"width": 800, "height": 600, "windowState": "normal",
+                   "screen": {"width": 1440, "height": 900}, "restarted": False}
+
+
+async def _answering(plan, timeout=1.0):
+    return {"Browser": "Chrome/fake"}
+
+
+async def _bounds(width, height):
+    return {"width": width, "height": height, "windowState": "normal"}
+
+
+async def _never(*a, **k):
+    raise AssertionError("a live resize must not stop the stack")
+
+
+async def test_resize_past_the_framebuffer_restarts_at_the_new_geometry(state, monkeypatch):
+    """A request past a *known* framebuffer skips the live attempt entirely
+    (CDP would report an off-screen window as if it fit) and goes straight
+    to a stop + re-raise at the requested geometry. The single ``set`` is
+    the post-restart sizing — a live attempt would precede the stop."""
+    p = plan(session_id="rz2", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz2": browser_mod._StackState(procs=[], screen=(1440, 900))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    events = []
+
+    async def recording_size(plan, w, h):
+        events.append(("set", w, h))
+        return await _bounds(w, h)
+
+    async def fake_stop(plan, grace=3.0):
+        events.append("stop")
+        return 3
+
+    async def fake_ensure(plan, screen=None):
+        events.append(("ensure", screen))
+        return {"started": True}
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", recording_size)
+    monkeypatch.setattr(browser_mod, "stop_locked", fake_stop)
+    monkeypatch.setattr(browser_mod, "_ensure_started", fake_ensure)
+    out = await browser_mod.resize(p, 1920, 1080)
+    assert events == ["stop", ("ensure", (1920, 1080)), ("set", 1920, 1080)]
+    assert out["restarted"] is True
+    assert out["screen"] == {"width": 1920, "height": 1080}
+
+
+async def test_resize_unknown_screen_verified_mismatch_restarts(state, monkeypatch):
+    """No recorded geometry (an adopted stack): the live attempt is tried
+    and verified, and only a BoundsMismatch — CDP accepted the set but
+    the read-back was clamped by the display — earns the restart; the
+    post-restart sizing then lands on the new geometry. The stub raises
+    the same type the real ``cdp.set_window_size`` raises on a clamp,
+    because returning a mismatched dict is not a behaviour it has."""
+    p = plan(session_id="rz7", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE", {})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    events = []
+    attempts = 0
+
+    async def clamped_first(plan, w, h):
+        nonlocal attempts
+        attempts += 1
+        events.append(("set", w, h))
+        if attempts == 1:
+            raise BoundsMismatch(
+                f"{plan.slot}: window did not take width {w} "
+                "(reported 1440x900 normal)",
+                got={"width": 1440, "height": 900, "windowState": "normal"},
+            )
+        return await _bounds(w, h)
+
+    async def fake_stop(plan, grace=3.0):
+        events.append("stop")
+        return 3
+
+    async def fake_ensure(plan, screen=None):
+        events.append(("ensure", screen))
+        return {"started": True}
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", clamped_first)
+    monkeypatch.setattr(browser_mod, "stop_locked", fake_stop)
+    monkeypatch.setattr(browser_mod, "_ensure_started", fake_ensure)
+    out = await browser_mod.resize(p, 1920, 1080)
+    assert events == [("set", 1920, 1080), "stop", ("ensure", (1920, 1080)),
+                      ("set", 1920, 1080)]
+    assert out["restarted"] is True
+    assert out["screen"] == {"width": 1920, "height": 1080}
+
+
+async def test_resize_unknown_screen_clamped_up_never_restarts(state, monkeypatch):
+    """A read-back *larger* than the request is a floor (Chromium's
+    minimum window size), not a display ceiling: the display fits the
+    request, so a restart at the same geometry would clamp up again.
+    Refused, stack and tabs left up."""
+    p = plan(session_id="rz7e", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE", {})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    async def floored(plan, w, h):
+        raise BoundsMismatch(
+            f"{plan.slot}: window did not take width {w} "
+            "(reported 400x300 normal)",
+            got={"width": 400, "height": 300, "windowState": "normal"},
+        )
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", floored)
+    monkeypatch.setattr(browser_mod, "stop_locked", _never)
+    with pytest.raises(BrowserError, match="window did not resize"):
+        await browser_mod.resize(p, 320, 240)
+
+
+async def test_resize_unknown_screen_one_dimension_clamped_down_restarts(state, monkeypatch):
+    """One dimension clamped down is display evidence even when the
+    other was clamped up: the width ceiling is what the restart fixes."""
+    p = plan(session_id="rz7f", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE", {})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    events = []
+    attempts = 0
+
+    async def mixed_first(plan, w, h):
+        nonlocal attempts
+        attempts += 1
+        events.append(("set", w, h))
+        if attempts == 1:
+            raise BoundsMismatch(
+                f"{plan.slot}: window did not take width {w} "
+                "(reported 1440x1200 normal)",
+                got={"width": 1440, "height": 1200, "windowState": "normal"},
+            )
+        return await _bounds(w, h)
+
+    async def fake_stop(plan, grace=3.0):
+        events.append("stop")
+        return 3
+
+    async def fake_ensure(plan, screen=None):
+        events.append(("ensure", screen))
+        return {"started": True}
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", mixed_first)
+    monkeypatch.setattr(browser_mod, "stop_locked", fake_stop)
+    monkeypatch.setattr(browser_mod, "_ensure_started", fake_ensure)
+    out = await browser_mod.resize(p, 1920, 1080)
+    assert events == [("set", 1920, 1080), "stop", ("ensure", (1920, 1080)),
+                      ("set", 1920, 1080)]
+    assert out["restarted"] is True
+
+
+async def test_resize_unknown_screen_mismatch_without_dimensions_never_restarts(state, monkeypatch):
+    """A BoundsMismatch whose read-back carries no dimensions is not
+    evidence either way: refused as a plain error, never a crash from
+    inspecting ``got`` and never a restart."""
+    p = plan(session_id="rz7g", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE", {})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    async def dimensionless(plan, w, h):
+        raise BoundsMismatch(
+            f"{plan.slot}: window did not take width {w}",
+            got={"windowState": "normal"},
+        )
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", dimensionless)
+    monkeypatch.setattr(browser_mod, "stop_locked", _never)
+    with pytest.raises(BrowserError, match="window did not resize"):
+        await browser_mod.resize(p, 1920, 1080)
+
+
+async def test_resize_unknown_screen_live_error_never_restarts(state, monkeypatch):
+    """With no recorded geometry, a plain CDP failure on the live attempt
+    is not display-too-small evidence: refused, stack left up. Only a
+    BoundsMismatch clamped down (see above) earns the re-raise."""
+    p = plan(session_id="rz7c", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE", {})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    async def boom(plan, w, h):
+        raise RuntimeError("CDP said no")
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", boom)
+    monkeypatch.setattr(browser_mod, "stop_locked", _never)
+    with pytest.raises(BrowserError, match="window did not resize"):
+        await browser_mod.resize(p, 1920, 1080)
+
+
+async def test_resize_known_screen_mismatch_never_restarts(state, monkeypatch):
+    """A BoundsMismatch on a request that fits the *known* framebuffer
+    is not display-too-small evidence (the display is known to hold
+    it), so it is refused rather than closing the tabs for a restart
+    at a size the old display already had room for."""
+    p = plan(session_id="rz7d", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz7d": browser_mod._StackState(procs=[], screen=(1440, 900))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    async def clamped(plan, w, h):
+        raise BoundsMismatch(
+            f"{plan.slot}: window did not take width {w} "
+            "(reported 400x300 normal)",
+            got={"width": 400, "height": 300, "windowState": "normal"},
+        )
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", clamped)
+    monkeypatch.setattr(browser_mod, "stop_locked", _never)
+    with pytest.raises(BrowserError, match="window did not resize"):
+        await browser_mod.resize(p, 800, 600)
+
+
+async def test_resize_unknown_screen_maximized_bounds_do_not_prove_the_display(state, monkeypatch):
+    """Without a window manager a maximized window reports a guessed
+    size (1050x1004 on a 1440x900 framebuffer), so its bounds are not
+    the display: a request past the guess must still get its live
+    attempt, and a verified live set is not a restart."""
+    p = plan(session_id="rz7b", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE", {})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    # resize judges the framebuffer only from _STATE, never from window
+    # bounds, so a guessed maximized size cannot steer it to a restart
+    async def recording_size(plan, w, h):
+        return await _bounds(w, h)
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", recording_size)
+    monkeypatch.setattr(browser_mod, "stop_locked", _never)  # a restart would be a bug
+    out = await browser_mod.resize(p, 1440, 900)
+    assert out == {"width": 1440, "height": 900, "windowState": "normal",
+                   "screen": None, "restarted": False}
+
+
+async def test_restart_with_the_old_stack_still_answering_is_refused(state, monkeypatch):
+    """``_ensure_started`` reports an already-up stack as-is, ignoring
+    the requested geometry: if CDP still answers after the stop, the
+    old stack was never taken down, so this is a plain refusal — not a
+    success at the new geometry, and no post-restart sizing."""
+    p = plan(session_id="rz9", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz9": browser_mod._StackState(procs=[], screen=(1440, 900))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    async def fake_stop(plan, grace=3.0):
+        return 3
+
+    async def fake_ensure(plan, screen=None):
+        return {"started": False, "already": True,
+                "note": "browser already up on its port"}
+
+    monkeypatch.setattr(browser_mod, "stop_locked", fake_stop)
+    monkeypatch.setattr(browser_mod, "_ensure_started", fake_ensure)
+    monkeypatch.setattr(browser_mod, "_set_window_size", _never)
+    with pytest.raises(BrowserError, match="still answering after stop") as ei:
+        await browser_mod.resize(p, 1920, 1080)
+    assert not isinstance(ei.value, browser_mod.RestartFailed)
+
+
+async def test_restart_whose_re_raise_fails_is_a_restart_failed(state, monkeypatch):
+    """The stop took and the re-raise failed: the stack is down, so the
+    error says so (``started=False``) for the lifecycle to announce."""
+    p = plan(session_id="rz10", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz10": browser_mod._StackState(procs=[], screen=(1440, 900))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    async def fake_stop(plan, grace=3.0):
+        return 3
+
+    async def fake_ensure(plan, screen=None):
+        raise BrowserError("chromium never answered")
+
+    monkeypatch.setattr(browser_mod, "stop_locked", fake_stop)
+    monkeypatch.setattr(browser_mod, "_ensure_started", fake_ensure)
+    with pytest.raises(browser_mod.RestartFailed) as ei:
+        await browser_mod.resize(p, 1920, 1080)
+    assert ei.value.started is False
+    assert isinstance(ei.value, BrowserError)
+
+
+async def test_restart_with_unreadable_window_is_not_a_fabricated_success(state, monkeypatch):
+    """The new stack is up but neither the set nor a read answers: the
+    window is unknown, so the restart reports that (``started=True``)
+    instead of the requested size dressed up as a fact."""
+    p = plan(session_id="rz11", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz11": browser_mod._StackState(procs=[], screen=(1440, 900))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    async def fake_stop(plan, grace=3.0):
+        return 3
+
+    async def fake_ensure(plan, screen=None):
+        return {"started": True}
+
+    async def boom(plan, w, h):
+        raise RuntimeError("CDP said no")
+
+    async def no_bounds(plan):
+        return None
+
+    monkeypatch.setattr(browser_mod, "stop_locked", fake_stop)
+    monkeypatch.setattr(browser_mod, "_ensure_started", fake_ensure)
+    monkeypatch.setattr(browser_mod, "_set_window_size", boom)
+    monkeypatch.setattr(browser_mod, "_get_window_bounds", no_bounds)
+    with pytest.raises(browser_mod.RestartFailed) as ei:
+        await browser_mod.resize(p, 1920, 1080)
+    assert ei.value.started is True
+
+
+async def test_restart_with_a_failed_post_restart_set_is_not_a_success(state, monkeypatch):
+    """If the post-restart set fails, a readable-but-wrong window is not
+    a success: the stack is up at the new geometry, but the window did
+    not land at the request, so this is a ``RestartFailed`` (started)
+    — never the guessed bounds reported as the requested size."""
+    p = plan(session_id="rz12", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz12": browser_mod._StackState(procs=[], screen=(1440, 900))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    async def fake_stop(plan, grace=3.0):
+        return 3
+
+    async def fake_ensure(plan, screen=None):
+        return {"started": True}
+
+    async def boom(plan, w, h):
+        raise RuntimeError("CDP said no")
+
+    async def guessed(plan):
+        return {"width": 1050, "height": 1004, "windowState": "maximized"}
+
+    monkeypatch.setattr(browser_mod, "stop_locked", fake_stop)
+    monkeypatch.setattr(browser_mod, "_ensure_started", fake_ensure)
+    monkeypatch.setattr(browser_mod, "_set_window_size", boom)
+    monkeypatch.setattr(browser_mod, "_get_window_bounds", guessed)
+    with pytest.raises(browser_mod.RestartFailed) as ei:
+        await browser_mod.resize(p, 1920, 1080)
+    assert ei.value.started is True
+
+
+async def test_maximize_unknown_screen_uses_the_window_state(state, monkeypatch):
+    """With no recorded geometry there is nothing to size to: the fill is
+    the maximized state itself, and the reported screen stays unknown."""
+    p = plan(session_id="rz8", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz8": browser_mod._StackState(procs=[], adopted=True)})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    async def fake_maximize(plan):
+        return {"width": 1440, "height": 900, "windowState": "maximized"}
+
+    monkeypatch.setattr(browser_mod, "_maximize_window", fake_maximize)
+    monkeypatch.setattr(browser_mod, "_set_window_size", _never)
+    out = await browser_mod.maximize(p)
+    assert out == {"width": 1440, "height": 900, "windowState": "maximized",
+                   "screen": None, "restarted": False}
+
+
+async def test_resize_with_a_dead_browser_is_refused(state, monkeypatch):
+    p = plan(session_id="rz3", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_cdp_version", _quiet)
+    with pytest.raises(BrowserError, match="no browser answering"):
+        await browser_mod.resize(p, 800, 600)
+
+
+async def _quiet(plan, timeout=1.0):
+    return None
+
+
+async def test_resize_live_attempt_error_never_restarts(state, monkeypatch):
+    """A CDP failure on the live attempt is not evidence the display is
+    too small: it is refused, and the stack (and its tabs) is left up."""
+    p = plan(session_id="rz3b", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz3b": browser_mod._StackState(procs=[], screen=(1440, 900))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+
+    async def boom(plan, w, h):
+        raise RuntimeError("CDP said no")
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", boom)
+    monkeypatch.setattr(browser_mod, "stop_locked", _never)  # a restart would be a bug
+    with pytest.raises(BrowserError, match="window did not resize"):
+        await browser_mod.resize(p, 800, 600)
+
+
+async def test_maximize_restores_the_window_to_its_display(state, monkeypatch):
+    p = plan(session_id="rz4", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz4": browser_mod._StackState(procs=[], screen=(1920, 1080))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    # with a known framebuffer, "fill" sizes the window to it directly
+    # (a maximized state is a promise only a window manager would keep)
+    monkeypatch.setattr(browser_mod, "_set_window_size",
+                        lambda plan, w, h: _bounds(w, h))
+    out = await browser_mod.maximize(p)
+    assert out["windowState"] == "normal" and out["restarted"] is False
+    assert out["screen"] == {"width": 1920, "height": 1080}
+
+
+async def test_resize_holds_the_start_lock_for_the_live_attempt(state, monkeypatch):
+    """The live set must not interleave with a stop or a fresh ensure:
+    while the start lock is held, a resize waits before touching CDP."""
+    p = plan(session_id="rzlock", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rzlock": browser_mod._StackState(procs=[], screen=(1440, 900))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    called = asyncio.Event()
+
+    async def recording_size(plan, w, h):
+        called.set()
+        return await _bounds(w, h)
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", recording_size)
+    lock = browser_mod.start_lock(p.slot)
+    async with lock:
+        task = asyncio.create_task(browser_mod.resize(p, 800, 600))
+        await asyncio.sleep(0.1)
+        assert not called.is_set(), "resize ran its live set under no start lock"
+    assert (await asyncio.wait_for(task, 5)) == {
+        "width": 800, "height": 600, "windowState": "normal",
+        "screen": {"width": 1440, "height": 900}, "restarted": False}
+
+
+async def test_maximize_holds_the_start_lock_for_the_fill(state, monkeypatch):
+    """Same as the resize: a fill waits for the start lock before its set."""
+    # a distinct slot from the resize lock test: the module-level lock
+    # dict is shared across tests, and a lock contended in one test's
+    # event loop must not be contended again in another's
+    p = plan(session_id="rzlock2", slot=_slot("slot2", 9002), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rzlock2": browser_mod._StackState(procs=[], screen=(1920, 1080))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    called = asyncio.Event()
+
+    async def recording_size(plan, w, h):
+        called.set()
+        return await _bounds(w, h)
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", recording_size)
+    lock = browser_mod.start_lock(p.slot)
+    async with lock:
+        task = asyncio.create_task(browser_mod.maximize(p))
+        await asyncio.sleep(0.1)
+        assert not called.is_set(), "maximize ran its set under no start lock"
+    assert (await asyncio.wait_for(task, 5))["screen"] == {"width": 1920, "height": 1080}
+
+
+async def test_status_reports_the_live_window_and_the_start_geometry(state, monkeypatch):
+    p = plan(session_id="rz5", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz5": browser_mod._StackState(procs=[], screen=(1920, 1080))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    monkeypatch.setattr(browser_mod, "_tcp_open", _yes)
+    monkeypatch.setattr(browser_mod, "_browser_stack", lambda plan: [])
+    async def fake_bounds(plan):
+        return {"width": 800, "height": 600, "windowState": "normal"}
+
+    monkeypatch.setattr(browser_mod, "_get_window_bounds", fake_bounds)
+    st = await browser_mod.status(p, wanted=True)
+    assert st["window"] == {"width": 800, "height": 600, "windowState": "normal"}
+    assert st["screen"] == {"width": 1920, "height": 1080}
+
+
+async def test_status_window_probe_is_capped_not_a_gate(state, monkeypatch):
+    """A CDP endpoint that never answers the bounds probe must not
+    stall the status fetch: the meter gives up under one budget and
+    reports no window, while the free recorded screen still lands."""
+    p = plan(session_id="rz5b", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz5b": browser_mod._StackState(procs=[], screen=(1920, 1080))})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    monkeypatch.setattr(browser_mod, "_tcp_open", _yes)
+    monkeypatch.setattr(browser_mod, "_browser_stack", lambda plan: [])
+
+    async def hanging(plan):
+        await asyncio.sleep(60)
+        return {"width": 800, "height": 600, "windowState": "normal"}
+
+    monkeypatch.setattr(browser_mod, "_get_window_bounds", hanging)
+    st = await browser_mod.status(p, wanted=True)
+    assert st["window"] is None
+    assert st["screen"] == {"width": 1920, "height": 1080}
+
+
+async def _yes(*a, **k):
+    return True
+
+
+async def test_ensure_started_starts_at_the_requested_geometry(state, monkeypatch):
+    """A restart-on-grow starts Xvfb at the new size, not the default."""
+    p = plan(session_id="rz6", slot=_slot("slot1", os.getuid()), state=state, ports=PORTS)
+    spawned = []
+    up = {"chrome": False}
+
+    async def fake_cdp(plan, timeout=1.0):
+        return {"Browser": "Chrome/fake"} if up["chrome"] else None
+
+    class Proc:
+        def __init__(self):
+            self.returncode = None
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return self.returncode
+
+    async def fake_spawn(plan, argv, log_file):
+        spawned.append(list(argv))
+        if Path(argv[0]).name == "chromium":
+            up["chrome"] = True
+        return Proc()
+
+    monkeypatch.setattr(browser_mod, "_cdp_version", fake_cdp)
+    monkeypatch.setattr(browser_mod, "_spawn", fake_spawn)
+    monkeypatch.setattr(browser_mod, "_which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(browser_mod, "_wait_x_socket", _yes)
+    monkeypatch.setattr(browser_mod, "_tcp_open", _yes)
+    monkeypatch.delitem(browser_mod._STATE, "rz6", raising=False)
+    monkeypatch.delitem(browser_mod._STARTS, "slot1", raising=False)
+
+    assert (await browser_mod.ensure_started(p, screen=(2560, 1440)))["started"] is True
+    xvfb_argv = next(a for a in spawned if Path(a[0]).name == "Xvfb")
+    assert "2560x1440x24" in xvfb_argv
+    assert browser_mod._STATE["rz6"].screen == (2560, 1440)
+
+
+async def test_fresh_start_sizes_the_window_to_the_framebuffer(state, monkeypatch):
+    """--start-maximized is nominal without a window manager, so a fresh
+    start sizes the window to the framebuffer explicitly once CDP
+    answers — and a failed sizing never fails the start."""
+    p = plan(session_id="sz1", slot=_slot("slot1", os.getuid()), state=state, ports=PORTS)
+    up = {"chrome": False}
+
+    async def fake_cdp(plan, timeout=1.0):
+        return {"Browser": "Chrome/fake"} if up["chrome"] else None
+
+    class Proc:
+        def __init__(self):
+            self.returncode = None
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return self.returncode
+
+    async def fake_spawn(plan, argv, log_file):
+        if Path(argv[0]).name == "chromium":
+            up["chrome"] = True
+        return Proc()
+
+    sized = []
+
+    async def fake_size(plan, w, h):
+        sized.append((w, h))
+        return {"width": w, "height": h, "windowState": "normal"}
+
+    monkeypatch.setattr(browser_mod, "_cdp_version", fake_cdp)
+    monkeypatch.setattr(browser_mod, "_spawn", fake_spawn)
+    monkeypatch.setattr(browser_mod, "_which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(browser_mod, "_wait_x_socket", _yes)
+    monkeypatch.setattr(browser_mod, "_tcp_open", _yes)
+    monkeypatch.setattr(browser_mod, "_set_window_size", fake_size)
+    monkeypatch.delitem(browser_mod._STATE, "sz1", raising=False)
+    monkeypatch.delitem(browser_mod._STARTS, "slot1", raising=False)
+
+    assert (await browser_mod.ensure_started(p))["started"] is True
+    assert sized == [(1440, 900)], "a fresh start fills the default framebuffer"
+
+    # a sizing failure is logged, never a failed start
+    async def boom(plan, w, h):
+        raise RuntimeError("CDP said no")
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", boom)
+    monkeypatch.delitem(browser_mod._STATE, "sz1", raising=False)
+    monkeypatch.delitem(browser_mod._STARTS, "slot1", raising=False)
+    up["chrome"] = False
+    assert (await browser_mod.ensure_started(p))["started"] is True
