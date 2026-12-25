@@ -1236,14 +1236,13 @@ async def status(p: BrowserPlan, *, wanted: bool) -> dict:
             problems.append(f"{binary} is not installed")
     state = _STATE.get(p.session_id)
     mine = sum(1 for q in state.procs if q.returncode is None) if state is not None else 0
-    # the real count: after an app restart the browser is up and nobody's
-    # child, and a false 0 is a number a human acts on. One walk serves the
-    # count and the framebuffer below — an adopted stack's display comes out
-    # of the same argv scan.
-    scanned: list[int] = []
-    if not mine:
-        scanned = await asyncio.to_thread(_browser_stack, p)
-    stack = mine or len(scanned)
+    # One population on either side of a restart: every uid+argv match on this
+    # slot's stack — chromium's own children included, the same set stop()
+    # signals. The children are only a floor: a scan that misses must never
+    # read a live browser as 0. One walk serves the count and the framebuffer
+    # below — an adopted stack's display comes out of the same scan.
+    scanned = await asyncio.to_thread(_browser_stack, p)
+    stack = len(scanned) or mine
     # the live window, when CDP answers; the framebuffer this stack runs on
     # (recorded, or read from the adopted stack's Xvfb).
     # The window probe is a meter, not a gate: three CDP round trips at

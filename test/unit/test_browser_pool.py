@@ -1652,6 +1652,48 @@ async def test_status_reports_the_display_of_an_adopted_stack(state, monkeypatch
     assert st["screen"] == {"width": 1920, "height": 1080}
 
 
+async def test_the_process_count_is_one_number_on_either_side_of_a_restart(state, monkeypatch):
+    """The meter means one thing — the stack as /proc knows it, chromium's own
+    children included, the same population ``stop()`` signals — whichever side
+    of an app restart this process is on. Counting the three children while
+    owned and the whole stack once adopted made one browser read 3, then 9, on
+    the strength of nobody's business but who started it."""
+    p = plan(session_id="cnt1", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    monkeypatch.setattr(browser_mod, "_tcp_open", _yes)
+    # the stack as the guest really holds it: the three this process spawned,
+    # plus chromium's renderers/gpu/zygote, which carry the same profile
+    stack = list(range(10, 20))
+    monkeypatch.setattr(browser_mod, "_browser_stack", lambda plan: list(stack))
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"cnt1": browser_mod._StackState(
+                            procs=[SimpleNamespace(returncode=None) for _ in range(3)],
+                            screen=(1920, 1080))})
+    owned = await browser_mod.status(p, wanted=True)
+    assert owned["processes"] == len(stack), "the children are not the stack"
+
+    # the identical browser, after the app that spawned it went away
+    monkeypatch.setattr(browser_mod, "_STATE", {})
+    adopted = await browser_mod.status(p, wanted=True)
+    assert adopted["processes"] == owned["processes"]
+
+
+async def test_a_live_stack_the_scan_misses_is_never_a_zero(state, monkeypatch):
+    """A scan that finds nothing — a launcher whose argv[0] is outside
+    ``_STACK_PROGRAMS`` — must not turn a browser this process is holding into
+    a 0. The children are the floor the meter keeps for exactly that miss."""
+    p = plan(session_id="cnt2", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    monkeypatch.setattr(browser_mod, "_tcp_open", _yes)
+    monkeypatch.setattr(browser_mod, "_browser_stack", lambda plan: [])
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"cnt2": browser_mod._StackState(
+                            procs=[SimpleNamespace(returncode=None) for _ in range(3)],
+                            screen=(1920, 1080))})
+    st = await browser_mod.status(p, wanted=True)
+    assert st["processes"] == 3
+
+
 async def test_status_window_probe_is_capped_not_a_gate(state, monkeypatch):
     """A CDP endpoint that never answers the bounds probe must not
     stall the status fetch: the meter gives up under one budget and

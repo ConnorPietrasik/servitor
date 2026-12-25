@@ -661,8 +661,9 @@ class BrowserStatus(Payload):
     screen: BrowserScreen | None
     vnc_port_open: bool
     xvfb_socket: bool
-    #: the stack's process count — after an app restart the browser is up
-    #: and nobody's child, and a false 0 is a number a human acts on
+    #: every process running as the slot on this slot's stack — chromium's own
+    #: children included, the set ``stop`` signals. Counted the same way
+    #: whether or not this process started the stack.
     processes: int
     profile: BrowserProfile
     golden: BrowserGolden
