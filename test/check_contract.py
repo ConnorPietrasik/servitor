@@ -344,9 +344,9 @@ def main() -> int:
     # ${SERVITOR_PI_VERSION} reaches chroot-setup.sh): a backtick or an
     # unescaped $( ) in the body runs a command at cat-time. A bare
     # interpreter there inherits the operator's tty and hangs the build
-    # behind an interactive prompt (2026-11: `python` in a comment). The
-    # contract for literal shell text in those bodies is escaping (\$(, \`)
-    # — the chroot-setup script's own variables already ride it.
+    # behind an interactive prompt. The contract for literal shell text in
+    # those bodies is escaping (\$(, \`) — the chroot-setup script's own
+    # variables already ride it.
     heredoc_hits: list[str] = []
     for path in sorted((REPO / "deploy").rglob("*.sh")):
         for body in unquoted_heredoc_bodies(path):

@@ -616,7 +616,7 @@ def test_global_events_kinds_view_is_filtered_and_validated():
         assert r.headers["content-type"].startswith("text/event-stream")
         # the replay of the two published events reaches this view as ONE
         # frame: the agent_start next door is filtered, keep_deleted rides.
-        # One iterator, kept across next() calls: httpx marks the stream
+        # One iterator, kept across next() calls: httpx2 marks the stream
         # consumed at first touch, and a fresh iter_text() would refuse.
         it = r.iter_text()
         text = ""

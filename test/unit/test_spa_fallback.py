@@ -70,7 +70,7 @@ def test_index_and_known_files_served(tmp_path, monkeypatch):
 def test_percent_encoded_traversal_never_leaks(tmp_path, monkeypatch):
     c = _client(tmp_path, monkeypatch)
     # %2f arrives decoded: the param IS "../..." — containment must be
-    # checked on the RESOLVED path, not the lexical one. (httpx
+    # checked on the RESOLVED path, not the lexical one. (httpx2
     # normalizes literal unencoded dot segments client-side; the
     # percent-encoded form is the wire vector.)
     for target in (

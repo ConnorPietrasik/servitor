@@ -94,7 +94,7 @@ def test_dep_name_pep503_normalization():
 def test_dep_clauses_strip_name_extras_marker():
     assert vc.dep_clauses("fastapi>=0.115") == [">=0.115"]
     assert vc.dep_clauses("uvicorn[standard]>=0.30") == [">=0.30"]
-    assert vc.dep_clauses("httpx>=0.27,<0.28") == [">=0.27", "<0.28"]
+    assert vc.dep_clauses("weird>=1.0,<2") == [">=1.0", "<2"]
     assert vc.dep_clauses("PyYAML") == []
     assert vc.dep_clauses("fastapi>=0.115 ; sys_platform != 'win32'") == [">=0.115"]
 
@@ -113,7 +113,7 @@ def test_check_deps_met_missing_stale():
     freeze = ["fastapi==0.116.1", "PyYAML==6.0.2", "uvicorn==0.30.6"]
     assert vc.check_deps(freeze, ["fastapi>=0.115", "PyYAML>=6"]) == []
     assert vc.check_deps(freeze, ["pyyaml>=6"]) == []          # normalized
-    assert vc.check_deps(freeze, ["httpx>=0.27"])              # missing
+    assert vc.check_deps(freeze, ["httpx2>=2.0"])              # missing
     assert vc.check_deps(freeze, ["fastapi>=0.117"])           # stale floor
     assert vc.check_deps(freeze, ["uvicorn[standard]>=0.30"]) == []
 
@@ -165,7 +165,7 @@ def test_cli_manifest_pass_and_fail(tmp_path: Path):
     r2 = run_cli("--manifest", str(m), "--image", "img.qcow2", "--pyproject", str(p_stale))
     assert r2.returncode == 1 and "not met" in r2.stderr
 
-    p_missing = _pyproject(tmp_path / "miss", ">=3", ["httpx>=0.27"])
+    p_missing = _pyproject(tmp_path / "miss", ">=3", ["httpx2>=2.0"])
     r3 = run_cli("--manifest", str(m), "--image", "img.qcow2", "--pyproject", str(p_missing))
     assert r3.returncode == 1 and "not in the image's venv" in r3.stderr
 

@@ -408,10 +408,10 @@ def test_a_raise_outraced_by_a_releasing_successor_stops_its_own_browser(tmp_pat
 
 
 # ---------------------------------------------------------------------- #
-# F9: the human paths — POST /browser and a resize re-raise — check the row #
-# only at ENTRY, so a release landing inside the spawn window used to leak  #
-# the finished stack onto a slot already swept clean and handed on. They    #
-# funnel through the same ownership re-check the auto-raise always had.     #
+# the human paths — POST /browser and a resize re-raise — check the row  #
+# only at ENTRY. A release landing inside the spawn window has already   #
+# swept the slot clean and handed it on, so the stack that comes up      #
+# would be an orphan: they funnel through the ownership re-check.        #
 # ---------------------------------------------------------------------- #
 
 

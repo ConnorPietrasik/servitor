@@ -19,7 +19,7 @@ import asyncio
 import time
 from types import SimpleNamespace
 
-import httpx
+import httpx2
 import pytest
 
 import app.lifecycle as lcmod
@@ -233,8 +233,8 @@ def test_release_routes_off_pool_row_409_not_500(
     app = _app(lc)
 
     async def scenario():
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(
             transport=transport, base_url="http://t",
             headers={EDGE_KEY_HEADER: "unit-test-edge-key"},
         ) as c:

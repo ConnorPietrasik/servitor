@@ -11,7 +11,7 @@ import sqlite3
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
-import httpx
+import httpx2
 from fastapi.testclient import TestClient
 
 from app.api import models
@@ -309,8 +309,8 @@ async def test_the_queue_is_loop_thread_work(tmp_path):
     )
     entries = stage(state, fact())
     app_state.lc.learnings.record(SID, entries)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=app),
         base_url="http://testserver",
         headers={EDGE_KEY_HEADER: KEY},
     ) as raw:

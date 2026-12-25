@@ -33,7 +33,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
-import httpx
+import httpx2
 import pytest
 
 import app.lifecycle as lcmod
@@ -209,7 +209,7 @@ def test_cancelled_caller_does_not_cancel_the_cleanup(tmp_path, monkeypatch):
 
 
 def test_double_release_across_both_routes_returns_200_not_500(tmp_path, monkeypatch):
-    """End-to-end on one loop (httpx ASGITransport: both requests run
+    """End-to-end on one loop (httpx2 ASGITransport: both requests run
     in the test's loop, so the window is real): the first POST /release
     is in flight when the panel double-tap arrives via /panel action.
     Both requests get the release body of the ONE cleanup run."""
@@ -225,8 +225,8 @@ def test_double_release_across_both_routes_returns_200_not_500(tmp_path, monkeyp
     )
 
     async def scenario():
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(
             transport=transport, base_url="http://t",
             headers={EDGE_KEY_HEADER: "unit-test-edge-key"},
         ) as c:
