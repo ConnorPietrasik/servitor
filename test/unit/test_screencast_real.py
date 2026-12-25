@@ -17,6 +17,7 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -45,6 +46,61 @@ input,textarea{width:100%;padding:8px;margin:6px 0}</style>
 <label>Why this role?</label><textarea rows=8>I have shipped flight software on real
 spacecraft and I want to do it again with hardware close to the code.</textarea>
 """
+
+
+def _pgid(pid: int) -> int | None:
+    try:
+        return os.getpgid(pid)
+    except (ProcessLookupError, PermissionError):
+        return None
+
+
+def _stat_fields(pid: str) -> list[str] | None:
+    """The fields after ``comm`` in /proc/<pid>/stat (comm may contain spaces)."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()
+    except OSError:
+        return None  # exited between listdir and read
+
+
+def _group_drained(pgid: int) -> bool:
+    """Is every member of the group dead? A zombie is dead: it no longer writes.
+
+    Linux-only: without procfs the group cannot be inspected, so this assumes
+    drained and ``stop()`` hands the tree back at once. ``_rm_tree``'s retry
+    on error is then the only backstop left.
+    """
+    if not os.path.isdir("/proc"):
+        return True
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        fields = _stat_fields(pid)
+        if fields and int(fields[2]) == pgid and fields[0] != "Z":
+            return False
+    return True
+
+
+def _rm_tree(path: str) -> None:
+    """Delete a scratch tree, and fail loudly if it will not die.
+
+    Not ``ignore_errors=True``: a child still alive can create new entries
+    while ``rmtree`` walks top-down, leaving a non-empty directory behind,
+    and swallowing that turns a leak into a green test. (Writing to an
+    already-open file does not block unlink on Linux — the race is new
+    entries, not open handles.) Retrying re-walks the tree; a tree that still
+    will not die is a failure, not a cleanup detail.
+    """
+    for _ in range(40):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            time.sleep(0.25)
+    raise RuntimeError(f"the scratch tree outlived its browser: {path}")
 
 
 def jpeg_size(raw: bytes):
@@ -87,6 +143,9 @@ class _RealBrowser:
             self.initial or f"file://{self.page}",
             stdout=log,
             stderr=subprocess.STDOUT,
+            # its own group, so stop() can find and finish the whole stack: the
+            # browser process exiting is not the browser being down
+            start_new_session=True,
         )
         for _ in range(120):  # a first profile start is not instant
             if os.path.exists(port_file):
@@ -101,13 +160,31 @@ class _RealBrowser:
         raise RuntimeError(f"chromium never opened a DevTools port: {open(self.work + '/chrome.log').read()[-400:]}")
 
     async def stop(self) -> None:
+        """Down, and gone — the caller deletes the profile right after.
+
+        The main process exiting is not the end of it: chromium's children
+        (network service, crashpad) outlive it and flush profile state on the
+        way out, so a delete taken the instant ``wait()`` returns races them.
+        Finish the group before handing the tree back.
+        """
         if self.proc is None:
             return
+        pgid = _pgid(self.proc.pid)  # before wait(): the pid is reaped after it
         try:
             self.proc.terminate()
             await asyncio.wait_for(self.proc.wait(), timeout=10)
         except Exception:
             self.proc.kill()
+        if pgid is None:
+            return
+        for _ in range(100):  # a dying child is milliseconds; bounded anyway
+            if _group_drained(pgid):
+                return
+            await asyncio.sleep(0.1)
+        try:
+            os.killpg(pgid, signal.SIGKILL)  # the group is the browser's alone
+        except (ProcessLookupError, PermissionError):
+            pass
 
     def plan(self):
         class Plan:
@@ -188,7 +265,7 @@ async def browser():
     await b.start()
     yield b
     await b.stop()
-    shutil.rmtree(work, ignore_errors=True)
+    _rm_tree(work)
 
 
 async def test_a_viewer_sees_the_tab_immediately_not_when_it_next_paints(browser):
@@ -338,4 +415,4 @@ async def test_the_initial_blank_tab_navigated_by_the_agent_takes_the_watch():
             await cast.stop()
     finally:
         await b.stop()
-        shutil.rmtree(work, ignore_errors=True)
+        _rm_tree(work)
