@@ -631,8 +631,9 @@ class BrowserWindow(Payload):
 
 
 class BrowserScreen(Payload):
-    #: the framebuffer this stack was started at (unknown for an
-    #: adopted stack, whose starter's bookkeeping is gone)
+    #: the framebuffer this stack runs on: recorded at spawn, or read
+    #: back from the Xvfb of an adopted stack (absent only when neither
+    #: is readable)
     width: int
     height: int
 

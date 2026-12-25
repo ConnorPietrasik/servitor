@@ -207,9 +207,10 @@ export function BrowserPanel({
   async function resizeTo(width: number, height: number) {
     if (resizing) return;
     // Growing past the live framebuffer re-raises the stack: tabs close
-    // (the profile is kept), so say so before it happens. An unknown
-    // display (an adopted stack) can restart on any size, so it asks
-    // too rather than guessing the request fits.
+    // (the profile is kept), so say so before it happens. The framebuffer
+    // is the stack's own — recorded at spawn, or read back from the Xvfb an
+    // adopted stack is running on — so a null here means it cannot be read
+    // at all, and the outcome is not knowable either: ask rather than guess.
     const screen = s?.screen;
     const pastKnown =
       screen != null && (width > screen.width || height > screen.height);
@@ -221,9 +222,9 @@ export function BrowserPanel({
               "The browser restarts at the new size: open tabs will close " +
               "(saved logins are kept)."
           : `Resize the window to ${width}×${height}?\n\n` +
-              "The display size is unknown, so this may restart the " +
-              "browser at the new size: open tabs will close " +
-              "(saved logins are kept).",
+              "This stack's display size cannot be read, so the window may " +
+              "end up larger than the display — or the browser may restart " +
+              "at the new size (open tabs close, saved logins are kept).",
       )
     )
       return;
@@ -255,7 +256,10 @@ export function BrowserPanel({
       setNote(
         out.restarted
           ? `display resized to ${out.width}×${out.height} — the browser restarted (tabs closed, profile kept)`
-          : `window resized to ${out.width}×${out.height}`,
+          : out.screen
+            ? `window resized to ${out.width}×${out.height}`
+            : // nothing readable to judge the window against: say so
+              `window resized to ${out.width}×${out.height} — this stack's display size cannot be read, so it may be larger than the display`,
       );
     } catch (e) {
       setNote(String(e));
@@ -278,7 +282,15 @@ export function BrowserPanel({
             }
           : prev,
       );
-      setNote(`window filled to ${out.width}×${out.height}`);
+      // a fill is only a fill when the display is known: without one, the
+      // maximized state is a promise no window manager is here to keep, and
+      // the size that comes back is Chromium's guess
+      setNote(
+        out.screen
+          ? `window filled to ${out.width}×${out.height}`
+          : `window set to ${out.width}×${out.height} — this stack's display ` +
+              "size cannot be read, so it may not fill the viewer",
+      );
     } catch (e) {
       setNote(String(e));
     } finally {

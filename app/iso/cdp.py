@@ -38,14 +38,20 @@ class BoundsMismatch(RuntimeError):
 
     Distinct from a transport/CDP error and from a ``windowState``
     mismatch: the set landed and the window still did not take the
-    size. ``got`` is the bounds the window actually reported. The pool's
-    resize uses this type — and only this type, and only when the
-    stack's geometry is unknown — to earn a restart, and only when a
-    dimension was clamped *down* (``got`` smaller than the request:
-    the display ceiling). A read-back larger than the request is a
-    floor (Chromium's minimum window size), not display evidence, so
-    it is refused like every other failure: the stack and its tabs
-    stay up."""
+    size. ``got`` is the bounds the window actually reported.
+
+    Not a ceiling detector. On the WM-less Xvfb this stack runs on,
+    Chromium neither clamps a set to the display nor reports a clamp (it
+    assumes the request goes through — upstream ``X11Window``), so an
+    off-screen window reads back at the size that was asked for and this
+    never raises. The pool therefore judges a resize against the
+    framebuffer, and uses this type only as the fallback for a stack whose
+    geometry cannot be resolved at all — and only when a dimension was
+    clamped *down* (``got`` smaller than the request), the one shape that
+    argues the display is smaller than asked. A read-back larger than the
+    request is a floor (Chromium's minimum window size), not display
+    evidence, so it is refused like every other failure: the stack and its
+    tabs stay up."""
 
     def __init__(self, message: str, *, got: dict):
         super().__init__(message)

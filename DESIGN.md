@@ -174,6 +174,10 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   through a separate one-shot CDP client (window bounds only — never the
   watcher's connection): live inside the framebuffer, and a re-raise of
   the stack at the new geometry past it (Xvfb's screen is set at spawn).
+  The ceiling is the framebuffer the stack is *running on* — its recorded
+  geometry, or, for a stack that outlived an app restart, the `-screen`
+  its Xvfb carries — because a WM-less Chromium neither clamps a set to
+  the display nor reports a clamp, so a read-back cannot be the judge.
 
 - **A model is a session's choice, not the config's.** The default is
   a pin in `settings.json` (unpinned, pi takes the first model in

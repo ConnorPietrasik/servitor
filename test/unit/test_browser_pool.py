@@ -324,6 +324,60 @@ def test_the_stack_match_is_uid_program_and_argv(state, monkeypatch):
     assert _browser_stack(p) == [10, 11, 12, 13]
 
 
+#: the pid the geometry fixtures pretend /proc holds an Xvfb at
+_XVFB_PID = 4242
+
+
+def _stack_with_xvfb(monkeypatch, p, geometry: str | None):
+    """Make /proc say this slot's stack carries an Xvfb launched at
+    *geometry* (None: launched without ``-screen``). That argv is the only
+    remaining record of a stack nobody here started — Xvfb's screen is fixed
+    at spawn, so what it was launched with is what it is running."""
+    argv = ["/usr/bin/Xvfb", ":9"]
+    if geometry:
+        argv += ["-screen", "0", geometry]
+    argv += ["-auth", p.xauth]
+    monkeypatch.setattr("app.iso.browser._browser_stack", lambda plan: [_XVFB_PID])
+    monkeypatch.setattr("app.iso.browser._cmdline_args", lambda pid: list(argv))
+
+
+def _no_stack(monkeypatch):
+    """/proc holds no stack for this slot: the display is unknowable."""
+    monkeypatch.setattr("app.iso.browser._browser_stack", lambda plan: [])
+
+
+def test_the_display_of_a_stack_nobody_started_is_read_from_its_xvfb(state, monkeypatch):
+    """An app restart empties the bookkeeping while Xvfb keeps running with its
+    ``-screen`` in argv, and a resize must judge a request against that
+    framebuffer instead of guessing: an unknown ceiling lets an oversized
+    resize land off-screen and read back as a success. Nothing is guessed
+    back either — no Xvfb in the stack, no ``-screen``, or a geometry that is
+    not numbers is None, the unknown the callers already handle."""
+    p = plan(session_id="geo1", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    _stack_with_xvfb(monkeypatch, p, "1920x1080x24")
+    assert browser_mod._stack_geometry(p) == (1920, 1080)
+
+    # one fact, one source: a stack this process started keeps its recorded
+    # geometry, and an adopted one falls back to the argv
+    recorded = browser_mod._StackState(procs=[], screen=(800, 600))
+    adopted = browser_mod._StackState(procs=[], adopted=True)
+    assert browser_mod._screen_of(p, recorded) == (800, 600)
+    assert browser_mod._screen_of(p, adopted) == (1920, 1080)
+
+    # a geometry with no depth, and one that is not a geometry
+    _stack_with_xvfb(monkeypatch, p, "1280x1024")
+    assert browser_mod._stack_geometry(p) == (1280, 1024)
+    _stack_with_xvfb(monkeypatch, p, "wide")
+    assert browser_mod._stack_geometry(p) is None
+
+    # an Xvfb started without -screen, and a stack with no Xvfb in it at all
+    _stack_with_xvfb(monkeypatch, p, None)
+    assert browser_mod._stack_geometry(p) is None
+    _no_stack(monkeypatch)
+    assert browser_mod._stack_geometry(p) is None
+    assert browser_mod._screen_of(p, adopted) is None
+
+
 async def test_stop_reaches_a_browser_this_process_never_started(state, monkeypatch):
     """An app restart empties the children list while the browser — whose
     profile is durable, so it is worth re-raising — is still up. The stack is
@@ -578,6 +632,34 @@ async def test_a_stack_that_outlived_its_starter_is_adopted_and_watched(state, m
     monkeypatch.setattr(os, "kill", lambda pid, s: killed.append((pid, s)))
     assert await browser_mod.stop(p, grace=0.2) == 2  # the child, plus the scan's survivor
     assert (999, sig.SIGTERM) in killed and (999, sig.SIGKILL) in killed
+
+
+async def test_an_adopted_stack_keeps_the_display_it_is_running_on(state, monkeypatch):
+    """Adoption used to leave the geometry unknown, so every resize and fill
+    on a stack that outlived an app restart had no ceiling to judge against.
+    The Xvfb that owns the display is still running and still carries its
+    ``-screen``: adoption reads it, and from then on status, resize and fill
+    all know the framebuffer."""
+    p = plan(session_id="ado2", slot=_slot("slot6", os.getuid()), state=state, ports=PORTS)
+
+    class Proc:
+        returncode = None
+
+    async def fake_spawn(plan, argv, log_file):
+        return Proc()
+
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    monkeypatch.setattr(browser_mod, "_spawn", fake_spawn)
+    monkeypatch.setattr(browser_mod, "_tcp_open", _yes)
+    monkeypatch.setattr(browser_mod, "_which", lambda name: f"/usr/bin/{name}")
+    _stack_with_xvfb(monkeypatch, p, "1440x900x24")
+    os.makedirs(p.area, exist_ok=True)
+    monkeypatch.delitem(browser_mod._STATE, "ado2", raising=False)
+    monkeypatch.delitem(browser_mod._STARTS, "slot6", raising=False)
+
+    out = await browser_mod.ensure_started(p)
+    assert out["started"] is False and out["already"] is True
+    assert browser_mod._STATE["ado2"].screen == (1440, 900)
 
 
 async def test_forget_is_a_release_in_flight_and_never_a_respawn_trigger(state, monkeypatch):
@@ -1057,16 +1139,68 @@ async def test_resize_past_the_framebuffer_restarts_at_the_new_geometry(state, m
     assert out["screen"] == {"width": 1920, "height": 1080}
 
 
+async def test_resize_of_an_adopted_stack_judges_its_xvfb_display(state, monkeypatch):
+    """No bookkeeping survived the restart, so the ceiling comes from the Xvfb
+    that is still running: 1920x1080 is past its 1440x900, and the request
+    goes straight to the re-raise — never to a live set that a WM-less
+    Chromium would accept off-screen and read back as a success."""
+    p = plan(session_id="rz9", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE", {})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    _stack_with_xvfb(monkeypatch, p, "1440x900x24")
+
+    events = []
+
+    async def recording_size(plan, w, h):
+        events.append(("set", w, h))
+        return await _bounds(w, h)
+
+    async def fake_stop(plan, grace=3.0):
+        events.append("stop")
+        return 3
+
+    async def fake_ensure(plan, screen=None):
+        events.append(("ensure", screen))
+        return {"started": True}
+
+    monkeypatch.setattr(browser_mod, "_set_window_size", recording_size)
+    monkeypatch.setattr(browser_mod, "stop_locked", fake_stop)
+    monkeypatch.setattr(browser_mod, "_ensure_started", fake_ensure)
+    out = await browser_mod.resize(p, 1920, 1080)
+    assert events == ["stop", ("ensure", (1920, 1080)), ("set", 1920, 1080)]
+    assert out["restarted"] is True
+    assert out["screen"] == {"width": 1920, "height": 1080}
+
+
+async def test_resize_inside_an_adopted_stack_display_is_a_live_move(state, monkeypatch):
+    """The same recovered geometry is what makes a shrink a live move: the
+    tabs survive, and the reported screen is the display the stack is really
+    running on instead of a null the UI has to guess around."""
+    p = plan(session_id="rz9b", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE", {})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    _stack_with_xvfb(monkeypatch, p, "1440x900x24")
+    monkeypatch.setattr(browser_mod, "_set_window_size",
+                        lambda plan, w, h: _bounds(w, h))
+    monkeypatch.setattr(browser_mod, "stop_locked", _never)
+    out = await browser_mod.resize(p, 800, 600)
+    assert out == {"width": 800, "height": 600, "windowState": "normal",
+                   "screen": {"width": 1440, "height": 900}, "restarted": False}
+
+
 async def test_resize_unknown_screen_verified_mismatch_restarts(state, monkeypatch):
-    """No recorded geometry (an adopted stack): the live attempt is tried
-    and verified, and only a BoundsMismatch — CDP accepted the set but
-    the read-back was clamped by the display — earns the restart; the
-    post-restart sizing then lands on the new geometry. The stub raises
-    the same type the real ``cdp.set_window_size`` raises on a clamp,
+    """A display that cannot be read at all (no recorded geometry, no Xvfb
+    argv): the live attempt is all the evidence there is, and only a
+    BoundsMismatch — CDP accepted the set but the read-back came back
+    clamped *down* — earns the restart; the post-restart sizing then lands on
+    the new geometry. A fallback, not the ceiling detector: a WM-less
+    Chromium does not clamp, so the normal path never gets here. The stub
+    raises the same type the real ``cdp.set_window_size`` raises on a clamp,
     because returning a mismatched dict is not a behaviour it has."""
     p = plan(session_id="rz7", slot=_slot("slot1", 9001), state=state, ports=PORTS)
     monkeypatch.setattr(browser_mod, "_STATE", {})
     monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    _no_stack(monkeypatch)
 
     events = []
     attempts = 0
@@ -1109,6 +1243,7 @@ async def test_resize_unknown_screen_clamped_up_never_restarts(state, monkeypatc
     p = plan(session_id="rz7e", slot=_slot("slot1", 9001), state=state, ports=PORTS)
     monkeypatch.setattr(browser_mod, "_STATE", {})
     monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    _no_stack(monkeypatch)
 
     async def floored(plan, w, h):
         raise BoundsMismatch(
@@ -1129,6 +1264,7 @@ async def test_resize_unknown_screen_one_dimension_clamped_down_restarts(state, 
     p = plan(session_id="rz7f", slot=_slot("slot1", 9001), state=state, ports=PORTS)
     monkeypatch.setattr(browser_mod, "_STATE", {})
     monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    _no_stack(monkeypatch)
 
     events = []
     attempts = 0
@@ -1169,6 +1305,7 @@ async def test_resize_unknown_screen_mismatch_without_dimensions_never_restarts(
     p = plan(session_id="rz7g", slot=_slot("slot1", 9001), state=state, ports=PORTS)
     monkeypatch.setattr(browser_mod, "_STATE", {})
     monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    _no_stack(monkeypatch)
 
     async def dimensionless(plan, w, h):
         raise BoundsMismatch(
@@ -1183,12 +1320,13 @@ async def test_resize_unknown_screen_mismatch_without_dimensions_never_restarts(
 
 
 async def test_resize_unknown_screen_live_error_never_restarts(state, monkeypatch):
-    """With no recorded geometry, a plain CDP failure on the live attempt
+    """With no display to read, a plain CDP failure on the live attempt
     is not display-too-small evidence: refused, stack left up. Only a
     BoundsMismatch clamped down (see above) earns the re-raise."""
     p = plan(session_id="rz7c", slot=_slot("slot1", 9001), state=state, ports=PORTS)
     monkeypatch.setattr(browser_mod, "_STATE", {})
     monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    _no_stack(monkeypatch)
 
     async def boom(plan, w, h):
         raise RuntimeError("CDP said no")
@@ -1230,9 +1368,11 @@ async def test_resize_unknown_screen_maximized_bounds_do_not_prove_the_display(s
     p = plan(session_id="rz7b", slot=_slot("slot1", 9001), state=state, ports=PORTS)
     monkeypatch.setattr(browser_mod, "_STATE", {})
     monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    _no_stack(monkeypatch)
 
-    # resize judges the framebuffer only from _STATE, never from window
-    # bounds, so a guessed maximized size cannot steer it to a restart
+    # resize judges the framebuffer from the recorded geometry or the Xvfb's
+    # argv, never from window bounds, so a guessed maximized size cannot
+    # steer it to a restart
     async def recording_size(plan, w, h):
         return await _bounds(w, h)
 
@@ -1351,13 +1491,31 @@ async def test_restart_with_a_failed_post_restart_set_is_not_a_success(state, mo
     assert ei.value.started is True
 
 
+async def test_maximize_of_an_adopted_stack_sizes_to_its_display(state, monkeypatch):
+    """The fill is a set to the framebuffer, not a promise: with the geometry
+    recovered from the Xvfb, a stack that outlived an app restart fills for
+    real instead of reporting the size a window manager would have given it."""
+    p = plan(session_id="rz8b", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz8b": browser_mod._StackState(procs=[], adopted=True)})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    _stack_with_xvfb(monkeypatch, p, "1440x900x24")
+    monkeypatch.setattr(browser_mod, "_set_window_size", lambda plan, w, h: _bounds(w, h))
+    monkeypatch.setattr(browser_mod, "_maximize_window", _never)
+    out = await browser_mod.maximize(p)
+    assert out == {"width": 1440, "height": 900, "windowState": "normal",
+                   "screen": {"width": 1440, "height": 900}, "restarted": False}
+
+
 async def test_maximize_unknown_screen_uses_the_window_state(state, monkeypatch):
-    """With no recorded geometry there is nothing to size to: the fill is
-    the maximized state itself, and the reported screen stays unknown."""
+    """With no display to read at all there is nothing to size to: the fill
+    is the maximized state itself — a window manager's promise, which is all
+    it can be here — and the reported screen stays unknown."""
     p = plan(session_id="rz8", slot=_slot("slot1", 9001), state=state, ports=PORTS)
     monkeypatch.setattr(browser_mod, "_STATE",
                         {"rz8": browser_mod._StackState(procs=[], adopted=True)})
     monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    _no_stack(monkeypatch)
 
     async def fake_maximize(plan):
         return {"width": 1440, "height": 900, "windowState": "maximized"}
@@ -1472,6 +1630,25 @@ async def test_status_reports_the_live_window_and_the_start_geometry(state, monk
     monkeypatch.setattr(browser_mod, "_get_window_bounds", fake_bounds)
     st = await browser_mod.status(p, wanted=True)
     assert st["window"] == {"width": 800, "height": 600, "windowState": "normal"}
+    assert st["screen"] == {"width": 1920, "height": 1080}
+
+
+async def test_status_reports_the_display_of_an_adopted_stack(state, monkeypatch):
+    """An adopted stack's framebuffer is not a null the UI has to work around:
+    the /proc walk that counts the stack also reads its Xvfb's geometry, so
+    the viewer's resize controls know the ceiling."""
+    p = plan(session_id="rz5c", slot=_slot("slot1", 9001), state=state, ports=PORTS)
+    monkeypatch.setattr(browser_mod, "_STATE",
+                        {"rz5c": browser_mod._StackState(procs=[], adopted=True)})
+    monkeypatch.setattr(browser_mod, "_cdp_version", _answering)
+    monkeypatch.setattr(browser_mod, "_tcp_open", _yes)
+    _stack_with_xvfb(monkeypatch, p, "1920x1080x24")
+
+    async def fake_bounds(plan):
+        return {"width": 800, "height": 600, "windowState": "normal"}
+
+    monkeypatch.setattr(browser_mod, "_get_window_bounds", fake_bounds)
+    st = await browser_mod.status(p, wanted=True)
     assert st["screen"] == {"width": 1920, "height": 1080}
 
 

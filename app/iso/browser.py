@@ -32,7 +32,10 @@ Design contract
   handles, so the supervisor polls the VNC port for liveness instead of a
   child's returncode. Xvfb and chromium deaths are NOT recoverable in place —
   the display and the profile lock are gone — and they surface in
-  ``status()``'s problems instead.
+  ``status()``'s problems instead. What survives an adoption is the launch
+  line itself: the display a stack runs on is read back from the Xvfb that is
+  still running (:func:`_screen_of`), so a resize never judges a request
+  against a ceiling it cannot see.
 
 Headed on purpose: the human viewer and X-level input (invisible to page JS)
 are how a captcha or a login gets handed over. Never ``--headless``, never
@@ -44,6 +47,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -463,9 +467,10 @@ class _StackState:
     stopping: bool = False
     adopted: bool = False
     task: "asyncio.Task | None" = None
-    #: the framebuffer this stack was started at; None for an adopted
-    #: stack (its starter's bookkeeping is gone, so its geometry is
-    #: unknown until a resize re-establishes it)
+    #: the framebuffer this stack runs on. Recorded at spawn; for an
+    #: adopted stack read back from the Xvfb that is still running
+    #: (:func:`_stack_geometry`). None only when neither is readable —
+    #: the one case where no ceiling is knowable.
     screen: tuple[int, int] | None = None
 
 
@@ -524,12 +529,19 @@ async def _ensure_started(p: BrowserPlan, *, screen: tuple[int, int] | None = No
             # stop finds the stack by uid plus argv. Without the adoption, a
             # restart would leave its x11vnc watched by nobody, and a dead
             # viewer is only "recoverable in place" while a supervisor exists.
-            state = _StackState(procs=[], adopted=True)
+            # the display it runs on is still readable — Xvfb carries its own
+            # ``-screen`` — and a resize or a fill judges against it instead
+            # of guessing: an unknown geometry would let an oversized resize
+            # land off-screen and read back as a success
+            state = _StackState(procs=[], adopted=True,
+                                screen=await asyncio.to_thread(_stack_geometry, p))
             _STATE[p.session_id] = state
             state.task = asyncio.get_running_loop().create_task(_supervise_vnc(p, state))
             log.info(
-                "browser %s: adopted the stack still up on its port — "
+                "browser %s: adopted the stack still up on its port%s — "
                 "supervising its viewer", p.session_id,
+                (f" (display {state.screen[0]}x{state.screen[1]})"
+                 if state.screen else ""),
             )
         return {"started": False, "already": True, "note": "browser already up on its port"}
 
@@ -782,6 +794,52 @@ def _browser_stack(p: BrowserPlan) -> list[int]:
     return sorted(pids)
 
 
+#: an Xvfb ``-screen`` geometry: ``WxH`` or ``WxHx24``.
+_GEOMETRY_RE = re.compile(r"^(\d+)x(\d+)")
+
+
+def _stack_geometry(p: BrowserPlan,
+                    pids: list[int] | None = None) -> tuple[int, int] | None:
+    """The framebuffer the live Xvfb was started at, read from its argv.
+
+    Xvfb's screen size is fixed at spawn, so the geometry it was launched
+    with *is* the display — and for a stack whose starter is gone, that
+    argv is the only remaining record of it. Nothing is guessed back: no
+    Xvfb in the stack, no ``-screen``, or a geometry that is not numbers is
+    None, the unknown every caller already handles.
+    """
+    for pid in (_browser_stack(p) if pids is None else pids):
+        args = _cmdline_args(pid)
+        if not args or os.path.basename(args[0]) != "Xvfb":
+            continue
+        for i, arg in enumerate(args):
+            if arg != "-screen" or i + 2 >= len(args):
+                continue
+            found = _GEOMETRY_RE.match(args[i + 2])
+            if not found:
+                continue
+            width, height = int(found.group(1)), int(found.group(2))
+            if width > 0 and height > 0:
+                return (width, height)
+    return None
+
+
+def _screen_of(p: BrowserPlan, state: _StackState | None,
+               pids: list[int] | None = None) -> tuple[int, int] | None:
+    """The framebuffer this stack is running on, or None when it cannot be known.
+
+    The recorded geometry is the truth for a stack this process started.
+    For one it did not — an app restart emptied ``_STATE`` while Xvfb and
+    chromium outlived it — the launch line still says it, through the same
+    uid-plus-argv scan :func:`_browser_stack` already uses to find the
+    stack. Only when neither is readable is the display unknowable, and
+    that is the one case where a resize has no ceiling to judge against.
+    """
+    if state is not None and state.screen:
+        return state.screen
+    return _stack_geometry(p, pids)
+
+
 async def _kill_stack(p: BrowserPlan, grace: float) -> int:
     """Stop a stack this process holds no (complete) set of children for: an
     app restart empties the bookkeeping while the browser — whose profile is
@@ -906,14 +964,16 @@ async def resize(p: BrowserPlan, width: int, height: int) -> dict:
     A size inside the live framebuffer is a CDP ``Browser.setWindowBounds``
     and the tabs survive. A size past it cannot be reached live — Xvfb's
     screen is set at spawn — so the stack is stopped and re-raised at the
-    new geometry (the profile survives; the tabs do not). A request past
-    a *known* screen goes straight to the re-raise (CDP would report an
-    off-screen window as if it fit). With an unknown geometry the live
-    attempt is the test: only a ``BoundsMismatch`` clamped *down* — the
-    read-back is smaller than the request in a dimension, the display
-    ceiling — earns the restart. A read-back *larger* than the request
-    is a floor (Chromium's minimum window size), not a ceiling, and a
-    restart at the requested geometry would fail the same way.
+    new geometry (the profile survives; the tabs do not).
+
+    The framebuffer is the only ceiling this code can see, so a request past
+    it goes straight to the re-raise and never to a live attempt: without a
+    window manager Chromium neither clamps a set to the display nor reports
+    a clamp (upstream ``X11Window`` assumes the request goes through), so an
+    off-screen window reads back at the size that was asked for and a
+    "verified" set would be a lie. The ceiling is the stack's recorded
+    geometry or — for a stack this process did not start — the ``-screen``
+    its Xvfb was launched with (:func:`_screen_of`).
     """
     check_bounds(width, height)
     async with _resize_lock(p.slot), start_lock(p.slot):
@@ -924,36 +984,36 @@ async def resize(p: BrowserPlan, width: int, height: int) -> dict:
         # stack, or reporting the screen the old one was started at).
         if await _cdp_version(p) is None:
             raise BrowserError(f"{p.slot}: no browser answering on its CDP port")
-        # The live framebuffer, when it can be known: the stack's recorded
-        # geometry only. A maximized window's bounds do NOT prove it —
-        # without a window manager Chromium reports a guessed size for a
-        # maximized window (1050x1004 on a 1440x900 framebuffer), so
-        # treating those bounds as the display would restart a stack
-        # whose framebuffer fits the request. Without a recorded screen
-        # the live attempt below is the test: CDP will happily report a
-        # window larger than the display, so a request past a *known*
-        # screen goes straight to the restart instead of being
-        # "verified" off-screen.
+        # The live framebuffer: the stack's recorded geometry, or — for an
+        # adopted one — the Xvfb that owns the display. A maximized window's
+        # bounds do NOT prove it — without a window manager Chromium reports
+        # a guessed size for a maximized window (1050x1004 on a 1440x900
+        # framebuffer), so treating those bounds as the display would restart
+        # a stack whose framebuffer fits the request.
         state = _STATE.get(p.session_id)
-        screen_size = state.screen if state is not None else None
+        screen_size = await asyncio.to_thread(_screen_of, p, state)
         if screen_size is not None and (width > screen_size[0] or height > screen_size[1]):
             return await _restart_at_locked(p, width, height)
         try:
             got = await _set_window_size(p, width, height)
         except Exception as e:
-            # Only a BoundsMismatch clamped down earns a restart: the
-            # read-back is smaller than the request in a dimension, so
-            # the live framebuffer really is too small. A read-back
-            # larger than the request is a floor (Chromium's minimum
-            # window size) — the display fits the request, and
-            # re-raising at the same geometry would clamp up again.
-            # Every other failure (transport, unreadable bounds, a
-            # state the window manager would have kept) leaves the
-            # stack and its tabs untouched, and the human retries.
-            # And with a *known* screen the request already fits it,
-            # so a mismatch there is not display-too-small evidence
-            # either — only an unknown geometry lets the live attempt
-            # be the test.
+            # A request that fits the framebuffer is not a restart: the
+            # display holds the size, so a mismatch there is not
+            # display-too-small evidence, and closing the tabs to re-raise
+            # at it would be worse than the refusal.
+            #
+            # With the geometry unknowable (nothing recorded, no readable
+            # Xvfb argv) the live attempt is all the evidence there is, and
+            # a read-back clamped *down* is the one shape that argues the
+            # display is smaller than the request: re-raise at it. That is a
+            # fallback, not the ceiling detector — a WM-less Chromium does
+            # not clamp (see the docstring), so in the normal case an
+            # oversized request never reaches here. A read-back *larger*
+            # than the request is a floor (Chromium's minimum window size),
+            # not a ceiling, and re-raising at the same geometry would clamp
+            # up again. Every other failure (transport, unreadable bounds, a
+            # state the window manager would have kept) leaves the stack and
+            # its tabs untouched, and the human retries.
             from app.iso.cdp import BoundsMismatch
 
             if isinstance(e, BoundsMismatch) and screen_size is None:
@@ -1039,7 +1099,7 @@ async def maximize(p: BrowserPlan) -> dict:
     # The same per-slot lock as resize: a fill racing a resize would
     # settle on neither (and a resize past the framebuffer restarts
     # the stack out from under an unlocked fill). The start lock too,
-    # for the whole fill: the recorded screen and the CDP probe are
+    # for the whole fill: the framebuffer and the CDP probe are
     # only trustworthy under it, and a stop or a fresh ensure must not
     # interleave between them and the set. The set itself verifies
     # against the request, so a fill CDP ignored is a refusal, not a
@@ -1047,13 +1107,13 @@ async def maximize(p: BrowserPlan) -> dict:
     async with _resize_lock(p.slot), start_lock(p.slot):
         if await _cdp_version(p) is None:
             raise BrowserError(f"{p.slot}: no browser answering on its CDP port")
-        state = _STATE.get(p.session_id)
+        screen_size = await asyncio.to_thread(_screen_of, p, _STATE.get(p.session_id))
         try:
             # a maximized state is a promise a window manager would keep; with
-            # none, sizing the window to the known framebuffer is the fill
-            # that actually happens
-            if state is not None and state.screen:
-                got = await _set_window_size(p, state.screen[0], state.screen[1])
+            # none, sizing the window to the framebuffer is the fill that
+            # actually happens
+            if screen_size:
+                got = await _set_window_size(p, screen_size[0], screen_size[1])
             else:
                 got = await _maximize_window(p)
         except Exception as e:
@@ -1063,8 +1123,8 @@ async def maximize(p: BrowserPlan) -> dict:
         return {
             "width": got["width"], "height": got["height"],
             "windowState": got["windowState"],
-            "screen": ({"width": state.screen[0], "height": state.screen[1]}
-                       if state is not None and state.screen else None),
+            "screen": ({"width": screen_size[0], "height": screen_size[1]}
+                       if screen_size else None),
             "restarted": False,
         }
 
@@ -1171,10 +1231,15 @@ async def status(p: BrowserPlan, *, wanted: bool) -> dict:
     state = _STATE.get(p.session_id)
     mine = sum(1 for q in state.procs if q.returncode is None) if state is not None else 0
     # the real count: after an app restart the browser is up and nobody's
-    # child, and a false 0 is a number a human acts on
-    stack = mine or len(await asyncio.to_thread(_browser_stack, p))
-    # the live window, when CDP answers; the framebuffer this stack was
-    # started at (unknown for an adopted stack, whose starter is gone).
+    # child, and a false 0 is a number a human acts on. One walk serves the
+    # count and the framebuffer below — an adopted stack's display comes out
+    # of the same argv scan.
+    scanned: list[int] = []
+    if not mine:
+        scanned = await asyncio.to_thread(_browser_stack, p)
+    stack = mine or len(scanned)
+    # the live window, when CDP answers; the framebuffer this stack runs on
+    # (recorded, or read from the adopted stack's Xvfb).
     # The window probe is a meter, not a gate: three CDP round trips at
     # a 10 s timeout each must not stall a status fetch on a browser
     # that accepts the socket and never answers, so the whole probe
@@ -1185,8 +1250,9 @@ async def status(p: BrowserPlan, *, wanted: bool) -> dict:
             window = await asyncio.wait_for(_get_window_bounds(p), timeout=3.0)
         except asyncio.TimeoutError:
             window = None
-    screen = ({"width": state.screen[0], "height": state.screen[1]}
-              if state is not None and state.screen else None)
+    screen_size = _screen_of(p, state, scanned)
+    screen = ({"width": screen_size[0], "height": screen_size[1]}
+              if screen_size else None)
     return {
         "wanted": wanted,
         "up": bool(cdp),
