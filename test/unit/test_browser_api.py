@@ -62,6 +62,15 @@ class _Registry:
     def list_sessions(self, include_released=True):
         return list(self.rows.values())
 
+    def session_for_slot(self, slot):
+        # the real registry's slot ownership query: the live-or-allocating
+        # row holding a slot (a released/FREE row holds none). The browser
+        # release-race reap decides against this.
+        for r in self.rows.values():
+            if r.slot == slot and r.state != FREE:
+                return r
+        return None
+
     def set_browser_handoff(self, sid, note):
         self.writes.append((sid, note))
         self.rows[sid].browser_handoff = note

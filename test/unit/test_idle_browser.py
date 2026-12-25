@@ -18,9 +18,11 @@ import sqlite3
 import time
 from types import SimpleNamespace
 
+import pytest
+
 import app.iso.slots as slotsmod
 import app.lifecycle as lcmod
-from app.iso.browser import BrowserPorts
+from app.iso.browser import BrowserError, BrowserPorts, RestartFailed
 from app.iso.layout import SessionMountPaths, state_paths
 from app.iso.slots import Slot, SlotPool
 from app.lifecycle import (
@@ -29,6 +31,7 @@ from app.lifecycle import (
     LifecycleConfig,
     Live,
     PiInstall,
+    SessionNotResumable,
 )
 from app.registry import DRAINING, FREE, Registry
 from _grants import stage_config, BROWSER_CAPS, CAPS
@@ -276,12 +279,12 @@ def test_a_raise_that_outraces_a_release_stops_its_own_browser(tmp_path, monkeyp
     _identity(monkeypatch)
     stopped = _stopper(monkeypatch)
 
-    async def fake_ensure(sid):
+    async def fake_ensure_started(p, *, screen=None):
         # the release lands while chromium is still coming up
         lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
-        return {"started": True}
+        return {"started": True, "already": False, "viewer": True, "note": ""}
 
-    monkeypatch.setattr(lc, "browser_ensure", fake_ensure)
+    monkeypatch.setattr(lcmod.browser_pool, "ensure_started", fake_ensure_started)
 
     async def scenario():
         lc._raise_browser("s1")
@@ -301,12 +304,12 @@ def test_a_raise_outraced_by_a_realloc_keeps_the_browser(tmp_path, monkeypatch):
     _identity(monkeypatch)
     stopped = _stopper(monkeypatch)
 
-    async def fake_ensure(sid):
+    async def fake_ensure_started(p, *, screen=None):
         lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
         lc.cfg.registry.upsert_session("s2", slot="slot1", state=LIVE, capabilities=BROWSER_CAPS)
-        return {"started": True}
+        return {"started": True, "already": False, "viewer": True, "note": ""}
 
-    monkeypatch.setattr(lc, "browser_ensure", fake_ensure)
+    monkeypatch.setattr(lcmod.browser_pool, "ensure_started", fake_ensure_started)
 
     async def scenario():
         lc._raise_browser("s1")
@@ -332,11 +335,11 @@ def test_an_orphan_stop_decides_under_the_slot_lock(tmp_path, monkeypatch):
     _identity(monkeypatch)
     stopped = _stopper(monkeypatch)
 
-    async def fake_ensure(sid):
+    async def fake_ensure_started(p, *, screen=None):
         lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
-        return {"started": True}
+        return {"started": True, "already": False, "viewer": True, "note": ""}
 
-    monkeypatch.setattr(lc, "browser_ensure", fake_ensure)
+    monkeypatch.setattr(lcmod.browser_pool, "ensure_started", fake_ensure_started)
 
     async def scenario():
         lock = browser_mod.start_lock("slot1")
@@ -364,12 +367,12 @@ def test_a_raise_outraced_by_a_plain_successor_stops_its_own_browser(tmp_path, m
     _identity(monkeypatch)
     stopped = _stopper(monkeypatch)
 
-    async def fake_ensure(sid):
+    async def fake_ensure_started(p, *, screen=None):
         lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
         lc.cfg.registry.upsert_session("s2", slot="slot1", state=LIVE, capabilities=CAPS)
-        return {"started": True}
+        return {"started": True, "already": False, "viewer": True, "note": ""}
 
-    monkeypatch.setattr(lc, "browser_ensure", fake_ensure)
+    monkeypatch.setattr(lcmod.browser_pool, "ensure_started", fake_ensure_started)
 
     async def scenario():
         lc._raise_browser("s1")
@@ -389,12 +392,12 @@ def test_a_raise_outraced_by_a_releasing_successor_stops_its_own_browser(tmp_pat
     _identity(monkeypatch)
     stopped = _stopper(monkeypatch)
 
-    async def fake_ensure(sid):
+    async def fake_ensure_started(p, *, screen=None):
         lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
         lc.cfg.registry.upsert_session("s2", slot="slot1", state=DRAINING, capabilities=BROWSER_CAPS)
-        return {"started": True}
+        return {"started": True, "already": False, "viewer": True, "note": ""}
 
-    monkeypatch.setattr(lc, "browser_ensure", fake_ensure)
+    monkeypatch.setattr(lcmod.browser_pool, "ensure_started", fake_ensure_started)
 
     async def scenario():
         lc._raise_browser("s1")
@@ -402,6 +405,233 @@ def test_a_raise_outraced_by_a_releasing_successor_stops_its_own_browser(tmp_pat
 
     asyncio.run(scenario())
     assert stopped == ["slot1"], "a releasing successor's kill already ran"
+
+
+# ---------------------------------------------------------------------- #
+# F9: the human paths — POST /browser and a resize re-raise — check the row #
+# only at ENTRY, so a release landing inside the spawn window used to leak  #
+# the finished stack onto a slot already swept clean and handed on. They    #
+# funnel through the same ownership re-check the auto-raise always had.     #
+# ---------------------------------------------------------------------- #
+
+
+def test_a_human_ensure_that_outraces_a_release_stops_its_own_browser(tmp_path, monkeypatch):
+    """browser_ensure (POST /browser) re-checks slot ownership after the
+    start: a release that landed in the spawn window already killed the uid,
+    so the stack that just came up is an orphan on a slot about to be handed
+    on — and a plain successor has no API to stop it. The ensure stops it and
+    refuses the call the way its entry check would (the row is terminal)."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    _add_browser_row(lc)
+    _identity(monkeypatch)
+    stopped = _stopper(monkeypatch)
+
+    async def fake_ensure_started(p, *, screen=None):
+        # the release lands while chromium is still coming up
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
+        return {"started": True, "already": False, "viewer": True, "note": ""}
+
+    monkeypatch.setattr(lcmod.browser_pool, "ensure_started", fake_ensure_started)
+
+    async def scenario():
+        with pytest.raises(SessionNotResumable):
+            await lc.browser_ensure("s1")
+
+    asyncio.run(scenario())
+    assert stopped == ["slot1"], "a browser raised after the uid was killed is an orphan"
+
+
+def test_a_human_ensure_outraced_by_a_browser_successor_keeps_the_browser(tmp_path, monkeypatch):
+    """The same race, but a browser successor holds the slot by the time the
+    decision runs: it IS the successor's browser (same profile, same ports),
+    so the ensure keeps it and never stops a successor's screen. The caller
+    is terminal, though — keeping the stack does not make it the caller's
+    success, so the ensure refuses it and announces no up for the dead
+    session."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    _add_browser_row(lc)
+    _identity(monkeypatch)
+    stopped = _stopper(monkeypatch)
+
+    async def fake_ensure_started(p, *, screen=None):
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
+        lc.cfg.registry.upsert_session("s2", slot="slot1", state=LIVE, capabilities=BROWSER_CAPS)
+        return {"started": True, "already": False, "viewer": True, "note": ""}
+
+    monkeypatch.setattr(lcmod.browser_pool, "ensure_started", fake_ensure_started)
+
+    async def scenario():
+        with pytest.raises(SessionNotResumable):
+            await lc.browser_ensure("s1")
+
+    asyncio.run(scenario())
+    assert stopped == [], "the successor on the same slot is the same browser"
+    assert [e["kind"] for e in lc.events.items() if e["session_id"] == "s1"] == [], \
+        "a kept successor's stack is not announced up for a released caller"
+
+
+def test_a_human_ensure_with_no_release_reports_the_start(tmp_path, monkeypatch):
+    """The normal path is unchanged: a live session's own ensure starts the
+    browser, finds itself the live owner, and reports it up — the re-check
+    must not stop a session's own browser."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    _add_browser_row(lc)
+    _identity(monkeypatch)
+    stopped = _stopper(monkeypatch)
+
+    async def fake_ensure_started(p, *, screen=None):
+        return {"started": True, "already": False, "viewer": True, "note": ""}
+
+    monkeypatch.setattr(lcmod.browser_pool, "ensure_started", fake_ensure_started)
+
+    out = asyncio.run(lc.browser_ensure("s1"))
+    assert stopped == [], "the live session owns its own browser"
+    assert out["started"] is True
+
+
+def test_a_resize_rereise_that_outraces_a_release_stops_its_own_browser(tmp_path, monkeypatch):
+    """A resize past the framebuffer re-raises the stack over ~20s, and
+    browser_resize checked the row only at entry. A release that lands in that
+    window makes the fresh stack an orphan; the resize re-checks ownership
+    after the re-raise and stops it."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    _add_browser_row(lc)
+    _identity(monkeypatch)
+    stopped = _stopper(monkeypatch)
+
+    async def fake_resize(p, width, height):
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
+        return {"width": width, "height": height, "windowState": "normal",
+                "screen": None, "restarted": True}
+
+    monkeypatch.setattr(lcmod.browser_pool, "resize", fake_resize)
+
+    async def scenario():
+        with pytest.raises(SessionNotResumable):
+            await lc.browser_resize("s1", 100, 100, False)
+
+    asyncio.run(scenario())
+    assert stopped == ["slot1"], "the re-raised stack is an orphan after the release"
+
+
+def test_a_resize_rereise_that_failed_after_starting_and_was_raced_stops_the_stack(tmp_path, monkeypatch):
+    """The re-raise window also covers a RestartFailed that still started a
+    stack: the fresh stack is up (then the window sizing failed), and a
+    release that raced it makes that stack an orphan. The resize reaps it
+    before announcing the up, and refuses the call."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    _add_browser_row(lc)
+    _identity(monkeypatch)
+    stopped = _stopper(monkeypatch)
+
+    async def fake_resize(p, width, height):
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
+        raise RestartFailed(f"{p.slot}: re-raise failed", started=True)
+
+    monkeypatch.setattr(lcmod.browser_pool, "resize", fake_resize)
+
+    async def scenario():
+        with pytest.raises(SessionNotResumable):
+            await lc.browser_resize("s1", 100, 100, False)
+
+    asyncio.run(scenario())
+    assert stopped == ["slot1"], "the started-then-failed stack is an orphan after the release"
+    assert [e["kind"] for e in lc.events.items() if e["session_id"] == "s1"] == ["browser_down"], \
+        "one teardown, one down — the refusal must not emit a second down"
+
+
+def test_a_human_ensure_whose_orphan_stop_fails_is_an_error_not_an_up(tmp_path, monkeypatch):
+    """A failed orphan stop is not a keep: the reap must not fall through
+    to announcing an up for a stack it failed to stop. The caller is
+    terminal, but the stop failure is a browser error, not a success."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    _add_browser_row(lc)
+    _identity(monkeypatch)
+    _stopper(monkeypatch)
+
+    async def fake_ensure_started(p, *, screen=None):
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
+        return {"started": True, "already": False, "viewer": True, "note": ""}
+
+    monkeypatch.setattr(lcmod.browser_pool, "ensure_started", fake_ensure_started)
+
+    attempts: list[str] = []
+
+    async def boom_stop_locked(p):
+        attempts.append(p.slot)
+        raise RuntimeError("uid kill failed")
+
+    monkeypatch.setattr(lcmod.browser_pool, "stop_locked", boom_stop_locked)
+
+    async def scenario():
+        with pytest.raises(BrowserError):
+            await lc.browser_ensure("s1")
+
+    asyncio.run(scenario())
+    assert attempts == ["slot1"], "the orphan stop was attempted"
+    assert [e["kind"] for e in lc.events.items() if e["session_id"] == "s1"] == [], \
+        "a failed stop must not announce an up"
+
+
+def test_a_resize_rereise_outraced_by_a_browser_successor_keeps_and_refuses(tmp_path, monkeypatch):
+    """The resize re-raise, raced by a browser successor: the fresh stack
+    is the successor's (same profile, same ports), so it is kept — but
+    the caller is terminal, so the resize refuses it with one down and
+    no up, rather than reporting the successor's stack as its own."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    _add_browser_row(lc)
+    _identity(monkeypatch)
+    stopped = _stopper(monkeypatch)
+
+    async def fake_resize(p, width, height):
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
+        lc.cfg.registry.upsert_session("s2", slot="slot1", state=LIVE, capabilities=BROWSER_CAPS)
+        return {"width": width, "height": height, "windowState": "normal",
+                "screen": None, "restarted": True}
+
+    monkeypatch.setattr(lcmod.browser_pool, "resize", fake_resize)
+
+    async def scenario():
+        with pytest.raises(SessionNotResumable):
+            await lc.browser_resize("s1", 100, 100, False)
+
+    asyncio.run(scenario())
+    assert stopped == [], "the successor on the same slot is the same browser"
+    assert [e["kind"] for e in lc.events.items() if e["session_id"] == "s1"] == ["browser_down"]
+
+
+def test_a_resize_rereise_whose_orphan_stop_fails_is_an_error_not_an_up(tmp_path, monkeypatch):
+    """The success-path re-raise, raced by a release whose orphan stop
+    then fails: no up, no down (the fresh stack may still be up), and a
+    browser error — a failed stop is not a keep and not a success."""
+    lc = _make_lc(tmp_path, monkeypatch)
+    _add_browser_row(lc)
+    _identity(monkeypatch)
+    _stopper(monkeypatch)
+
+    async def fake_resize(p, width, height):
+        lc.cfg.registry.upsert_session("s1", slot="slot1", state=FREE, capabilities=BROWSER_CAPS)
+        return {"width": width, "height": height, "windowState": "normal",
+                "screen": None, "restarted": True}
+
+    monkeypatch.setattr(lcmod.browser_pool, "resize", fake_resize)
+
+    attempts: list[str] = []
+
+    async def boom_stop_locked(p):
+        attempts.append(p.slot)
+        raise RuntimeError("uid kill failed")
+
+    monkeypatch.setattr(lcmod.browser_pool, "stop_locked", boom_stop_locked)
+
+    async def scenario():
+        with pytest.raises(BrowserError):
+            await lc.browser_resize("s1", 100, 100, False)
+
+    asyncio.run(scenario())
+    assert attempts == ["slot1"], "the orphan stop was attempted"
+    assert [e["kind"] for e in lc.events.items() if e["session_id"] == "s1"] == [], \
+        "a failed stop announces neither up nor down"
 
 
 def test_no_browser_raise_during_shutdown(tmp_path, monkeypatch):

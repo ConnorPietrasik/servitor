@@ -681,6 +681,14 @@ class Lifecycle:
         p = self.browser_plan(row)
         out = await browser_pool.ensure_started(p)
         if out["started"]:
+            # a release can land inside the spawn window (Xvfb/chromium/x11vnc
+            # take seconds, and step 3's uid kill is one-shot): the stack that
+            # just came up is an orphan unless a live session still owns the
+            # slot. The reap refuses a terminal caller (stopping the orphan
+            # first when no live browser owner keeps it) and errors when
+            # that stop fails — announce an up only for a stack that is
+            # still the caller's.
+            await self._reap_raced_browser(session_id)
             self.events.add(session_id, "browser_up", f"cdp={p.cdp_port}")
         return out
 
@@ -746,9 +754,29 @@ class Lifecycle:
             # UI showing a browser that is gone
             self.events.add(session_id, "browser_down", "display resized")
             if e.started:
+                # the re-raised stack is up, so it is a raise like
+                # browser_ensure's: a release that landed in the spawn
+                # window already killed the uid — reap it or keep it for a
+                # live owner before announcing the up. A refusal propagates
+                # as-is: the down above is the only down for this teardown,
+                # never a second one.
+                await self._reap_raced_browser(session_id)
                 self.events.add(session_id, "browser_up", f"{width}x{height}")
             raise
         if out["restarted"]:
+            # the re-raise is a raise like browser_ensure's: a release that
+            # landed in the ~20s spawn window already killed the uid, so the
+            # fresh stack is an orphan unless a live session still owns the
+            # slot. Reap it before announcing an up that is already down.
+            try:
+                await self._reap_raced_browser(session_id)
+            except SessionNotResumable:
+                # reaped (or kept for a live browser successor) but the
+                # caller is terminal: one down for the teardown, then
+                # refuse. A stop failure (BrowserError) propagates without
+                # a down — the fresh stack may still be up.
+                self.events.add(session_id, "browser_down", "session released")
+                raise
             self.events.add(session_id, "browser_down", "display resized")
             self.events.add(session_id, "browser_up", f"{width}x{height}")
         return out
@@ -1610,37 +1638,75 @@ class Lifecycle:
         task.add_done_callback(self._browser_raises.discard)
 
     async def _raise_browser_work(self, session_id: str) -> None:
+        # browser_ensure owns the release-race reap now (a stack that came up
+        # against a slot already killed is stopped there); this is only the
+        # fire-and-forget wrapper around it — a failure is a log line, never
+        # a raise out of the task.
         try:
-            out = await self.browser_ensure(session_id)
+            await self.browser_ensure(session_id)
         except Exception as exc:
             log.info("browser of %s did not come up with its session: %s",
                      session_id, exc)
-            return
-        if not out.get("started"):
-            return
+
+    async def _reap_raced_browser(self, session_id: str) -> None:
+        """The release-race guard for a browser that just came up: a release
+        that raced the start already killed the uid, so the stack this start
+        produced is an orphan unless a live session still owns the slot.
+        Returns normally only when the caller may announce the stack up
+        (the caller is live and a live browser owner holds the slot).
+        A terminal caller is refused with ``SessionNotResumable`` — the
+        stack is stopped first when no live browser owner keeps it, and
+        kept (never stopped) when a browser successor holds the slot, but
+        a kept successor's stack is not the caller's success. A failed
+        orphan stop is a ``BrowserError``, never a keep.
+
+        Every raise path funnels through here — the human POST /browser, the
+        fire-and-forget auto-raise, the restore tick and a resize re-raise —
+        so no spawn path can leak a stack onto a slot that is already swept
+        clean and handed on. A browser successor on the SAME slot keeps the
+        stack (same profile, same ports: it IS the successor's browser); a
+        plain successor, or one already releasing, would have no browser to
+        keep it and no API to stop it, so only a live browser owner keeps it.
+        The check and the kill run under the slot's start lock: a successor's
+        browser can only come up while holding it, and its row lands before
+        its spawn, so "no live browser owner" here cannot mean "a successor is
+        starting" — the stop matches by uid plus profile, and a browser
+        successor shares both."""
         row = self.cfg.registry.get(session_id)
         if row is None:
-            return
-        # a release that raced the raise already killed the uid: the browser
-        # this task just started is an orphan unless a live BROWSER session
-        # owns the slot now. A browser successor on the SAME slot keeps it
-        # (same profile, same ports: it IS the successor's browser); a plain
-        # successor, or one already releasing, would have no browser to keep
-        # it and no API to stop it, so only a live browser owner keeps it.
-        # The check and the kill run under the slot's start lock: a
-        # successor's browser can only come up while holding it, and its row
-        # lands before its spawn, so "no live browser owner" here cannot mean
-        # "a successor is starting" — the stop matches by uid plus profile,
-        # and a browser successor shares both
+            raise SessionNotResumable(session_id, "GONE")
         async with browser_pool.start_lock(row.slot):
+            caller = self.cfg.registry.get(session_id)
+            if caller is None:
+                raise SessionNotResumable(session_id, "GONE")
             owner = self.cfg.registry.session_for_slot(row.slot)
-            if (owner is None or not owner.browser
-                    or owner.state not in (ALLOCATED, LIVE)):
-                try:
-                    # the lock is already held: the un-locked core
-                    await browser_pool.stop_locked(self.browser_plan(row))
-                except Exception:
-                    log.warning("orphaned browser of %s not stopped", session_id)
+            if (owner is not None and owner.browser
+                    and owner.state in (ALLOCATED, LIVE)):
+                # A live browser owner keeps the stack — but only the
+                # owner's own call may report it up.
+                if caller.state not in (ALLOCATED, LIVE):
+                    raise SessionNotResumable(session_id, caller.state)
+                return
+            # No live browser owner: an orphan. Stop it, and treat a
+            # failed stop as an error, not as a keep.
+            try:
+                # the lock is already held: the un-locked core
+                await browser_pool.stop_locked(self.browser_plan(caller))
+            except Exception as exc:
+                log.warning("orphaned browser of %s not stopped", session_id)
+                raise browser_pool.BrowserError(
+                    f"orphaned browser of {session_id} not stopped: {exc}"
+                ) from exc
+            if caller.state not in (ALLOCATED, LIVE):
+                raise SessionNotResumable(session_id, caller.state)
+            # Caller live but no live browser owner (a non-browser or
+            # releasing successor holds the slot): the stack is stopped,
+            # so the browser is not up — a browser failure, not a
+            # terminal row.
+            raise browser_pool.BrowserError(
+                f"{session_id}: browser stopped — no live browser owner "
+                "holds the slot"
+            )
 
     async def _drop_live_entry(self, session_id: str, live: Live) -> None:
         """Unpublish a Live the abandoning flow published (discarded
