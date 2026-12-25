@@ -977,10 +977,11 @@ async def test_the_profile_footprint_is_walked_once_per_window(state, monkeypatc
     # an explicit wipe recomputes exactly (it is the deletion's report, not the meter)
     out = await browser_mod.wipe_area(p)
     assert out["wiped"] is True and out["files"] == 1
-    # and the cache does not hand a wiped profile back as if it stood
-    monkeypatch.setattr(browser_mod, "_footprint_cache", {})
+    # and it takes the meter with it: the cache above is still warm from the
+    # walk, so a wiped profile must not come back as files that no longer stand
     st = await browser_mod.status(p, wanted=True)
     assert st["profile"]["exists"] is False
+    assert st["profile"]["files"] == 0 and st["profile"]["bytes"] == 0
 
 
 # ---- resize: live inside the framebuffer, restart past it ----------------- #

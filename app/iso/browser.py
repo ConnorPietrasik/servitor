@@ -1084,9 +1084,13 @@ async def wipe_area(p: BrowserPlan) -> dict:
             f"{p.cdp_url} is still answering — stop the browser before wiping its profile"
         )
     if not os.path.isdir(p.area):
+        _footprint_forget(p.area)  # gone by other means: no meter may outlive it
         return {"wiped": False, "files": 0, "bytes": 0, "path": p.area}
     files, size = await asyncio.to_thread(_tree_footprint, p.area)
     await asyncio.to_thread(shutil.rmtree, p.area)  # root removes what the slot owns
+    # after the rmtree, not before: a status walking the area mid-delete would
+    # cache a partial count and sit out the TTL with it
+    _footprint_forget(p.area)
     return {"wiped": True, "files": files, "bytes": size, "path": p.area}
 
 
@@ -1107,9 +1111,18 @@ def _tree_footprint(root: str) -> tuple[int, int]:
 #: short window pay it once. Only an existing dir is cached — a profile that
 #: does not exist yet (the browser has not seeded it) must show up on the next
 #: call, not sit out the TTL as an empty one. The wipe recomputes exactly on
-#: the way out, so the deletion's report is never the meter.
+#: the way out, so the deletion's report is never the meter — and forgets the
+#: area, so the next status is not the pre-wipe one beside ``exists: false``.
 _FOOTPRINT_TTL_SEC = 30.0
 _footprint_cache: dict[str, tuple[float, int, int]] = {}
+
+
+def _footprint_forget(root: str) -> None:
+    """Drop every cached meter at or under a path. A TTL entry outlives the tree
+    it measured; only the wipe deletes one, and it must not hand the meter back
+    as if the files stood."""
+    for key in [k for k in _footprint_cache if k == root or k.startswith(root + "/")]:
+        del _footprint_cache[key]
 
 
 def _footprint_cached(path: str) -> tuple[int, int]:
