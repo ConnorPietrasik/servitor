@@ -10,7 +10,7 @@ from __future__ import annotations
 import pwd
 from dataclasses import dataclass
 
-from app.iso.layout import SLOT_HOME, SLOT_NAMES
+from app.iso.layout import SLOT_HOME
 
 
 class NoFreeSlot(RuntimeError):
@@ -69,8 +69,13 @@ class SlotPool:
     source of session truth); this is the in-process view iso code works
     against, rebuilt from the registry at boot."""
 
-    def __init__(self, names: tuple[str, ...] | None = None) -> None:
-        self.slots: dict[str, Slot] = {n: discover_slot(n) for n in (names or SLOT_NAMES)}
+    def __init__(self, names: tuple[str, ...]) -> None:
+        # no default here on purpose: the pool's size is the caller's choice
+        # (the CLI's --slots), and an explicitly emptied selection must be an
+        # error, not a silent widening back to the full pool
+        if not names:
+            raise ValueError("slot pool must name at least one slot")
+        self.slots: dict[str, Slot] = {n: discover_slot(n) for n in names}
 
     def get(self, name: str) -> Slot:
         return self.slots[name]

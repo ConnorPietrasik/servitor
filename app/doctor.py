@@ -44,6 +44,7 @@ from app.iso import mounts as M
 from app.iso.layout import (
     CONTEXT_FILE_NAMES,
     PROJECT_DIR_NAME,
+    SLOT_NAMES,
     STATE_AREAS,
     SYSTEM_PROMPT_NAMES,
     SessionMountPaths,
@@ -1829,7 +1830,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--gen-base-url", default=_dep["SERVITOR_GEN_BASE_URL"],
                    help="the panel machine gen surface (default: SERVITOR_GEN_BASE_URL; "
                         "empty = media gen disabled)")
-    p.add_argument("--slots", default=",".join(f"slot{i}" for i in range(1, 17)))
+    p.add_argument("--slots", default=",".join(SLOT_NAMES))
     p.add_argument("--probe-slot", default=None,
                    help="slot for the no-prompt spawn probe (default: the image's "
                         "dedicated slot0 — outside --slots, which the app's pool owns)")

@@ -114,3 +114,29 @@ def test_no_free_slot_message_names_the_policy():
     with pytest.raises(NoFreeSlot) as ei:
         pool.allocate("sess-c")
     assert "oldest non-stable" in str(ei.value)
+
+
+def test_an_emptied_selection_is_an_error_not_the_whole_pool():
+    """``--slots ""`` must not silently mean all 16. The pool's size is the
+    caller's choice, so an empty selection is a bad flag — widening it would
+    hand the app every slot the operator excluded."""
+    with pytest.raises(ValueError, match="at least one slot"):
+        SlotPool(())
+    # the full pool stays reachable, but only by naming it
+    assert len(SlotPool(SLOT_NAMES).slots) == len(SLOT_NAMES)
+
+
+def test_parse_args_rejects_an_explicitly_emptied_slots(tmp_path):
+    """The rejection lands in argparse, before ensure_golden/_stage_config
+    touch any state."""
+    from app.main import parse_args
+
+    base = ["--state", str(tmp_path), "--config-src", str(tmp_path / "cfg"),
+            "--pi-node", "/usr/bin/node", "--pi-cli", "/x/cli.js"]
+    for bad in ("", " , , "):
+        with pytest.raises(SystemExit):
+            parse_args(base + ["--slots", bad])
+    # a real selection normalises to a tuple, whitespace stripped
+    assert parse_args(base + ["--slots", " slot1 , slot2 "]).slots == ("slot1", "slot2")
+    # the default is still the full pool
+    assert parse_args(base).slots == SLOT_NAMES

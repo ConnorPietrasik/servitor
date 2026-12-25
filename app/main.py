@@ -40,7 +40,7 @@ from app import caps
 from app.env import ConfigError, deployment_env, deployment_ints, drain_grace_secs
 from app.iso.browser import BrowserPorts, ensure_golden
 from app.iso.configswap import active_version, next_version, require_active_dir, stage_and_swap
-from app.iso.layout import state_paths
+from app.iso.layout import SLOT_NAMES, state_paths
 from app.iso.slots import SlotPool
 from app.lifecycle import Lifecycle, LifecycleConfig, PiInstall
 from app.registry import Registry
@@ -94,7 +94,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--gen-base-url", default=_dep["SERVITOR_GEN_BASE_URL"],
                    help="the panel machine gen surface (default: SERVITOR_GEN_BASE_URL; "
                         "None/empty = media gen disabled)")
-    p.add_argument("--slots", default=",".join(f"slot{i}" for i in range(1, 17)))
+    p.add_argument("--slots", default=",".join(SLOT_NAMES))
     p.add_argument("--api-key-env", default="OMNISSIAH_API_KEY")
     p.add_argument("--exa-key-env", default="EXA_API_KEY")
     p.add_argument("--idle-kill-sec", type=float, default=3600.0)
@@ -116,6 +116,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     args = p.parse_args(argv)
     if not args.pi_node or not args.pi_cli:
         p.error("--pi-node and --pi-cli required (CLI or SERVITOR_PI_NODE_BIN/SERVITOR_PI_CLI_JS)")
+    # normalise here, not where the pool is built: an emptied selection must
+    # die before ensure_golden/_stage_config have touched any state
+    args.slots = tuple(s.strip() for s in args.slots.split(",") if s.strip())
+    if not args.slots:
+        p.error("--slots must name at least one slot (comma-separated)")
     if not args.baseline_ext:
         # the image-bundled extensions ARE the baseline: without this
         # fallback every spawn's own -e mounts are reported as drift (the
@@ -144,7 +149,7 @@ class App:
         if staged:
             log.info("staged config version %s at boot", staged)
         self.registry = Registry(args.registry or f"{args.state}/registry.db")
-        self.pool = SlotPool(tuple(s.strip() for s in args.slots.split(",") if s.strip()))
+        self.pool = SlotPool(args.slots)
         self.delivery = Delivery(args.state)
         self.lc = Lifecycle(
             LifecycleConfig(
