@@ -565,6 +565,12 @@ async def _ensure_started(p: BrowserPlan, *, screen: tuple[int, int] | None = No
         xvfb = await _spawn(p, [
             _which("Xvfb"), p.display_arg, "-screen", "0",
             geometry_str(geometry),
+            # Xvfb initializes its RandR CRTC from the 1280x1024 default
+            # before `-screen` is parsed, and the pointer is confined to
+            # the CRTC's mode: without this, every click past 1280x1024
+            # clamps there no matter what framebuffer was asked for.
+            # `-crtcs` re-seats the CRTC at the screen size.
+            "-crtcs", f"1@{geometry[0]}x{geometry[1]}",
             "-nolisten", "tcp", "-auth", p.xauth,
         ], log_file)
         procs.append(xvfb)

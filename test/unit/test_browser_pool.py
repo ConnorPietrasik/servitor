@@ -1715,6 +1715,9 @@ async def test_ensure_started_starts_at_the_requested_geometry(state, monkeypatc
     assert (await browser_mod.ensure_started(p, screen=(2560, 1440)))["started"] is True
     xvfb_argv = next(a for a in spawned if Path(a[0]).name == "Xvfb")
     assert "2560x1440x24" in xvfb_argv
+    # the CRTC must be seated at the screen size, or Xvfb leaves it at
+    # the 1280x1024 default and the pointer clamps there
+    assert xvfb_argv[xvfb_argv.index("-crtcs") + 1] == "1@2560x1440"
     assert browser_mod._STATE["rz6"].screen == (2560, 1440)
 
 
