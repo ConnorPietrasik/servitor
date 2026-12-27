@@ -40,8 +40,22 @@
             "text",
             "image"
           ],
-          "contextWindow": 500000,
-          "maxTokens": 500000
+          "contextWindow": 350000,
+          "maxTokens": 350000,
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "xhigh": "xhigh"
+          }
+        },
+        {
+          "id": "Muse-Glimmer-1.5-30B",
+          "name": "Muse-Glimmer-1.5-30B @ tp2",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 350000,
+          "maxTokens": 350000
         }
       ]
     },
@@ -67,8 +81,22 @@
             "text",
             "image"
           ],
-          "contextWindow": 500000,
-          "maxTokens": 500000
+          "contextWindow": 350000,
+          "maxTokens": 350000,
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "xhigh": "xhigh"
+          }
+        },
+        {
+          "id": "Muse-Glimmer-1.5-30B",
+          "name": "Muse-Glimmer-1.5-30B @ tp2-1",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 350000,
+          "maxTokens": 350000
         }
       ]
     },
@@ -94,8 +122,39 @@
             "text",
             "image"
           ],
-          "contextWindow": 500000,
-          "maxTokens": 500000
+          "contextWindow": 350000,
+          "maxTokens": 350000,
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "xhigh": "xhigh"
+          }
+        },
+        {
+          "id": "Muse-Glimmer-1.5-30B",
+          "name": "Muse-Glimmer-1.5-30B @ tp2-2",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 350000,
+          "maxTokens": 350000
+        }
+      ]
+    },
+    "omnissiah-tp4": {
+      "baseUrl": "https://tp4.pietrasik.top/v1",
+      "api": "openai-completions",
+      "apiKey": "$OMNISSIAH_API_KEY",
+      "models": [
+        {
+          "id": "Qwen3.8-Flash-Next",
+          "name": "Qwen3.8-Flash-Next",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 250000,
+          "maxTokens": 200000
         }
       ]
     },
@@ -123,23 +182,6 @@
           ],
           "contextWindow": 100000,
           "maxTokens": 100000
-        }
-      ]
-    },
-    "omnissiah-tp4": {
-      "baseUrl": "https://tp4.pietrasik.top/v1",
-      "api": "openai-completions",
-      "apiKey": "$OMNISSIAH_API_KEY",
-      "models": [
-        {
-          "id": "Qwen3.8-Flash-Next",
-          "name": "Qwen3.8-Flash-Next",
-          "input": [
-            "text",
-            "image"
-          ],
-          "contextWindow": 250000,
-          "maxTokens": 200000
         }
       ]
     }

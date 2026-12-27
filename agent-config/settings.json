@@ -1,6 +1,7 @@
 {
   "defaultProvider": "omnissiah",
   "defaultModel": "default",
+  "defaultThinkingLevel": "high",
   "defaultTools": [
     "read",
     "bash",
