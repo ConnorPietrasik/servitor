@@ -42,7 +42,8 @@ export default function NewSession({ caps, busy, error, onCreate, onSave, onDele
   const [newTitle, setNewTitle] = useState("");
   const [askDel, setAskDel] = useState<string | null>(null);
 
-  // the same closure the server applies: an atom brings what it requires
+  // UI convenience: pull required atoms into the draft; the server's closure
+  // verifies completeness and refuses a missing dependency, never expands it
   const withDeps = (ids: string[]) => {
     const out = new Set<string>();
     const add = (id: string) => {

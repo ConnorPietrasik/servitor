@@ -156,7 +156,7 @@ The list with rationale is DESIGN.md. The ones that bite code changes:
 | path | what |
 |---|---|
 | `app/` | the guest-side app: `api/` (FastAPI, SSE, transcript, browser viewer WS), `iso/` (mounts, slots, spawn, sweep, release, config swap, model catalog, per-slot browser pool), `rpc/` (pi driver, framer, launch), `delivery/` (staging→blob store, keep shelf, library save, file watch, byte meters), `lifecycle.py`, `registry.py`, `caps.py` (the capability interpreter), `learn.py` (the learning queue), `doctor.py` |
-| `ui/` | chat UI (React 18 / Vite / TS), static, served by the app same-port; `/api`, `/panel`, `/healthz` same-origin |
+| `ui/` | chat UI (React 18 / Vite / TS), static, served by the app same-port: phone UI at `/`, desktop console at `/desktop`, demo/screenshot harness in `ui/demo/`; `/api`, `/panel`, `/healthz` same-origin |
 | `agent-config/` | system prompt, model config, skills, `capabilities.json` (the capability catalogue and shipped presets) — synced **read-only** to the guest, spawn-time only |
 | `lib/` | durable human-curated library — synced RO to the agent, never agent-writable, never GC'd |
 | `deploy/` | guest image build, systemd units, firewall, `sync.sh`/`update.sh`/`doctor.sh`, `venv_contract.py` (the venv-record gate), portcullis install/runbook |

@@ -23,6 +23,7 @@ export function BrowserPanel({
   onLinked,
   onClose,
   onClearHandoff,
+  showIdle = false,
 }: {
   sid: string;
   tick: number; // bumped by the session stream on browser_up/down/handoff
@@ -34,6 +35,9 @@ export function BrowserPanel({
   // a picture of what already fills the tab
   onClose: () => void;
   onClearHandoff: () => void;
+  // browser tab (both shells): when the browser is up but no viewer is
+  // linked, show a prompt in the empty stage instead of a blank pane
+  showIdle?: boolean;
 }) {
   const [status, setStatus] = useState<BrowserStatus | null>(null);
   const [phase, setPhase] = useState<Phase>("loading");
@@ -459,6 +463,17 @@ export function BrowserPanel({
           <button className="btn primary" onClick={() => void start()}>
             start browser
           </button>
+        </div>
+      )}
+      {s && s.up && showIdle && phase !== "linked" && (
+        <div className="browser-empty browser-idle">
+          <p>
+            The browser is up on {s.slot}&rsquo;s display
+            {s.window ? ` — window ${s.window.width}×${s.window.height}` : ""}
+            {s.screen ? `, display ${s.screen.width}×${s.screen.height}` : ""}.
+            Take control to view the live screen; the viewer pipe opens only
+            while you are looking.
+          </p>
         </div>
       )}
 

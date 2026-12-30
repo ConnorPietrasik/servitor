@@ -239,7 +239,7 @@ rm -rf "$WORK/disk/opt/servitor/app.previous" \
 # postinstall is blocked on current npm) and the build is still correct,
 # because esbuild ships its binary as the @esbuild/<platform> optional
 # dependency. What is load-bearing is the artifact, so the finished dist is
-# certified — a dist whose index.html points at missing assets is a 200 and a
+# certified — a dist whose page points at missing assets is a 200 and a
 # black screen, and a dist-less image is a 404 behind the gate with nothing
 # saying why. sync.sh keeps it current on the guest for UI-only changes (no
 # image rebuild).
@@ -702,6 +702,7 @@ want_grep /etc/servitor/servitor.env "^SERVITOR_PI_WRITE_PROSE_DIR=/opt/pi-ext/p
 want_file /opt/servitor/app/.venv/bin/python "the unit's interpreter is gone"
 want_file /usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js "SERVITOR_PI_CLI_JS points at nothing: every spawn fails"
 want_file /opt/servitor/app/ui/dist/index.html "a UI-less image is a 404 behind the gate, with nothing saying why"
+want_file /opt/servitor/app/ui/dist/desktop.html "the desktop console page is missing from the image"
 want_file /opt/servitor/agent-config/SYSTEM.md "first-boot config staging has no source"
 # the browser stack the app supervises per slot: a session created with a
 # browser cannot start one the image never shipped, and a viewer that is missing

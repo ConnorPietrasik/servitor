@@ -206,10 +206,10 @@ fi
 # rebuilt and the cached path alike — a truncated dist left by an interrupted
 # build would otherwise be content-hashed and pushed as truth. The app serves
 # the dist on the same port; a UI-only change deploys here without an image
-# rebuild. (The stamp is excluded from the source hash — it is the hash's
-# output.)
-UI_SRC_SHA="$(cd "$REPO/ui" && find . -type f -not -path './node_modules/*' -not -path './dist/*' -not -path './.ui-src-sha' | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)"
-if [[ ! -f "$REPO/ui/dist/index.html" || "$(cat "$REPO/ui/.ui-src-sha" 2>/dev/null || true)" != "$UI_SRC_SHA" ]]; then
+# rebuild. (The stamp and the demo/test trees are excluded from the source
+# hash: only build inputs trigger a rebuild; the stamp is the hash's output.)
+UI_SRC_SHA="$(cd "$REPO/ui" && find . -type f -not -path './node_modules/*' -not -path './dist/*' -not -path './demo/*' -not -path './test/*' -not -path './.ui-src-sha' | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1)"
+if [[ ! -f "$REPO/ui/dist/index.html" || ! -f "$REPO/ui/dist/desktop.html" || "$(cat "$REPO/ui/.ui-src-sha" 2>/dev/null || true)" != "$UI_SRC_SHA" ]]; then
   echo "sync: building ui (vite)…"
   ( cd "$REPO/ui" && npm ci --no-audit --no-fund >/dev/null && npm run build >/dev/null ) \
     || { echo "ui build failed (npm ci + npm run build in $REPO/ui)" >&2; exit 1; }

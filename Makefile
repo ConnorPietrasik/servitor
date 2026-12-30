@@ -33,7 +33,7 @@ VENV_STAMP := .venv/.stamp_$(PYVER)
 # the keys out of the tracked tree and out from under concurrent runs.
 ENV_LOAD := if [ -f .env ]; then set -a; tmp=$$(mktemp); grep -E '^[A-Za-z_][A-Za-z0-9_]*=' ./.env > "$$tmp"; . "$$tmp"; rm -f "$$tmp"; set +a; fi
 
-.PHONY: venv check check-ui test test-ui test-stage2 sandbox-smoke openapi guest sync pull update doctor deploy
+.PHONY: venv check check-ui test test-ui test-stage2 sandbox-smoke openapi guest sync pull update doctor deploy demo demo-shots
 
 $(VENV_STAMP): pyproject.toml
 	$(PY_BOOT) -m venv .venv
@@ -137,3 +137,17 @@ deploy:
 	@echo "  this repo:    deploy/portcullis/INSTALL.md (host work, .env, image,"
 	@echo "                state disk, domain, first sync, portcullis merge, verify)"
 	@echo "  portcullis:   docs/RUNBOOK.md (Servitor agent VM section)"
+
+## UI demo: build ui/dist, then serve mock fixtures on DEMO_PORT (default
+## 8472) so the phone UI (/) and desktop console (/desktop) can be opened
+## and reviewed without a guest, VM, or pi process.
+demo:
+	cd ui && if [ ! -x node_modules/.bin/vite ] || [ ! -x node_modules/.bin/tsc ]; then npm ci --no-audit --no-fund; fi && npm run --silent build >/dev/null && node demo/mock-server.mjs
+
+## screenshot harness: headless Chromium over CDP captures the desktop
+## console at 1920×1080 and the phone UI at 390×844 into
+## ui/demo/screenshots/ (or OUT=…). Rebuilds first so shots never come from
+## a stale dist.
+demo-shots:
+	cd ui && if [ ! -x node_modules/.bin/vite ] || [ ! -x node_modules/.bin/tsc ]; then npm ci --no-audit --no-fund; fi && npm run --silent build >/dev/null
+	node ui/demo/screenshot.mjs $(if $(OUT),--out "$(OUT)",)

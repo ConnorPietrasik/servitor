@@ -102,8 +102,9 @@ never is.** Each session's pi runs as a **slot uid** from a static pool of
   MOVES it — the copy under the old host is dropped in the same call — so the
   library never holds a fact that no queue row claims.
 
-- **The UI pays for change, not for waiting.** No route is polled:
-  file deltas and lifecycle events ride the existing SSE streams,
+- **The UI pays for change, not for waiting.** No route is polled (the
+  phone UI at `/` and desktop console at `/desktop` are two shells over
+  the same dist): file deltas and lifecycle events ride the existing SSE streams,
   listings are ETag'd, sha/MIME are per-version caches. It pays for
   content only while it shows it: thinking text, tool bodies, and the
   compaction summary arrive only for a subscriber that named them

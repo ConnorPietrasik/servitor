@@ -38,22 +38,41 @@ async function jdelete<T>(path: string): Promise<T> {
   return unwrap<T>(path, await fetch(path, { method: "DELETE" }));
 }
 
-async function unwrap<T>(path: string, r: Response): Promise<T> {
-  if (!r.ok) {
-    let detail = `${r.status}`;
-    try {
-      detail = (await r.json()).detail ?? detail;
-    } catch {
-      /* non-JSON */
-    }
-    throw new Error(`${path} -> ${detail}`);
+async function errorDetail(r: Response): Promise<string> {
+  let detail = `${r.status}`;
+  try {
+    const j = (await r.json()) as { detail?: unknown };
+    if (typeof j?.detail === "string") detail = j.detail;
+    else if (j?.detail !== undefined) detail = JSON.stringify(j.detail);
+  } catch {
+    /* non-JSON */
   }
+  return detail;
+}
+
+async function unwrap<T>(path: string, r: Response): Promise<T> {
+  if (!r.ok) throw new Error(`${path} -> ${await errorDetail(r)}`);
   return (await r.json()) as T;
 }
 
 // ---- sessions ----
-export const listSessions = () =>
-  jget<{ sessions: SessionRow[] }>("/api/v1/sessions");
+// The session list is one ETag'd body: a revalidation that comes back
+// unchanged costs ~200 bytes, not the whole list.
+let sessionsEtag = "";
+let sessionsRows: SessionRow[] = [];
+export async function listSessions(): Promise<{ sessions: SessionRow[] }> {
+  const headers: Record<string, string> = {};
+  if (sessionsEtag) headers["if-none-match"] = sessionsEtag;
+  const r = await fetch("/api/v1/sessions", { headers });
+  // A 304 is only an answer when a cached listing exists; without one it
+  // would silently stand in for an empty list.
+  if (r.status === 304 && sessionsEtag) return { sessions: sessionsRows };
+  if (!r.ok) throw new Error(`/sessions -> ${await errorDetail(r)}`);
+  const data = (await r.json()) as { sessions: SessionRow[] };
+  sessionsEtag = r.headers.get("etag") ?? "";
+  sessionsRows = data.sessions;
+  return data;
+}
 export const getSession = (sid: string) => jget<SessionRow>(`/api/v1/sessions/${sid}`);
 
 /** Start a session with a capability grant: a `preset`, an explicit
@@ -186,7 +205,8 @@ export const setFramesWanted = (on: boolean) => {
   }
 };
 export const releaseSession = (sid: string, reason = "user close") =>
-  jpost<{ released: boolean; quarantined: boolean; errors: string[] }>(
+  jpost<{ released: boolean; quarantined: boolean; errors: string[];
+    config_pruned: string[] }>(
     `/api/v1/sessions/${sid}/release`,
     { reason },
   );
@@ -321,7 +341,7 @@ export async function listFiles(sid: string, force = false): Promise<FilesLoad> 
   if (cached && !force) headers["if-none-match"] = cached.etag;
   const r = await fetch(`/api/v1/sessions/${sid}/files`, { headers });
   if (r.status === 304 && cached) return { data: cached.data, notModified: true };
-  if (!r.ok) throw new Error(`/files -> ${r.status}`);
+  if (!r.ok) throw new Error(`/files -> ${await errorDetail(r)}`);
   const data = (await r.json()) as FilesResp;
   const etag = r.headers.get("etag") ?? "";
   if (etag) filesCache.set(sid, { etag, data });
@@ -440,7 +460,7 @@ export interface UploadTask {
   readonly uploadId: string;
   readonly name: string;
   sent(): number;
-  cancel(): void;
+  cancel(): Promise<void>;
 }
 
 interface PumpOpts {
@@ -465,10 +485,10 @@ async function pump(
     uploadId,
     name,
     sent: at,
-    cancel: () => {
+    cancel: async () => {
       cancelled = true;
       inflight?.abort();
-      void cancelStaged(sid, uploadId);
+      await cancelStaged(sid, uploadId);
     },
   };
   onTask?.(task);
@@ -714,8 +734,8 @@ export async function listKept(): Promise<KeptResp> {
   const headers: Record<string, string> = {};
   if (keptEtag) headers["if-none-match"] = keptEtag;
   const r = await fetch(`/api/v1/files`, { headers });
-  if (r.status === 304) return { keep: keptRows };
-  if (!r.ok) throw new Error(`/files -> ${r.status}`);
+  if (r.status === 304 && keptEtag) return { keep: keptRows };
+  if (!r.ok) throw new Error(`/files -> ${await errorDetail(r)}`);
   const data = (await r.json()) as KeptResp;
   keptEtag = r.headers.get("etag") ?? "";
   keptRows = data.keep;
@@ -771,8 +791,8 @@ export async function listLib(): Promise<LibResp> {
   const headers: Record<string, string> = {};
   if (libEtag) headers["if-none-match"] = libEtag;
   const r = await fetch(`/api/v1/files/lib`, { headers });
-  if (r.status === 304) return { lib: libRows };
-  if (!r.ok) throw new Error(`/files/lib -> ${r.status}`);
+  if (r.status === 304 && libEtag) return { lib: libRows };
+  if (!r.ok) throw new Error(`/files/lib -> ${await errorDetail(r)}`);
   const data = (await r.json()) as LibResp;
   libEtag = r.headers.get("etag") ?? "";
   libRows = data.lib;
@@ -811,7 +831,7 @@ export async function listLearnings(): Promise<LearningsResp> {
   if (learnEtag) headers["if-none-match"] = learnEtag;
   const r = await fetch("/api/v1/learnings", { headers });
   if (r.status === 304 && learnRows) return learnRows;
-  if (!r.ok) throw new Error(`/learnings -> ${r.status}`);
+  if (!r.ok) throw new Error(`/learnings -> ${await errorDetail(r)}`);
   const data = (await r.json()) as LearningsResp;
   learnEtag = r.headers.get("etag") ?? "";
   learnRows = data;
@@ -867,6 +887,94 @@ export const usage = () => jget<UsageResp>("/api/v1/usage");
 // The names list is the UI half of the GLOBAL_EVENTS contract in
 // app/lifecycle.py — make check asserts the two agree (gap is the
 // transport's resync signal, the one allowed extra).
+//
+// Subscribers share sockets: a full subscriber (the sessions list) is the
+// superset of every view, so view subscribers ride that socket locally
+// filtered instead of opening a second one; with no full subscriber, views
+// with the same kinds share one socket. When the sharing mode moves (a full
+// subscriber appears or leaves), listeners whose socket was replaced get a
+// gap so they revalidate instead of silently missing the transition.
+interface GlobalListener {
+  onEvent: SseHandler;
+  onGap: () => void;
+  view: string[] | null;
+  key: string;
+  wanted: Set<string>;
+  streamKey: string;
+}
+
+const globalListeners: GlobalListener[] = [];
+const globalStreams = new Map<string, EventSource>();
+let globalNames: string[] = [];
+const FULL_GLOBAL_KEY = "full";
+
+function globalViewKey(view: string[]): string {
+  return "view:" + [...new Set(view)].sort().join(",");
+}
+
+function bindGlobalStream(
+  key: string,
+  names: string[],
+  view: string[] | null,
+): EventSource {
+  const es = new EventSource(
+    `/api/v1/events?head=1${view ? `&kinds=${view.join(",")}` : ""}`,
+  );
+  for (const n of names) {
+    es.addEventListener(n, (ev) => {
+      const m = ev as MessageEvent;
+      const id = m.lastEventId ? parseInt(m.lastEventId, 10) : null;
+      let data: unknown = {};
+      try {
+        data = JSON.parse(m.data);
+      } catch {
+        /* keep raw */
+      }
+      for (const sub of globalListeners) {
+        if (sub.streamKey !== key) continue;
+        if (n === "gap") sub.onGap();
+        else if (sub.wanted.has(n)) sub.onEvent(n, data, id);
+      }
+    });
+  }
+  es.addEventListener("error", () => {
+    /* EventSource auto-reconnects (with Last-Event-ID); the gap
+       event is the resync signal if the ring moved on */
+  });
+  return es;
+}
+
+function reconcileGlobalStreams(): void {
+  const full = globalListeners.some((l) => l.view === null);
+  const desired = new Map<string, { names: string[]; view: string[] | null }>();
+  if (full) {
+    desired.set(FULL_GLOBAL_KEY, { names: globalNames, view: null });
+  } else {
+    for (const l of globalListeners) {
+      if (!l.view || desired.has(l.key)) continue;
+      desired.set(l.key, { names: [...l.wanted], view: l.view });
+    }
+  }
+  const lost = new Set<GlobalListener>();
+  for (const [key, es] of globalStreams) {
+    if (desired.has(key)) continue;
+    es.close();
+    globalStreams.delete(key);
+    for (const l of globalListeners)
+      if (l.streamKey === key) lost.add(l);
+  }
+  for (const [key, spec] of desired) {
+    if (!globalStreams.has(key))
+      globalStreams.set(key, bindGlobalStream(key, spec.names, spec.view));
+  }
+  const fullKey = full ? FULL_GLOBAL_KEY : null;
+  for (const l of globalListeners) {
+    const key = fullKey ?? l.key;
+    if (lost.has(l) && l.streamKey !== key) l.onGap();
+    l.streamKey = key;
+  }
+}
+
 export function subscribeGlobal(
   onEvent: SseHandler,
   onGap: () => void,
@@ -881,7 +989,7 @@ export function subscribeGlobal(
   // pay the wire bytes for the rest. The names list below stays the FULL
   // contract set — make check pairs it with GLOBAL_EVENTS; a view is a
   // subset, never a rename.
-  const view = kinds && kinds.length > 0 ? kinds : undefined;
+  const view = kinds && kinds.length > 0 ? [...kinds] : null;
   const names = [
     "started",
     "release_start",
@@ -913,13 +1021,27 @@ export function subscribeGlobal(
     "update_restarted",
     "gap",
   ];
-  const wanted = view
-    ? names.filter((n) => n === "gap" || view.includes(n))
-    : names;
-  const es = new EventSource(
-    `/api/v1/events?head=1${view ? `&kinds=${view.join(",")}` : ""}`,
+  globalNames = names;
+  const wanted = new Set(
+    view ? names.filter((n) => n === "gap" || view.includes(n)) : names,
   );
-  return _bind(es, wanted, onEvent, onGap);
+  const key = view ? globalViewKey(view) : FULL_GLOBAL_KEY;
+  const sub: GlobalListener = {
+    onEvent,
+    onGap,
+    view,
+    key,
+    wanted,
+    streamKey: "",
+  };
+  globalListeners.push(sub);
+  reconcileGlobalStreams();
+  return () => {
+    const i = globalListeners.indexOf(sub);
+    if (i < 0) return;
+    globalListeners.splice(i, 1);
+    reconcileGlobalStreams();
+  };
 }
 
 function _bind(

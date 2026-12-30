@@ -70,7 +70,7 @@ function groupUploads(rows: UploadRow[]): Dir[] {
         mtime: u.ts,
         sha256: u.sha256,
         mime: u.mime,
-      })),
+      })).sort((a, b) => b.mtime - a.mtime),
     }))
     .sort((a, b) => (a.path === "" ? -1 : b.path === "" ? 1 : a.path.localeCompare(b.path)));
 }

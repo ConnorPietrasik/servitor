@@ -76,7 +76,7 @@ is [DESIGN.md](DESIGN.md). The ones that shape everything else:
 | path | what |
 |---|---|
 | `app/` | the guest-side app: API, lifecycle, isolation core, pi rpc driver, delivery (blob store, keep shelf, library save, file watch, byte meters), doctor |
-| `ui/` | chat UI (React/Vite, static, served by the app on the same port) |
+| `ui/` | chat UI (React/Vite, static, served by the app on the same port): phone-first UI at `/`, separate desktop console at `/desktop`; demo/screenshot harness in `ui/demo/` |
 | `agent-config/` | agent system prompt, model config, skills, `capabilities.json` (the capability catalogue) — synced read-only |
 | `lib/` | durable human-curated library — synced read-only to the agent, mounted RO in the workdir of every session granted the library; the UI can save an outbox/upload file there, and it holds the accepted learning ledgers (`lib/jobs/apply/learnings/`, app-written, never repo-pushed) |
 | `deploy/` | guest image build, systemd units, firewall, sync/update/doctor, portcullis install |
@@ -93,6 +93,8 @@ make check             # contract + python lint + UI type-check (loud-skips
                        # the UI step without ui/node_modules)
 make test              # unit + conformance vs the mock router
                        # (conformance loud-skips without root)
+make demo              # mock-fixture UI review server (phone + desktop)
+make demo-shots        # headless screenshots at 1920×1080 / 390×844
 ```
 
 The root suites run on the server (the host the VM lives on):

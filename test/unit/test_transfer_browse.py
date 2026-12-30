@@ -469,6 +469,14 @@ def test_a_client_disconnect_mid_body_is_a_499_not_a_500(tmp_path, monkeypatch):
     from starlette.requests import ClientDisconnect
 
     client, app_state, _root = make_client(tmp_path)
+    invalidated: list[int] = []
+    real_invalidate = app_state.lc.usage.invalidate
+
+    def _spy_invalidate():
+        invalidated.append(1)
+        real_invalidate()
+
+    monkeypatch.setattr(app_state.lc.usage, "invalidate", _spy_invalidate)
 
     async def _disc(self, upload_id, offset, aiter):
         raise ClientDisconnect()
@@ -489,6 +497,33 @@ def test_a_client_disconnect_mid_body_is_a_499_not_a_500(tmp_path, monkeypatch):
     assert body["upload_id"] == "0" * 32
     assert body["offset"] == 0
     assert body["resume"].endswith("chunk?offset=0")
+    # both dropped-body paths settled the meter: the landed bytes stay
+    # staged, and the human's held number must see them now
+    assert len(invalidated) == 2
+
+
+
+def test_a_successful_staged_chunk_does_not_re_walk_the_meter(tmp_path, monkeypatch):
+    """A chunk landing is a meter change, but re-walking the whole state
+    volume on every MiB is the heavy hammer: create and complete settle the
+    number, and the meter's own TTL bound covers the upload in between."""
+    client, app_state, _root = make_client(tmp_path)
+    invalidated: list[int] = []
+    real_invalidate = app_state.lc.usage.invalidate
+
+    def _spy_invalidate():
+        invalidated.append(1)
+        real_invalidate()
+
+    monkeypatch.setattr(app_state.lc.usage, "invalidate", _spy_invalidate)
+    uid = _stage(client)
+    assert len(invalidated) == 1  # the create opened a staging row
+    r = _put(client, uid, 0, b"chunk")
+    assert r.status_code == 200, r.text
+    assert len(invalidated) == 1  # the chunk leaves the cached meter alone
+    r = client.post(f"/api/v1/sessions/s1/staged/{uid}/complete")
+    assert r.status_code == 201, r.text
+    assert len(invalidated) == 2  # complete delivers and settles the meter
 
 
 

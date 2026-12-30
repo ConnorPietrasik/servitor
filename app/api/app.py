@@ -1926,6 +1926,7 @@ def build_app(app_state, cfg) -> FastAPI:
             except (StagedError, OSError):
                 size = 0  # the part was swept under us; the handle is stale either way
             log.info("upload %s aborted by client disconnect at offset %d", name, size)
+            app_state.lc.usage.invalidate()
             return JSONResponse(
                 status_code=499,
                 content={
@@ -2126,6 +2127,7 @@ def build_app(app_state, cfg) -> FastAPI:
             # a name the store will refuse to land (a NUL, an all-dot name):
             # the refusal happens before a part or a meta exists to be swept
             raise HTTPException(status_code=400, detail=str(e))
+        app_state.lc.usage.invalidate()
         return {"upload_id": upload_id, "offset": offset}
 
     @app.get(f"/api/{API_VERSION}/sessions/{{sid}}/staged", **responds(StagedList))
@@ -2174,6 +2176,7 @@ def build_app(app_state, cfg) -> FastAPI:
             except (StagedError, OSError):
                 size = 0
             log.info("chunk for %s aborted by client disconnect at offset %d", upload_id, size)
+            app_state.lc.usage.invalidate()
             return JSONResponse(
                 status_code=499,
                 content={
@@ -2185,6 +2188,9 @@ def build_app(app_state, cfg) -> FastAPI:
             )
         except StagedError:
             raise HTTPException(status_code=404, detail="no such staged upload")
+        # a landed chunk is a meter change, but one re-walk per MiB is not the
+        # meter's job: the TTL bound covers the upload, and complete/cancel/
+        # disconnect settle the number
         return {"offset": size}
 
     @app.delete(
@@ -2934,6 +2940,17 @@ def build_app(app_state, cfg) -> FastAPI:
             # not a server one). Unknown API-ish prefixes 404.
             if path.startswith(("api/", "panel/", "healthz", "openapi", "docs")):
                 raise HTTPException(status_code=404, detail="not found")
+            # the separate desktop console lives beside the phone UI in the
+            # dist: /desktop serves its page (its own hashed assets live under
+            # /assets), and desktop.html resolves through the same containment
+            # check as every other served file
+            if path in ("desktop", "desktop/") and (ui_dist / "desktop.html").is_file():
+                desktop_candidate = ui_dist / "desktop.html"
+                try:
+                    if desktop_candidate.resolve().is_relative_to(ui_root):
+                        return FileResponse(str(desktop_candidate))
+                except OSError:
+                    pass
             candidate = (ui_dist / path) if path else ui_dist / "index.html"
             try:
                 # the path arrives percent-decoded (%2f == /), so a name that

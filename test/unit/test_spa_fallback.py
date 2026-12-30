@@ -9,7 +9,9 @@ app runs as root, so an uncontained path is a root file-read
 The fallback serves only files that RESOLVE inside the dist (an
 escaping symlink fails the check too); anything else falls back to
 the SPA index — an indistinguishable 200, never a leak of the
-escaped file's existence.
+escaped file's existence. The desktop page (/desktop, /desktop/,
+/desktop.html) resolves desktop.html through the same containment
+check, never directly.
 
 The dist is a scratch dir under tmp_path (ui/dist is a gitignored
 build artifact, absent in fresh checkouts) — ``_ui_dist`` is
@@ -104,3 +106,34 @@ def test_api_ish_prefix_still_404s(tmp_path, monkeypatch):
     c = _client(tmp_path, monkeypatch)
     r = c.get("/api/v1/nope")
     assert r.status_code == 404
+
+
+def test_desktop_page_served_when_built(tmp_path, monkeypatch):
+    """The desktop console's page is served beside the phone UI: /desktop
+    (and desktop.html) answer its own page when the dist carries it, and a
+    dist without desktop.html still falls back to the phone index."""
+    c = _client(tmp_path, monkeypatch)
+    dist = tmp_path / "dist"
+    r = c.get("/desktop")
+    assert r.status_code == 200 and r.text == INDEX
+    (dist / "desktop.html").write_text("<html>desktop</html>\n")
+    for path in ("/desktop", "/desktop/", "/desktop.html"):
+        r = c.get(path)
+        assert r.status_code == 200 and r.text == "<html>desktop</html>\n", path
+    # unknown paths still fall back to the phone index
+    r = c.get("/desktop/elsewhere")
+    assert r.status_code == 200 and r.text == INDEX
+
+
+def test_desktop_escaping_symlink_never_leaks(tmp_path, monkeypatch):
+    """The desktop page is subject to the same containment check as every
+    other served file: an escaping desktop.html symlink falls back to the
+    phone index on /desktop and /desktop.html."""
+    c = _client(tmp_path, monkeypatch)
+    dist = tmp_path / "dist"
+    secret = tmp_path / "servitor.env"
+    (dist / "desktop.html").symlink_to(secret)
+    for path in ("/desktop", "/desktop/", "/desktop.html"):
+        r = c.get(path)
+        assert "super-secret" not in r.text, path
+        assert r.status_code == 200 and r.text == INDEX, path

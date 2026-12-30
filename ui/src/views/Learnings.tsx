@@ -1,86 +1,21 @@
-import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import * as api from "../api";
-import type { LearningRow, LearningsResp } from "../types";
+import { LearningCard } from "../components/LearningCard";
+import { groupHosts, useLearningsData } from "../learningsCore";
 
-// The review queue: the agents' field notes, waiting for a human.
+// Phone layout for the review queue; the data/stream discipline lives in
+// useLearningsData (learningsCore.ts).
 export default function Learnings() {
-  const [data, setData] = useState<LearningsResp | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [note, setNote] = useState<string | null>(null);
-  const [showDecided, setShowDecided] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [moveFor, setMoveFor] = useState<LearningRow | null>(null);
-  const [moveHost, setMoveHost] = useState("");
-
-  const load = useCallback(async () => {
-    try {
-      setData(await api.listLearnings());
-      setErr(null);
-    } catch (e) {
-      setErr(String(e));
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  useEffect(() => {
-    let unsub: (() => void) | null = null;
-    const attach = () => {
-      if (unsub) return;
-      unsub = api.subscribeGlobal(
-        () => void load(),
-        () => void load(),
-        ["learnings_staged", "learnings_changed", "lib_deleted"],
-      );
-    };
-    const onVis = () => {
-      if (document.hidden) {
-        unsub?.();
-        unsub = null;
-      } else {
-        void load();
-        attach();
-      }
-    };
-    document.addEventListener("visibilitychange", onVis);
-    if (!document.hidden) attach();
-    return () => {
-      unsub?.();
-      document.removeEventListener("visibilitychange", onVis);
-    };
-  }, [load]);
-
-  async function act(fn: () => Promise<unknown>, done: string) {
-    setBusy(true);
-    try {
-      await fn();
-      setNote(done);
-      await load();
-    } catch (e) {
-      setErr(String(e));
-    } finally {
-      setBusy(false);
-    }
-  }
+  const {
+    data, err, note, showDecided, setShowDecided, busy,
+    moveFor, moveHost, setMoveHost, load,
+    acceptAll, acceptOne, rejectOne, pruneInstalled, restoreOne,
+    openMove, acceptMove, cancelMove, clearNote,
+  } = useLearningsData();
 
   const rows = data?.learnings ?? [];
   const pending = rows.filter((r) => r.status === "pending");
   const decided = rows.filter((r) => r.status !== "pending");
   const installed = data?.installed ?? {};
-
-  // one section per host: a board is the unit a human reads
-  const hosts = (list: LearningRow[]) => {
-    const by = new Map<string, LearningRow[]>();
-    for (const r of list) {
-      const arr = by.get(r.host) ?? [];
-      arr.push(r);
-      by.set(r.host, arr);
-    }
-    return [...by.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-  };
 
   return (
     <div className="page">
@@ -96,7 +31,7 @@ export default function Learnings() {
 
       {err && <div className="banner err">{err}</div>}
       {note && (
-        <div className="banner" onClick={() => setNote(null)}>
+        <div className="banner" onClick={clearNote}>
           {note}
         </div>
       )}
@@ -119,7 +54,7 @@ export default function Learnings() {
             </div>
           )}
 
-          {hosts(pending).map(([host, list]) => (
+          {groupHosts(pending).map(([host, list]) => (
             <section key={host}>
               <h2 className="sect with-action">
                 {host}
@@ -127,12 +62,7 @@ export default function Learnings() {
                 <button
                   className="btn primary sm"
                   disabled={busy}
-                  onClick={() =>
-                    void act(
-                      () => api.acceptLearnings(list.map((r) => r.id)),
-                      `installed ${list.length} note(s) for ${host}`,
-                    )
-                  }
+                  onClick={() => acceptAll(list.map((r) => r.id), host)}
                 >
                   accept all
                 </button>
@@ -144,30 +74,12 @@ export default function Learnings() {
                     row={r}
                     busy={busy}
                     moveFor={moveFor?.id === r.id ? moveHost : null}
-                    onMoveOpen={() => {
-                      setMoveFor(r);
-                      setMoveHost(r.host);
-                    }}
+                    onMoveOpen={() => openMove(r)}
                     onMoveChange={setMoveHost}
-                    onMove={() =>
-                      void act(async () => {
-                        await api.acceptLearnings([r.id], moveHost.trim());
-                        setMoveFor(null);
-                      }, `installed ${r.id} for ${moveHost.trim()}`)
-                    }
-                    onMoveCancel={() => setMoveFor(null)}
-                    onAccept={() =>
-                      void act(
-                        () => api.acceptLearnings([r.id]),
-                        `installed ${r.id} for ${host}`,
-                      )
-                    }
-                    onReject={() =>
-                      void act(
-                        () => api.rejectLearnings([r.id]),
-                        `refused ${r.id} (undo is in the answered list)`,
-                      )
-                    }
+                    onMove={acceptMove}
+                    onMoveCancel={cancelMove}
+                    onAccept={() => acceptOne(r.id, host)}
+                    onReject={() => rejectOne(r.id)}
                   />
                 ))}
               </ul>
@@ -207,12 +119,7 @@ export default function Learnings() {
                           className="btn ghost sm"
                           disabled={busy}
                           title="this note is no longer true — drop it from the library"
-                          onClick={() =>
-                            void act(
-                              () => api.pruneInstalled(host, e.id),
-                              `pruned ${e.id} from ${host}`,
-                            )
-                          }
+                          onClick={() => pruneInstalled(host, e.id)}
                         >
                           prune
                         </button>
@@ -249,12 +156,7 @@ export default function Learnings() {
                             className="btn ghost sm"
                             disabled={busy}
                             title="put it back in the queue"
-                            onClick={() =>
-                              void act(
-                                () => api.restoreLearnings([r.id]),
-                                `${r.id} is waiting again`,
-                              )
-                            }
+                            onClick={() => restoreOne(r.id)}
                           >
                             undo
                           </button>
@@ -269,114 +171,5 @@ export default function Learnings() {
         </>
       )}
     </div>
-  );
-}
-
-function LearningCard(props: {
-  row: LearningRow;
-  busy: boolean;
-  moveFor: string | null;
-  onMoveOpen: () => void;
-  onMoveChange: (v: string) => void;
-  onMove: () => void;
-  onMoveCancel: () => void;
-  onAccept: () => void;
-  onReject: () => void;
-}) {
-  const { row: r, busy } = props;
-  return (
-    <li className="card">
-      <div className="card-main">
-        <div className="card-title">
-          <span className="name">{r.title}</span>
-          {r.hits > 1 && (
-            <span className="chip warn sm-chip" title={`${r.hits} session(s) reported this`}>
-              ×{r.hits}
-            </span>
-          )}
-        </div>
-        <div className="learn-fact mono">{r.verified}</div>
-        <div className="learn-why">{r.because}</div>
-        {(r.board || r.job || r.url || r.seen) && (
-          <div className="card-meters">
-            {r.board && <span title="board">{r.board}</span>}
-            {r.job && <span title="job this was learned on">{r.job}</span>}
-            {r.seen && <span title="recorded">{r.seen}</span>}
-            {r.session_live ? (
-              <Link className="btn ghost sm" to={`/s/${r.sid}`} title="open the session that reported it">
-                session
-              </Link>
-            ) : (
-              <span className="muted sm" title="the session that reported it is gone">
-                session gone
-              </span>
-            )}
-            {r.url && (
-              <a className="btn ghost sm" href={r.url} target="_blank" rel="noreferrer">
-                posting
-              </a>
-            )}
-          </div>
-        )}
-        {(r.already || r.duplicate_of || r.known_from) && (
-          <div className="learn-flags">
-            {r.already && (
-              <span className="chip warn" title="accepting adds nothing">
-                already installed for {r.already}
-              </span>
-            )}
-            {r.duplicate_of && (
-              <span className="chip warn" title="same command, different reason — keep one">
-                same command as {r.duplicate_of}
-              </span>
-            )}
-            {r.known_from && (
-              <span className="chip warn" title="the hand-written board notes already say this">
-                in {r.known_from}
-              </span>
-            )}
-          </div>
-        )}
-        {props.moveFor === null ? (
-          <div className="row btn-row">
-            <button className="btn primary sm" disabled={busy} onClick={props.onAccept}>
-              accept → lib
-            </button>
-            <button className="btn ghost sm" disabled={busy} onClick={props.onReject}>
-              refuse
-            </button>
-            <button
-              className="btn ghost sm"
-              disabled={busy}
-              title="the note belongs under another host (the board, not this posting's domain)"
-              onClick={props.onMoveOpen}
-            >
-              → other host
-            </button>
-          </div>
-        ) : (
-          <div className="row btn-row">
-            <input
-              className="input learn-move"
-              value={props.moveFor}
-              onChange={(e) => props.onMoveChange(e.target.value)}
-              placeholder="host to file it under"
-              aria-label="host to file it under"
-            />
-            <button
-              className="btn primary sm"
-              disabled={busy || !props.moveFor.trim()}
-              title="name the host to file it under"
-              onClick={props.onMove}
-            >
-              accept there
-            </button>
-            <button className="btn ghost sm" onClick={props.onMoveCancel}>
-              cancel
-            </button>
-          </div>
-        )}
-      </div>
-    </li>
   );
 }
