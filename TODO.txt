@@ -1,3 +1,2 @@
 Add SearXNG integration
 Maybe a more general memory system?
-Stop the mobile-first stuff; make a proper desktop UI

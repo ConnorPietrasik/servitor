@@ -184,6 +184,27 @@
           "maxTokens": 100000
         }
       ]
+    },
+    "omnissiah-fork": {
+      "baseUrl": "https://fork.pietrasik.top/v1",
+      "api": "openai-completions",
+      "apiKey": "$OMNISSIAH_API_KEY",
+      "models": [
+        {
+          "id": "deepseek-v4.1-flash",
+          "name": "deepseek-v4.1-flash @ fork",
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 512000,
+          "maxTokens": 512000,
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "xhigh": "xhigh"
+          }
+        }
+      ]
     }
   }
 }
